@@ -1,0 +1,327 @@
+package main
+
+import (
+	"bufio"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"os"
+	"path/filepath"
+	"regexp"
+	"slices"
+	"strings"
+	"time"
+)
+
+// agentTab is a kept Assistant or worker terminal and how to bring its Claude
+// session back.
+type agentTab struct {
+	who      string   // "space work's Assistant" or a task id
+	terminal string   // its hc address
+	folder   string   // where its agent ran, so where Claude kept the session
+	argv     []string // the role's argv
+	opening  string   // how the session's first prompt starts
+	message  string   // what it is told once it is back
+}
+
+// restarted opens every message a resumed agent gets.
+const restarted = "The machine restarted and whatever ran here was killed."
+
+// resumeStatuses are the statuses whose worker is brought back.
+var resumeStatuses = map[string]bool{"working": true, "needs": true, "ready": true}
+
+var nonAlnum = regexp.MustCompile(`[^A-Za-z0-9]`)
+
+// resumeCmd brings back the Claude session in every Assistant tab, and in every
+// working, needs or ready task's Chat tab, whose terminal is a bare shell again,
+// as herdr-core leaves kept terminals after a reboot or a lost login. A tab
+// with anything running in it is left alone, so it is safe to run any time.
+func resumeCmd(raw []string) error {
+	if len(raw) > 0 {
+		return usage("resume takes no arguments")
+	}
+	tabs, failed, err := agentTabs()
+	if err != nil {
+		return err
+	}
+	// A session can run in one tab only: note those running before resuming any.
+	running := map[string]string{}
+	var bare []agentTab
+	for _, tab := range tabs {
+		reply, err := hcJSON("get", tab.terminal)
+		if err != nil {
+			fmt.Printf("%s: could not: %v\n", tab.who, err)
+			failed = true
+			continue
+		}
+		program, session := foreground(reply)
+		if program == "" {
+			bare = append(bare, tab)
+			continue
+		}
+		if session != "" {
+			running[session] = tab.terminal
+		}
+		fmt.Printf("%s: skipped, %s runs in %s\n", tab.who, program, tab.terminal)
+	}
+	for _, tab := range bare {
+		session, err := sessionFor(tab.folder, tab.opening)
+		if err != nil {
+			fmt.Printf("%s: could not: %v\n", tab.who, err)
+			failed = true
+			continue
+		}
+		if other, ok := running[session]; ok {
+			fmt.Printf("%s: skipped, its session %s is already in %s\n", tab.who, session, other)
+			continue
+		}
+		if err := resume(tab, session); err != nil {
+			fmt.Printf("%s: could not: %v\n", tab.who, err)
+			failed = true
+			continue
+		}
+		running[session] = tab.terminal
+		fmt.Printf("%s: resumed session %s in %s\n", tab.who, session, tab.terminal)
+	}
+	if failed {
+		return exitCode(1)
+	}
+	return nil
+}
+
+// agentTabs finds every space's Assistant terminals and the worker terminals
+// of the tasks that resume, by the labels shp gave them. A task that should
+// resume but has no terminal is named, and failed reports it.
+func agentTabs() (tabs []agentTab, failed bool, err error) {
+	cfg, err := config()
+	if err != nil {
+		return nil, false, err
+	}
+	found, err := spaces()
+	if err != nil {
+		return nil, false, err
+	}
+	for _, s := range found {
+		workspace := s.head.text("herdr_space")
+		if workspace == "" {
+			continue
+		}
+		alive, err := liveTerminals("herdr.role=coordinator", "herdr.space="+workspace)
+		if err != nil {
+			return nil, false, err
+		}
+		argv := s.head.words("coordinator")
+		if len(argv) == 0 {
+			argv = cfg.words("coordinator")
+		}
+		for _, terminal := range alive {
+			tabs = append(tabs, agentTab{
+				who:      "space " + s.name + "'s Assistant",
+				terminal: terminal,
+				folder:   expand(s.head.text("folder")),
+				argv:     argv,
+				opening:  "You are the Assistant for", // the start of every Assistant guide shp has given
+				message:  fmt.Sprintf("%s Check your space with shp list --space %s and re-run what was in flight.", restarted, s.name),
+			})
+		}
+	}
+	tasks, problems := allTasks()
+	for _, problem := range problems {
+		fmt.Fprintf(os.Stderr, "shp: %v\n", problem)
+	}
+	for _, t := range tasks {
+		status := t.head.text("status")
+		if !resumeStatuses[status] {
+			continue
+		}
+		alive, err := liveTerminals("herdr.role=worker", "herdr.task="+t.id)
+		if err != nil {
+			return nil, false, err
+		}
+		if len(alive) == 0 {
+			fmt.Printf("%s: could not: it is %s but has no live worker terminal\n", t.id, status)
+			failed = true
+			continue
+		}
+		argv := t.head.words("agent")
+		if len(argv) == 0 {
+			argv = cfg.words("worker")
+		}
+		message := fmt.Sprintf("%s Check task %s with shp show %s and re-run what was in flight.", restarted, t.id, t.id)
+		if status != "working" || paused(t.head.text("step")) {
+			message = fmt.Sprintf("%s Task %s waits for the person: stay paused and do nothing.", restarted, t.id)
+		}
+		for _, terminal := range alive {
+			tabs = append(tabs, agentTab{
+				who:      t.id,
+				terminal: terminal,
+				folder:   expand(t.head.text("worktree")),
+				argv:     argv,
+				opening:  "You are the worker for task " + t.id + " ", // the worker guide's first words
+				message:  message,
+			})
+		}
+	}
+	return tabs, failed, nil
+}
+
+// foreground is the program running in a terminal's shell, empty only when
+// the shell itself is in front, and the Claude session it was started on, if
+// its command line names one.
+func foreground(reply map[string]any) (program, session string) {
+	front, _ := reply["foreground"].(map[string]any)
+	if front != nil && front["pid"] == reply["pid"] {
+		return "", ""
+	}
+	program, _ = front["name"].(string)
+	if program == "" {
+		program = "a program hc does not name"
+	}
+	argv, _ := asStrings(front["argv"])
+	for i, arg := range argv[:max(len(argv)-1, 0)] {
+		if arg == "--resume" || arg == "--session-id" {
+			session = argv[i+1]
+		}
+	}
+	return program, session
+}
+
+// sessionFor is the newest Claude session kept for a folder whose first
+// prompt starts with opening. Claude keeps a folder's sessions in
+// ~/.claude/projects/<the folder's path, each other character a dash>.
+func sessionFor(folder, opening string) (string, error) {
+	real, err := resolveDir(folder)
+	if err != nil {
+		return "", err
+	}
+	dir := filepath.Join(homeDir(), ".claude", "projects", nonAlnum.ReplaceAllString(real, "-"))
+	paths, _ := filepath.Glob(filepath.Join(dir, "*.jsonl"))
+	modified := map[string]time.Time{}
+	for _, path := range paths {
+		if info, err := os.Stat(path); err == nil {
+			modified[path] = info.ModTime()
+		}
+	}
+	slices.SortFunc(paths, func(a, b string) int { return modified[b].Compare(modified[a]) })
+	for _, path := range paths {
+		prompt, err := firstPrompt(path)
+		if err != nil {
+			return "", err
+		}
+		if strings.HasPrefix(prompt, opening) {
+			return strings.TrimSuffix(filepath.Base(path), ".jsonl"), nil
+		}
+	}
+	return "", refuse("no Claude session in %s starts with %q", tilde(dir), opening)
+}
+
+// firstPrompt is the text of the first user message in a Claude transcript,
+// one JSON entry per line.
+func firstPrompt(path string) (string, error) {
+	file, err := os.Open(path)
+	if err != nil {
+		return "", wrap(path, err)
+	}
+	defer file.Close()
+	reader := bufio.NewReader(file)
+	for {
+		line, err := reader.ReadBytes('\n') // a line can be far longer than a Scanner's buffer
+		var entry struct {
+			Type    string
+			Message struct{ Content json.RawMessage }
+		}
+		if json.Unmarshal(line, &entry) == nil && entry.Type == "user" {
+			return messageText(entry.Message.Content), nil
+		}
+		if errors.Is(err, io.EOF) {
+			return "", nil
+		}
+		if err != nil {
+			return "", wrap(path, err)
+		}
+	}
+}
+
+// messageText is a message's content: a string, or the first of its text blocks.
+func messageText(content json.RawMessage) string {
+	var text string
+	if json.Unmarshal(content, &text) == nil {
+		return text
+	}
+	var blocks []struct{ Type, Text string }
+	_ = json.Unmarshal(content, &blocks)
+	for _, block := range blocks {
+		if block.Type == "text" {
+			return block.Text
+		}
+	}
+	return ""
+}
+
+// resume types the role's command with --resume into a tab's shell, waits for
+// Claude to come up and tells it what happened.
+func resume(tab agentTab, session string) error {
+	if len(tab.argv) == 0 || filepath.Base(tab.argv[0]) != "claude" {
+		return refuse("its argv %q is not claude, which alone resumes a session", tab.argv)
+	}
+	if !slices.Contains(tab.argv, "--model") {
+		return refuse("its argv %q has no --model", tab.argv) // it would run on the default model
+	}
+	// A half-typed line would prefix the command, so clear it first.
+	if _, err := hc("keys", tab.terminal, "ctrl+e", "ctrl+u"); err != nil {
+		return err
+	}
+	command := append(slices.Clone(tab.argv), "--resume", session)
+	if _, err := hc("send", "--", tab.terminal, shellLine(command)); err != nil {
+		return err
+	}
+	if err := awaitClaude(tab.terminal); err != nil {
+		return err
+	}
+	if _, err := hcJSON("wait", tab.terminal, "--timeout", "60"); err != nil {
+		return err
+	}
+	if _, err := hc("send", "--", tab.terminal, tab.message); err != nil {
+		return refuse("it is back on %s, but its message was not sent: %v", session, err)
+	}
+	return nil
+}
+
+// awaitClaude waits up to a minute for a terminal to report Claude Code.
+func awaitClaude(terminal string) error {
+	for range 60 {
+		reply, err := hcJSON("get", terminal)
+		if err != nil {
+			return err
+		}
+		if status, _ := reply["status"].(map[string]any); status["app"] == "claude-code" {
+			return nil
+		}
+		time.Sleep(time.Second)
+	}
+	return refuse("claude did not come up in %s within a minute", terminal)
+}
+
+// plainWord is a word a shell reads as itself.
+var plainWord = regexp.MustCompile(`^[A-Za-z0-9_./:=@%+-]+$`)
+
+// shellLine is a command line a POSIX shell reads back as argv.
+func shellLine(argv []string) string {
+	words := make([]string, len(argv))
+	for i, word := range argv {
+		if plainWord.MatchString(word) {
+			words[i] = word
+		} else {
+			words[i] = "'" + strings.ReplaceAll(word, "'", `'\''`) + "'"
+		}
+	}
+	return strings.Join(words, " ")
+}
+
+// paused reports whether a working task's step says its worker stopped to
+// wait for the person, as in "PAUSED: dropped by the redesign".
+func paused(step string) bool {
+	step = strings.ToUpper(step)
+	return strings.HasPrefix(step, "PAUSED") || strings.HasPrefix(step, "STOPPED")
+}

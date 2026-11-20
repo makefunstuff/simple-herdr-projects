@@ -293,16 +293,18 @@ func helpText(argv []string) string {
 		return doneHelp
 	case "import":
 		return importHelp
+	case "resume":
+		return resumeHelp
 	}
 	return mainHelp
 }
 
-const mainHelp = `usage: shp [-h] {config,space,add,list,show,start,tick,status,ask,say,review,reviewed,ready,accept,reopen,done,import} ...
+const mainHelp = `usage: shp [-h] {config,space,add,list,show,start,tick,status,ask,say,review,reviewed,ready,accept,reopen,done,import,resume} ...
 
 Spaces and tasks for coding agents on Herdr.
 
 positional arguments:
-  {config,space,add,list,show,start,tick,status,ask,say,review,reviewed,ready,accept,reopen,done,import}
+  {config,space,add,list,show,start,tick,status,ask,say,review,reviewed,ready,accept,reopen,done,import,resume}
     config              print the config file
     space               spaces are git repos
     add                 add a task
@@ -320,6 +322,7 @@ positional arguments:
     reopen              send a ready or done task back to work
     done                drop a task, keeping its branch and worktree
     import              copy Shepherdr 3.1's spaces, tasks and roles
+    resume              bring back the Claude sessions a reboot ended
 
 options:
   -h, --help            show this help message and exit
@@ -520,4 +523,15 @@ workers are labelled so shp finds them.
 options:
   -h, --help  show this help message and exit
   --dry-run   print the report; write nothing
+`
+
+const resumeHelp = `usage: shp resume [-h]
+
+Brings back each Assistant's Claude session, and that of each working, needs
+or ready task's worker, in a kept tab that is a bare shell again, as after a
+reboot or a lost login. A tab with anything running in it is left alone, so it
+is safe to run any time. Prints one line per tab.
+
+options:
+  -h, --help  show this help message and exit
 `

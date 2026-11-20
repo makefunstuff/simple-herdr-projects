@@ -1,0 +1,7 @@
+[Unit]
+Description=shp resume: bring back the Assistants' and workers' Claude sessions after a reboot
+
+[Service]
+Type=oneshot
+Environment=PATH=%h/.local/bin:/usr/local/bin:/usr/bin:/bin
+ExecStart=%h/.local/bin/shp resume

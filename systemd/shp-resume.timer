@@ -1,0 +1,8 @@
+[Unit]
+Description=Run shp resume once a minute after login or boot, when herdr-core has brought its kept terminals back
+
+[Timer]
+OnStartupSec=1min
+
+[Install]
+WantedBy=timers.target
