@@ -46,6 +46,8 @@ func resumeCmd(raw []string) error {
 		return err
 	}
 	// A session can run in one tab only: note those running before resuming any.
+	// Only a command line that names its session shows it; a claude started
+	// fresh does not, so a bare tab could still map to its session.
 	running := map[string]string{}
 	var bare []agentTab
 	for _, tab := range tabs {
@@ -179,8 +181,8 @@ func foreground(reply map[string]any) (program, session string) {
 		program = "a program hc does not name"
 	}
 	argv, _ := asStrings(front["argv"])
-	for i, arg := range argv[:max(len(argv)-1, 0)] {
-		if arg == "--resume" || arg == "--session-id" {
+	for i := 0; i+1 < len(argv); i++ {
+		if argv[i] == "--resume" || argv[i] == "--session-id" {
 			session = argv[i+1]
 		}
 	}
@@ -276,14 +278,14 @@ func resume(tab agentTab, session string) error {
 	if _, err := hc("send", "--", tab.terminal, shellLine(command)); err != nil {
 		return err
 	}
+	// From here Claude may be up, and a later run skips the tab: every error
+	// says the message is missing, for the person to send it.
 	if err := awaitClaude(tab.terminal); err != nil {
-		return err
+		return refuse("typed the resume of %s, but %v; it was not told of the restart", session, err)
 	}
-	if _, err := hcJSON("wait", tab.terminal, "--timeout", "60"); err != nil {
-		return err
-	}
+	_, _ = hcJSON("wait", tab.terminal, "--timeout", "60") // a resume still loading only delays the message
 	if _, err := hc("send", "--", tab.terminal, tab.message); err != nil {
-		return refuse("it is back on %s, but its message was not sent: %v", session, err)
+		return refuse("it is back on %s, but was not told of the restart: %v", session, err)
 	}
 	return nil
 }
@@ -300,7 +302,7 @@ func awaitClaude(terminal string) error {
 		}
 		time.Sleep(time.Second)
 	}
-	return refuse("claude did not come up in %s within a minute", terminal)
+	return refuse("claude did not come up within a minute")
 }
 
 // plainWord is a word a shell reads as itself.
