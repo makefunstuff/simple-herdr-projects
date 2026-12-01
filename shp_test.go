@@ -123,6 +123,10 @@ func fakeHC(state string, args []string) int {
 			fmt.Fprintln(os.Stderr, `{"error": {"kind": "blocked", "message": "blocked"}}`)
 			return 1
 		}
+		if !strings.HasPrefix(args[len(args)-1], "claude ") && exists(filepath.Join(state, "message_fails")) {
+			fmt.Fprintln(os.Stderr, `{"error": {"kind": "blocked", "message": "blocked"}}`)
+			return 1
+		}
 		if strings.HasPrefix(args[len(args)-1], "claude ") {
 			_ = os.WriteFile(filepath.Join(state, "claude-in-"+args[len(args)-2]), nil, 0o644)
 		}

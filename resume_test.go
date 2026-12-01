@@ -182,4 +182,20 @@ worker: ["claude", "--model", "opus"]
 			t.Errorf("typed into a tab it could not resume: %q", sent)
 		}
 	})
+	t.Run("says when a resumed agent was not told of the restart", func(t *testing.T) {
+		f := newFixture(t)
+		f.writeConfig(claudeConfig)
+		f.makeSpace("work")
+		f.transcript(f.repo, "s-assistant", "You are the Assistant for the space work.", time.Hour)
+		f.fact("ls.json", map[string]any{"terminals": []any{
+			shell("t5", map[string]any{"herdr.role": "coordinator", "herdr.space": "sp-repo"}),
+		}})
+		f.fact("message_fails", true)
+
+		got := f.shp("", "resume")
+		if got.code != 1 {
+			t.Fatalf("resume exited %d, not 1: %s", got.code, got.stderr)
+		}
+		wantIn(t, got.stdout, "space work's Assistant: could not: it is back on s-assistant, but was not told of the restart")
+	})
 }
