@@ -3,5 +3,6 @@ Description=shp resume: bring back the Assistants' and workers' Claude sessions 
 
 [Service]
 Type=oneshot
-Environment=PATH=%h/.local/bin:/usr/local/bin:/usr/bin:/bin
-ExecStart=%h/.local/bin/shp resume
+# Through a login shell: the first hc call may start herdr-core, which gives
+# its terminals the environment it starts with.
+ExecStart=/bin/bash -lc 'exec "$HOME/.local/bin/shp" resume'

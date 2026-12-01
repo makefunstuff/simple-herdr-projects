@@ -54,6 +54,7 @@ func resumeCmd(raw []string) error {
 	// Every tab of one Assistant or task maps to the same session, which can
 	// run in one tab only: note which already have Claude up before resuming.
 	agentIn := map[string]string{}
+	resumed := map[string]string{} // by session: two spaces can share a folder
 	var bare []agentTab
 	for _, tab := range tabs {
 		reply, err := hcJSON("get", tab.terminal)
@@ -83,6 +84,10 @@ func resumeCmd(raw []string) error {
 			failed = true
 			continue
 		}
+		if other, ok := resumed[session]; ok {
+			fmt.Printf("%s: skipped, its session %s is already in %s\n", tab.who, session, other)
+			continue
+		}
 		// An earlier resume may have taken minutes: look again before typing.
 		reply, err := hcJSON("get", tab.terminal)
 		if err != nil {
@@ -95,6 +100,7 @@ func resumeCmd(raw []string) error {
 			continue
 		}
 		agentIn[tab.who] = tab.terminal // even if it fails from here, Claude may be up on its session
+		resumed[session] = tab.terminal
 		if err := resume(tab, session); err != nil {
 			fmt.Printf("%s: could not: %v\n", tab.who, err)
 			failed = true
