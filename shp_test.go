@@ -91,7 +91,7 @@ func fakeHC(state string, args []string) int {
 	case "get":
 		reply := fact(state, "get.json")
 		if reply == nil {
-			reply = map[string]any{"state": "live", "first_message": map[string]any{"sent": true}}
+			reply = fakeTerminal(state, args[len(args)-1])
 		}
 		printJSON(reply)
 	case "read":
@@ -123,11 +123,38 @@ func fakeHC(state string, args []string) int {
 			fmt.Fprintln(os.Stderr, `{"error": {"kind": "blocked", "message": "blocked"}}`)
 			return 1
 		}
+		if !strings.HasPrefix(args[len(args)-1], "claude ") && exists(filepath.Join(state, "message_fails")) {
+			fmt.Fprintln(os.Stderr, `{"error": {"kind": "blocked", "message": "blocked"}}`)
+			return 1
+		}
+		if strings.HasPrefix(args[len(args)-1], "claude ") {
+			_ = os.WriteFile(filepath.Join(state, "claude-in-"+args[len(args)-2]), nil, 0o644)
+		}
 		fmt.Println("{}")
 	default:
 		fmt.Println("{}")
 	}
 	return 0
+}
+
+// fakeTerminal is what hc get says of a terminal: its ls.json entry, if it
+// has one, running Claude once a claude command was sent to it.
+func fakeTerminal(state, address string) map[string]any {
+	reply := map[string]any{"state": "live", "first_message": map[string]any{"sent": true}}
+	listed, _ := fact(state, "ls.json").(map[string]any)
+	all, _ := listed["terminals"].([]any)
+	for _, item := range all {
+		if terminal, _ := item.(map[string]any); terminal["address"] == address {
+			for key, value := range terminal {
+				reply[key] = value
+			}
+		}
+	}
+	if exists(filepath.Join(state, "claude-in-"+address)) {
+		reply["foreground"] = map[string]any{"pid": 2, "name": "claude"}
+		reply["status"] = map[string]any{"app": "claude-code"}
+	}
+	return reply
 }
 
 func matchesLabels(terminal map[string]any, wanted map[string]string) bool {
@@ -324,7 +351,7 @@ func (f *fixture) okIn(stdin string, args ...string) string {
 	f.t.Helper()
 	got := f.shp(stdin, args...)
 	if got.code != 0 {
-		f.t.Fatalf("shp %v exited %d: %s", args, got.code, got.stderr)
+		f.t.Fatalf("shp %v exited %d: %s%s", args, got.code, got.stdout, got.stderr)
 	}
 	return got.stdout
 }

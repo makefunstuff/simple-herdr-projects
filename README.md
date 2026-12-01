@@ -28,6 +28,16 @@ go build -o shp .
 go test ./...
 ```
 
+## After a reboot
+
+herdr-core brings kept terminals back as plain shells. `shp resume` types the role's `claude ... --resume <session>` into each Assistant tab, and each Chat tab of a working, needs or ready task, that is a bare shell again, then tells the agent the machine restarted. A working task whose step starts with `PAUSED:` or `STOPPED:` is told to stay paused, like one that needs you or is ready. A session is found by its first prompt, which must start like shp's guides ("You are the Assistant for", "You are the worker for task <ID> "); after a `/clear` the older session is the one found. It prints one line per tab and leaves running agents alone, so it is safe to run any time. To run it after every boot (at 1, 3 and 10 minutes, in case herdr-core is slow to bring its terminals back):
+
+```
+cp systemd/shp-resume.* ~/.config/systemd/user/
+systemctl --user daemon-reload
+systemctl --user enable shp-resume.timer
+```
+
 ## Credits
 
 The concepts follow [Shepherdr](https://github.com/eliasstravik/shepherdr) (MIT). This is a separate, from-scratch implementation.

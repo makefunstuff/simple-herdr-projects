@@ -1,0 +1,8 @@
+[Unit]
+Description=shp resume: bring back the Assistants' and workers' Claude sessions after a reboot
+
+[Service]
+Type=oneshot
+# Through a login shell: the first hc call may start herdr-core, which gives
+# its terminals the environment it starts with.
+ExecStart=/bin/bash -lc 'exec "$HOME/.local/bin/shp" resume'
