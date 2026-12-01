@@ -11,6 +11,7 @@ import (
 	"regexp"
 	"slices"
 	"strings"
+	"syscall"
 	"time"
 )
 
@@ -41,14 +42,18 @@ func resumeCmd(raw []string) error {
 	if len(raw) > 0 {
 		return usage("resume takes no arguments")
 	}
+	unlock, err := resumeLock()
+	if err != nil {
+		return err
+	}
+	defer unlock()
 	tabs, failed, err := agentTabs()
 	if err != nil {
 		return err
 	}
-	// A session can run in one tab only: note those running before resuming any.
-	// Only a command line that names its session shows it; a claude started
-	// fresh does not, so a bare tab could still map to its session.
-	running := map[string]string{}
+	// Every tab of one Assistant or task maps to the same session, which can
+	// run in one tab only: note which already have Claude up before resuming.
+	agentIn := map[string]string{}
 	var bare []agentTab
 	for _, tab := range tabs {
 		reply, err := hcJSON("get", tab.terminal)
@@ -57,33 +62,44 @@ func resumeCmd(raw []string) error {
 			failed = true
 			continue
 		}
-		program, session := foreground(reply)
+		program := foreground(reply)
 		if program == "" {
 			bare = append(bare, tab)
 			continue
 		}
-		if session != "" {
-			running[session] = tab.terminal
+		if status, _ := reply["status"].(map[string]any); program == "claude" || status["app"] == "claude-code" {
+			agentIn[tab.who] = tab.terminal
 		}
 		fmt.Printf("%s: skipped, %s runs in %s\n", tab.who, program, tab.terminal)
 	}
 	for _, tab := range bare {
+		if other, ok := agentIn[tab.who]; ok {
+			fmt.Printf("%s: skipped %s, its session already runs in %s\n", tab.who, tab.terminal, other)
+			continue
+		}
 		session, err := sessionFor(tab.folder, tab.opening)
 		if err != nil {
 			fmt.Printf("%s: could not: %v\n", tab.who, err)
 			failed = true
 			continue
 		}
-		if other, ok := running[session]; ok {
-			fmt.Printf("%s: skipped, its session %s is already in %s\n", tab.who, session, other)
+		// An earlier resume may have taken minutes: look again before typing.
+		reply, err := hcJSON("get", tab.terminal)
+		if err != nil {
+			fmt.Printf("%s: could not: %v\n", tab.who, err)
+			failed = true
 			continue
 		}
+		if program := foreground(reply); program != "" {
+			fmt.Printf("%s: skipped, %s started in %s meanwhile\n", tab.who, program, tab.terminal)
+			continue
+		}
+		agentIn[tab.who] = tab.terminal // even if it fails from here, Claude may be up on its session
 		if err := resume(tab, session); err != nil {
 			fmt.Printf("%s: could not: %v\n", tab.who, err)
 			failed = true
 			continue
 		}
-		running[session] = tab.terminal
 		fmt.Printf("%s: resumed session %s in %s\n", tab.who, session, tab.terminal)
 	}
 	if failed {
@@ -131,6 +147,7 @@ func agentTabs() (tabs []agentTab, failed bool, err error) {
 	tasks, problems := allTasks()
 	for _, problem := range problems {
 		fmt.Fprintf(os.Stderr, "shp: %v\n", problem)
+		failed = true // its worker may be one to resume
 	}
 	for _, t := range tasks {
 		status := t.head.text("status")
@@ -169,24 +186,16 @@ func agentTabs() (tabs []agentTab, failed bool, err error) {
 }
 
 // foreground is the program running in a terminal's shell, empty only when
-// the shell itself is in front, and the Claude session it was started on, if
-// its command line names one.
-func foreground(reply map[string]any) (program, session string) {
+// the shell itself is in front.
+func foreground(reply map[string]any) string {
 	front, _ := reply["foreground"].(map[string]any)
 	if front != nil && front["pid"] == reply["pid"] {
-		return "", ""
+		return ""
 	}
-	program, _ = front["name"].(string)
-	if program == "" {
-		program = "a program hc does not name"
+	if program, _ := front["name"].(string); program != "" {
+		return program
 	}
-	argv, _ := asStrings(front["argv"])
-	for i := 0; i+1 < len(argv); i++ {
-		if argv[i] == "--resume" || argv[i] == "--session-id" {
-			session = argv[i+1]
-		}
-	}
-	return program, session
+	return "a program hc does not name"
 }
 
 // sessionFor is the newest Claude session kept for a folder whose first
@@ -267,7 +276,7 @@ func resume(tab agentTab, session string) error {
 	if len(tab.argv) == 0 || filepath.Base(tab.argv[0]) != "claude" {
 		return refuse("its argv %q is not claude, which alone resumes a session", tab.argv)
 	}
-	if !slices.Contains(tab.argv, "--model") {
+	if !slices.ContainsFunc(tab.argv, func(arg string) bool { return arg == "--model" || strings.HasPrefix(arg, "--model=") }) {
 		return refuse("its argv %q has no --model", tab.argv) // it would run on the default model
 	}
 	// A half-typed line would prefix the command, so clear it first.
@@ -284,6 +293,13 @@ func resume(tab agentTab, session string) error {
 		return refuse("typed the resume of %s, but %v; it was not told of the restart", session, err)
 	}
 	_, _ = hcJSON("wait", tab.terminal, "--timeout", "60") // a resume still loading only delays the message
+	reply, err := hcJSON("get", tab.terminal)
+	if err != nil {
+		return refuse("typed the resume of %s, but %v; it was not told of the restart", session, err)
+	}
+	if status, _ := reply["status"].(map[string]any); status["app"] != "claude-code" || status["state"] == "blocked" {
+		return refuse("typed the resume of %s, but Claude is gone or waits on a dialog; it was not told of the restart", session)
+	}
 	if _, err := hc("send", "--", tab.terminal, tab.message); err != nil {
 		return refuse("it is back on %s, but was not told of the restart: %v", session, err)
 	}
@@ -321,9 +337,27 @@ func shellLine(argv []string) string {
 	return strings.Join(words, " ")
 }
 
-// paused reports whether a working task's step says its worker stopped to
+// paused reports whether a working task's step marks its worker as stopped to
 // wait for the person, as in "PAUSED: dropped by the redesign".
 func paused(step string) bool {
-	step = strings.ToUpper(step)
-	return strings.HasPrefix(step, "PAUSED") || strings.HasPrefix(step, "STOPPED")
+	return strings.HasPrefix(step, "PAUSED:") || strings.HasPrefix(step, "STOPPED:")
+}
+
+// resumeLock lets one resume run at a time, so two never type into the same
+// tabs. It is not the store's lock, which a resume would hold for minutes.
+func resumeLock() (func(), error) {
+	dir := store()
+	if err := os.MkdirAll(dir, 0o755); err != nil {
+		return nil, wrap(dir, err)
+	}
+	path := filepath.Join(dir, ".resume.lock")
+	file, err := os.OpenFile(path, os.O_CREATE|os.O_RDWR, 0o644)
+	if err != nil {
+		return nil, wrap(path, err)
+	}
+	if err := syscall.Flock(int(file.Fd()), syscall.LOCK_EX|syscall.LOCK_NB); err != nil {
+		file.Close()
+		return nil, refuse("another shp resume is running")
+	}
+	return func() { file.Close() }, nil
 }

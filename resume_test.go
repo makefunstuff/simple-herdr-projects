@@ -105,7 +105,7 @@ func TestResume(t *testing.T) {
 		f.makeSpace("work")
 		f.transcript(f.repo, "s-assistant", "You are the Assistant for the space work.", time.Hour)
 		running := shell("t5", map[string]any{"herdr.role": "coordinator", "herdr.space": "sp-repo"})
-		running["foreground"] = map[string]any{"pid": 2, "name": "claude", "argv": []any{"claude", "--resume", "s-assistant"}}
+		running["foreground"] = map[string]any{"pid": 2, "name": "claude", "argv": []any{"claude", "--model", "opus"}}
 		f.fact("ls.json", map[string]any{"terminals": []any{
 			running,
 			shell("t7", map[string]any{"herdr.role": "coordinator", "herdr.space": "sp-repo"}),
@@ -113,7 +113,7 @@ func TestResume(t *testing.T) {
 
 		out := f.ok("resume")
 		wantIn(t, out, "space work's Assistant: skipped, claude runs in t5")
-		wantIn(t, out, "space work's Assistant: skipped, its session s-assistant is already in t5")
+		wantIn(t, out, "space work's Assistant: skipped t7, its session already runs in t5")
 		if sent := f.sent("t5"); len(sent) > 0 {
 			t.Errorf("typed into a running Assistant: %q", sent)
 		}
@@ -189,6 +189,7 @@ worker: ["claude", "--model", "opus"]
 		f.transcript(f.repo, "s-assistant", "You are the Assistant for the space work.", time.Hour)
 		f.fact("ls.json", map[string]any{"terminals": []any{
 			shell("t5", map[string]any{"herdr.role": "coordinator", "herdr.space": "sp-repo"}),
+			shell("t7", map[string]any{"herdr.role": "coordinator", "herdr.space": "sp-repo"}),
 		}})
 		f.fact("message_fails", true)
 
@@ -197,5 +198,9 @@ worker: ["claude", "--model", "opus"]
 			t.Fatalf("resume exited %d, not 1: %s", got.code, got.stderr)
 		}
 		wantIn(t, got.stdout, "space work's Assistant: could not: it is back on s-assistant, but was not told of the restart")
+		wantIn(t, got.stdout, "space work's Assistant: skipped t7, its session already runs in t5")
+		if sent := f.sent("t7"); len(sent) > 0 {
+			t.Errorf("resumed a second tab on one session: %q", sent)
+		}
 	})
 }
