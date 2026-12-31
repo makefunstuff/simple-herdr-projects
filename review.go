@@ -48,8 +48,7 @@ func reviewCmd(raw []string) error {
 		return usage("review takes one task id")
 	}
 	id := a.words[0]
-	t, err := loadTask(id)
-	if err != nil {
+	if _, err := loadTask(id); err != nil {
 		return err
 	}
 	unlock, err := reviewLock(id)
@@ -57,6 +56,10 @@ func reviewCmd(raw []string) error {
 		return err
 	}
 	defer unlock()
+	t, err := loadTask(id) // fresh, under the lock: a rival may have rounded
+	if err != nil {
+		return err
+	}
 	if err := reviewable(t); err != nil {
 		return err
 	}
@@ -140,25 +143,31 @@ func reviewCmd(raw []string) error {
 // just appeared may still be being written, so it must parse cleanly before
 // it counts.
 func awaitReport(terminal, report string) error {
-	for attempts := 0; ; attempts++ {
+	partial := 0 // unparsable reads, counted only while the file exists
+	for {
 		if isFile(report) {
 			if _, _, err := reportCounts(report); err == nil {
 				return nil
 			}
-			if attempts >= 3 { // not just appearing: recordRound reports it
+			partial++
+			if partial > 3 { // not just appearing: recordRound reports it
 				return nil
 			}
-			ended, err := reviewerWait(terminal, report)
+			ended, err := reviewerWait(terminal)
 			if err != nil {
 				return err
 			}
 			if ended {
+				if _, _, err := reportCounts(report); err == nil { // finished mid-write
+					return nil
+				}
 				return nil // recordRound reports the unparsable report
 			}
+			time.Sleep(time.Second) // a fast wait must not burn the retries
 			continue
 		}
 		started := time.Now()
-		ended, err := reviewerWait(terminal, report)
+		ended, err := reviewerWait(terminal)
 		if isFile(report) { // written just before the reviewer ended
 			continue
 		}
@@ -175,19 +184,23 @@ func awaitReport(terminal, report string) error {
 }
 
 // reviewerWait waits once on a reviewer, reporting whether it has ended:
-// not live, back at a bare shell, or settled (done/idle/blocked/error) on a
-// turn it already started. A settle seen only after the wait returns also
-// ends it, so a first turn cannot be mistaken for a finished one.
-func reviewerWait(terminal, report string) (bool, error) {
-	ended := func(reply map[string]any, afterWait bool) bool {
+// not live, back at a bare shell, or settled on a turn it already started.
+// "done", "blocked" and "error" end it at any turn; "idle" only once a
+// turn has completed (turn > 0), so startup idle before the first turn
+// does not look finished. The wait's own ended flag is not trusted alone:
+// a timeout also returns, and an immediate idle return ends no turn.
+func reviewerWait(terminal string) (bool, error) {
+	ended := func(reply map[string]any) bool {
 		if reply["state"] != "live" || bareShell(reply) {
 			return true
 		}
 		status, _ := reply["status"].(map[string]any)
 		switch status["state"] {
-		case "done", "idle", "blocked", "error":
+		case "done", "blocked", "error":
+			return true
+		case "idle":
 			turn, _ := reply["turn"].(float64)
-			return afterWait || turn > 0
+			return turn > 0
 		}
 		return false
 	}
@@ -195,17 +208,26 @@ func reviewerWait(terminal, report string) (bool, error) {
 	if err != nil {
 		return false, err
 	}
-	if ended(reply, false) {
+	if ended(reply) {
 		return true, nil
 	}
-	if _, err := hcJSON("wait", terminal, "--timeout", "60"); err != nil {
+	waited, err := hcJSON("wait", terminal, "--timeout", "60")
+	if err != nil {
 		return false, err
 	}
 	reply, err = hcJSON("get", terminal)
 	if err != nil {
 		return false, err
 	}
-	return ended(reply, true), nil
+	if ended(reply) {
+		return true, nil
+	}
+	// hc wait reports ended only when the turn actually ended; a settled
+	// get above would already have caught it, so this is belt and braces.
+	if endedWait, _ := waited["ended"].(bool); endedWait && ended(reply) {
+		return true, nil
+	}
+	return false, nil
 }
 
 // reviewLock lets one review of a task run at a time, so two never race on

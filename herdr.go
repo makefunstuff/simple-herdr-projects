@@ -83,7 +83,7 @@ func repoSpace(name, repo string) (string, error) {
 // openTab adds a tab to a task's space: the mod when it is installed, else a
 // shell in the worktree. The terminal is labelled with the task so
 // killTerminals cleans it up too.
-func openTab(workspace, worktree, name, mod string, id string) error {
+func openTab(workspace, worktree, name, mod, id string) error {
 	payload := map[string]any{"name": name, "space": workspace, "focus": false}
 	if mod != "" && isFile(filepath.Join(appHome(), "mods", mod, "main.js")) {
 		payload["mod"] = mod
@@ -97,6 +97,7 @@ func openTab(workspace, worktree, name, mod string, id string) error {
 	}
 	if terminal, _ := reply["terminal"].(string); terminal != "" {
 		if _, err := hc("label", terminal, "herdr.task="+id); err != nil {
+			kill([]string{terminal})
 			return err
 		}
 	}

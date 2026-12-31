@@ -94,6 +94,11 @@ func fakeHC(state string, args []string) int {
 			reply = fakeTerminal(state, args[len(args)-1])
 		}
 		printJSON(reply)
+	case "label":
+		if exists(filepath.Join(state, "label_fails")) {
+			return 1
+		}
+		fmt.Println("{}")
 	case "read":
 		fmt.Println("screen")
 	case "wait":
@@ -193,9 +198,16 @@ func fakeApp(state string, args []string) int {
 		fmt.Println(`{"error": "no such space"}`)
 		return 1
 	case args[1] == "tab.new" && (strings.Contains(args[2], `"name":"Terminal"`) || strings.Contains(args[2], `"name":"Files"`) || strings.Contains(args[2], `"name":"Changes"`) || strings.Contains(args[2], `"name":"PR"`)):
-		var named struct{ Name string }
+		var named struct {
+			Name string
+			Mod  string
+		}
 		_ = json.Unmarshal([]byte(args[2]), &named)
-		fmt.Printf(`{"space": "sp-test", "tab": "tb-%s", "terminal": "t-%s"}`, named.Name, named.Name)
+		if named.Mod != "" { // a mod tab has no terminal of its own
+			fmt.Printf("{\"space\": \"sp-test\", \"tab\": \"tb-%s\"}\n", named.Name)
+		} else {
+			fmt.Printf("{\"space\": \"sp-test\", \"tab\": \"tb-%s\", \"terminal\": \"t-%s\"}\n", named.Name, named.Name)
+		}
 	case args[1] == "space.new" && strings.Contains(args[2], `"argv"`):
 		if exists(filepath.Join(state, "app_slow")) {
 			time.Sleep(2 * time.Second)
@@ -481,6 +493,32 @@ func TestSpaceStart(t *testing.T) {
 		}
 		if !hasCall(f.calls("hc.log"), "label", "t20", "herdr.role=coordinator") {
 			t.Errorf("the Assistant was not labelled: %v", f.calls("hc.log"))
+		}
+	})
+
+	t.Run("Assistant tab does not take focus; failed label or deliver kills it", func(t *testing.T) {
+		f := newFixture(t)
+		f.makeSpace("work")
+		f.ok("space", "start", "work")
+		for _, call := range f.calls("app.log") {
+			if len(call) == 3 && call[1] == "tab.new" && strings.Contains(call[2], `"name":"Assistant"`) && !strings.Contains(call[2], `"focus":false`) {
+				t.Errorf("Assistant tab without focus:false: %s", call[2])
+			}
+		}
+		f2 := newFixture(t)
+		f2.makeSpace("work")
+		f2.fact("label_fails", true)
+		_ = f2.refused("space", "start", "work")
+		if !hasCall(f2.calls("hc.log"), "kill", "t20") {
+			t.Errorf("Assistant not killed after label failure: %v", f2.calls("hc.log"))
+		}
+		f3 := newFixture(t)
+		f3.makeSpace("work")
+		f3.fact("send_fails", true)
+		f3.fact("get.json", map[string]any{"state": "live", "first_message": map[string]any{"sent": false}})
+		_ = f3.refused("space", "start", "work")
+		if !hasCall(f3.calls("hc.log"), "kill", "t20") {
+			t.Errorf("Assistant not killed after deliver failure: %v", f3.calls("hc.log"))
 		}
 	})
 

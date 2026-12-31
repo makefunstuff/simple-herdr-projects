@@ -195,7 +195,7 @@ func agentTabs() (tabs []agentTab, failed bool, err error) {
 // the agent wrapped in bash -ic exits: a live terminal, no agent.
 func bareShell(reply map[string]any) bool {
 	front, _ := reply["foreground"].(map[string]any)
-	return front != nil && front["pid"] == reply["pid"]
+	return front != nil && front["pid"] != nil && front["pid"] == reply["pid"]
 }
 
 // foreground is the program running in a terminal's shell, empty only when

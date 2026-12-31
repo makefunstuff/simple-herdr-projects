@@ -34,11 +34,11 @@ func fakeReviewer(state, payload string) int {
 	if exists(filepath.Join(state, "review_hold")) {
 		time.Sleep(2 * time.Second)
 	}
-	if exists(filepath.Join(state, "review_partial")) {
+	if exists(filepath.Join(state, "review_partial")) && !exists(filepath.Join(state, "review_partial_late")) {
 		if p, _ := os.ReadFile(filepath.Join(state, "report_path")); len(p) > 0 {
 			_ = os.WriteFile(string(p), []byte("partial\n"), 0o644)
 		}
-	} else if !exists(filepath.Join(state, "review_late")) {
+	} else if !exists(filepath.Join(state, "review_late")) && !exists(filepath.Join(state, "review_partial_late")) {
 		writeReport(state)
 	}
 	printJSON(map[string]any{"space": args["space"], "tab": "tb-review", "terminal": "t10"})
@@ -47,9 +47,24 @@ func fakeReviewer(state, payload string) int {
 
 // writeReport is the fake reviewer finishing: review.md lands where the report goes.
 func writeReport(state string) {
+	if exists(filepath.Join(state, "review_never")) {
+		return
+	}
 	path, err := os.ReadFile(filepath.Join(state, "report_path"))
 	if err != nil || len(path) == 0 || (!exists(filepath.Join(state, "review_partial")) && exists(string(path))) {
 		return
+	}
+	if exists(filepath.Join(state, "review_partial_late")) {
+		count := 0
+		if data, err := os.ReadFile(filepath.Join(state, "wait_count")); err == nil {
+			fmt.Sscanf(string(data), "%d", &count)
+		}
+		count++
+		_ = os.WriteFile(filepath.Join(state, "wait_count"), []byte(fmt.Sprint(count)), 0o644)
+		if count < 3 {
+			_ = os.WriteFile(string(path), []byte("partial\n"), 0o644)
+			return
+		}
 	}
 	if report, err := os.ReadFile(filepath.Join(state, "review.md")); err == nil {
 		_ = os.WriteFile(string(path), report, 0o644)
@@ -377,6 +392,56 @@ func TestReview(t *testing.T) {
 		f.fact("get.json", map[string]any{"state": "live", "pid": 1, "foreground": map[string]any{"pid": 1, "name": "bash"}, "first_message": map[string]any{"sent": true}})
 		wantIn(t, f.refused("start", id), "exited right after launch")
 		wantField(t, f.header(id), "status", "todo")
+	})
+
+	t.Run("startup idle before the first turn is not a finished reviewer", func(t *testing.T) {
+		f := newFixture(t)
+		f.makeSpace("work")
+		id, _ := f.working("Search box")
+		f.report(0, 0, 0)
+		f.fact("review_never", true)
+		f.fact("get.json", map[string]any{"state": "live", "status": map[string]any{"state": "idle"}, "turn": 0, "first_message": map[string]any{"sent": true}})
+		first := f.startBackground("review", id)
+		time.Sleep(300 * time.Millisecond)
+		wantIn(t, f.refused("review", id), "already running") // first still waiting, not refused
+		_ = first.cmd.Process.Kill()
+		f.waitBackground(first)
+	})
+
+	t.Run("a partial report after several wait cycles still waits", func(t *testing.T) {
+		f := newFixture(t)
+		f.makeSpace("work")
+		id, _ := f.working("Search box")
+		f.report(0, 0, 0)
+		f.fact("review_partial", true)
+		f.fact("review_partial_late", true)
+		f.ok("review", id)
+		wantField(t, f.header(id), "review", 1)
+	})
+
+	t.Run("a failed label kills the reviewer", func(t *testing.T) {
+		f := newFixture(t)
+		f.makeSpace("work")
+		id, _ := f.working("Search box")
+		f.report(0, 0, 0)
+		f.fact("label_fails", true)
+		_ = f.refused("review", id)
+		if !hasCall(f.calls("hc.log"), "kill", "t10") {
+			t.Errorf("reviewer not killed: %v", f.calls("hc.log"))
+		}
+	})
+
+	t.Run("a bare-shell agent is refused without sending its prompt", func(t *testing.T) {
+		f := newFixture(t)
+		f.makeSpace("work")
+		id := f.addTask("Search box")
+		f.fact("get.json", map[string]any{"state": "live", "pid": 1, "foreground": map[string]any{"pid": 1, "name": "bash"}, "first_message": map[string]any{"sent": false}})
+		wantIn(t, f.refused("start", id), "first message was not sent")
+		for _, call := range f.calls("hc.log") {
+			if len(call) > 0 && call[0] == "send" {
+				t.Errorf("prompt sent into a bare shell: %v", call)
+			}
+		}
 	})
 
 	t.Run("a report without counts records no round until reviewed records it", func(t *testing.T) {

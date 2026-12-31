@@ -146,6 +146,9 @@ func deliver(terminal, text, id string) error {
 		if sent, _ := first["sent"].(bool); first == nil || sent {
 			return nil
 		}
+		if bareShell(reply) {
+			break // dead agent: never type into its bare shell
+		}
 		if _, err := hc("read", terminal); err != nil {
 			return err
 		}
@@ -156,7 +159,7 @@ func deliver(terminal, text, id string) error {
 		if err != nil {
 			return err
 		}
-		if reply["state"] != "live" {
+		if reply["state"] != "live" || bareShell(reply) {
 			break
 		}
 		if _, _, err := run("hc", "send", "--", terminal, text); err == nil {
@@ -332,13 +335,16 @@ func launch(spaceHead header, t task) (string, error) {
 		return workspace, refuse("herdr-app made no terminal for %s", t.id)
 	}
 	if _, err := hc("label", terminal, "herdr.task="+t.id, "herdr.role=worker"); err != nil {
+		kill([]string{terminal})
 		return workspace, err
 	}
 	if err := deliver(terminal, prompt, t.id); err != nil {
+		kill([]string{terminal})
 		return workspace, err
 	}
 	reply, err = hcJSON("get", terminal)
 	if err != nil {
+		kill([]string{terminal})
 		return workspace, err
 	}
 	if reply["state"] != "live" || bareShell(reply) {
