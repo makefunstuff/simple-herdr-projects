@@ -52,7 +52,7 @@ func fakeReviewer(state, payload string) int {
 
 // writeReport is the fake reviewer finishing: review.md lands where the report goes.
 func writeReport(state string) {
-	if exists(filepath.Join(state, "review_never")) || exists(filepath.Join(state, "wait_exit")) {
+	if exists(filepath.Join(state, "review_never")) || (exists(filepath.Join(state, "wait_exit")) && !exists(filepath.Join(state, "wait_exit_report"))) {
 		return
 	}
 	path, err := os.ReadFile(filepath.Join(state, "report_path"))
@@ -68,6 +68,9 @@ func writeReport(state string) {
 		_ = os.WriteFile(filepath.Join(state, "wait_count"), []byte(fmt.Sprint(count)), 0o644)
 		if count < 2 { // header only until the second wait
 			return
+		}
+		if data, err := os.ReadFile(string(path)); err == nil && strings.Contains(string(data), "Findings.") {
+			return // already complete: do not touch its mtime
 		}
 	}
 	if exists(filepath.Join(state, "review_partial_late")) {
@@ -485,6 +488,56 @@ func TestReview(t *testing.T) {
 		f.fact("wait_exit", true)
 		f.fact("get.json", map[string]any{"state": "live", "status": map[string]any{"state": "working"}, "first_message": map[string]any{"sent": true}})
 		wantIn(t, f.refused("review", id), "ended without writing")
+	})
+
+	t.Run("a statusless reviewer with a stable complete report finishes", func(t *testing.T) {
+		f := newFixture(t)
+		f.makeSpace("work")
+		id, _ := f.working("Search box")
+		f.report(1, 0, 0)
+		f.fact("review_header_then_body", true)
+		f.fact("get.json", map[string]any{"state": "live", "first_message": map[string]any{"sent": true}})
+		f.ok("review", id)
+		kept, err := os.ReadFile(filepath.Join(f.store, "spaces", "work", id+".review-1.md"))
+		if err != nil {
+			t.Fatal(err)
+		}
+		wantIn(t, string(kept), "Findings.")
+	})
+
+	t.Run("a report written on an exit wait is recorded, not lost to a replacement", func(t *testing.T) {
+		f := newFixture(t)
+		f.makeSpace("work")
+		id, _ := f.working("Search box")
+		f.report(0, 0, 0)
+		f.fact("review_late", true)
+		f.fact("wait_exit_report", true)
+		f.fact("get.json", map[string]any{"state": "live", "status": map[string]any{"state": "working"}, "first_message": map[string]any{"sent": true}})
+		f.ok("review", id)
+		wantField(t, f.header(id), "review", 1)
+	})
+
+	t.Run("reviewed under a waiting review is refused", func(t *testing.T) {
+		f := newFixture(t)
+		f.makeSpace("work")
+		id, _ := f.working("Search box")
+		f.report(0, 0, 0)
+		f.fact("review_hold", true)
+		first := f.startBackground("review", id)
+		deadline := time.Now().Add(5 * time.Second)
+		for !exists(filepath.Join(f.state, "report_path")) && time.Now().Before(deadline) {
+			time.Sleep(50 * time.Millisecond)
+		}
+		if !exists(filepath.Join(f.state, "report_path")) {
+			t.Fatal("first review never opened a reviewer")
+		}
+		report := filepath.Join(f.root, "manual.md")
+		if err := os.WriteFile(report, []byte("---\nblocker: 0\nmajor: 0\nminor: 0\n---\nManual.\n"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		wantIn(t, f.refused("reviewed", id, "--report", report), "already running")
+		f.waitBackground(first)
+		wantField(t, f.header(id), "review", 1)
 	})
 
 	t.Run("a retry uses its own report file, not a refused attempt's", func(t *testing.T) {

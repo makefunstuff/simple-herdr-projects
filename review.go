@@ -94,13 +94,13 @@ func reviewCmd(raw []string) error {
 		return err
 	}
 	report := filepath.Join(dir, fmt.Sprintf("shp-review-%s-%d.md", id, round))
-	defer func() { // keep an unparsable report: it holds findings to repair
-		if isFile(report) {
-			if _, _, err := reportCounts(report); err != nil {
-				return
-			}
+	recorded := false
+	defer func() { // only a recorded or empty attempt is cleaned up
+		if recorded || !isFile(report) {
+			os.RemoveAll(dir)
+			return
 		}
-		os.RemoveAll(dir)
+		fmt.Fprintf(os.Stderr, "shp: kept %s, reviewed commit %s; repair it and shp reviewed --report it\n", report, head)
 	}()
 
 	// The last round's reviewer stays with its report until this one is in.
@@ -145,7 +145,11 @@ func reviewCmd(raw []string) error {
 	if now != head {
 		return refuse("%s moved from %.7s to %.7s during round %d; no round recorded, review again", id, head, now, round)
 	}
-	return recordRound(t, round, head, report)
+	if err := recordRound(t, round, head, report); err != nil {
+		return err
+	}
+	recorded = true
+	return nil
 }
 
 // awaitReport waits for the reviewer's report however long it takes; it gives
@@ -154,11 +158,24 @@ func reviewCmd(raw []string) error {
 // it counts.
 func awaitReport(terminal, report string) error {
 	partial := 0 // unparsable reads, counted only while the file exists
+	var lastSize int64
+	var lastMod time.Time
+	stable := 0
 	for {
 		if isFile(report) {
 			if _, _, err := reportCounts(report); err == nil {
 				// A header can land before the findings: only trust it
-				// once the reviewer has finished its turn.
+				// once the reviewer has finished its turn, or once the
+				// complete file has sat unchanged through a wait (a
+				// reviewer that publishes no status at all).
+				if info, err := os.Stat(report); err == nil && info.Size() == lastSize && info.ModTime().Equal(lastMod) {
+					stable++
+					if stable >= 2 {
+						return nil
+					}
+				} else if err == nil {
+					lastSize, lastMod, stable = info.Size(), info.ModTime(), 0
+				}
 				ended, err := reviewerWait(terminal)
 				if err != nil {
 					return err
@@ -186,6 +203,9 @@ func awaitReport(terminal, report string) error {
 		started := time.Now()
 		ended, err := reviewerWait(terminal)
 		if isFile(report) { // written just before the reviewer ended
+			if ended {
+				return nil // the exit was observed; recordRound validates it
+			}
 			continue
 		}
 		if ended {
@@ -276,7 +296,15 @@ func reviewedCmd(raw []string) error {
 		return usage("reviewed takes one task id and --report FILE")
 	}
 	id := a.words[0]
-	t, err := loadTask(id)
+	if _, err := loadTask(id); err != nil {
+		return err
+	}
+	unlock, err := reviewLock(id)
+	if err != nil {
+		return err
+	}
+	defer unlock()
+	t, err := loadTask(id) // fresh, under the lock: a review may have rounded
 	if err != nil {
 		return err
 	}
