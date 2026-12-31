@@ -174,44 +174,6 @@ func fakeTerminal(state, address string) map[string]any {
 		reply["foreground"] = map[string]any{"pid": 2, "name": "claude"}
 		reply["status"] = map[string]any{"app": "claude-code"}
 	}
-	// A scripted working reviewer finishes when the report lands.
-	reportDone := false
-	if path, err := os.ReadFile(filepath.Join(state, "report_path")); err == nil && len(path) > 0 {
-		if data, err := os.ReadFile(string(path)); err == nil && strings.Contains(string(data), "Findings.") {
-			reportDone = true
-		}
-	}
-	if listed, _ := fact(state, "ls.json").(map[string]any); listed != nil && reportDone {
-		if all, _ := listed["terminals"].([]any); all != nil {
-			for _, item := range all {
-				if terminal, _ := item.(map[string]any); terminal["address"] == address {
-					if status, _ := terminal["status"].(map[string]any); status != nil && status["state"] == "working" {
-						turn, _ := terminal["turn"].(float64)
-						terminal["status"] = map[string]any{"state": "done"}
-						terminal["turn"] = turn + 1
-						data, _ := json.Marshal(map[string]any{"terminals": all})
-						_ = os.WriteFile(filepath.Join(state, "ls.json"), data, 0o644)
-					}
-				}
-			}
-		}
-	}
-	// A reviewer whose report has its body has finished its turn, unless
-	// the fixture scripted an explicit status.
-	explicit := false
-	for _, item := range all {
-		if terminal, _ := item.(map[string]any); terminal["address"] == address {
-			_, explicit = terminal["status"]
-		}
-	}
-	if !explicit {
-		if path, err := os.ReadFile(filepath.Join(state, "report_path")); err == nil {
-			if data, err := os.ReadFile(string(path)); err == nil && strings.Contains(string(data), "Findings.") {
-				reply["status"] = map[string]any{"state": "done"}
-				reply["turn"] = 1.0
-			}
-		}
-	}
 	return reply
 }
 

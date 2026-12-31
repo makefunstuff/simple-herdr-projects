@@ -195,7 +195,7 @@ func awaitReport(terminal, report string, baseline float64, known bool, delivery
 		// bounded startup grace, then the review is refused.
 		settled := state == "idle" || state == "done" || state == "blocked" || state == "error"
 		startupIdle := !known && state == "idle" && turn == 0 // never started: no refusal
-		if settled && !startupIdle && state == delivery && !(known && state == "idle") && turn <= baseline {
+		if settled && !startupIdle && (state == delivery || !known) && !(known && state == "idle") && turn <= baseline {
 			if state == lastState {
 				idleStreak++
 			} else {
@@ -218,6 +218,7 @@ func awaitReport(terminal, report string, baseline float64, known bool, delivery
 		}
 		if isFile(report) {
 			if counts, validated, err := reportCounts(report); err == nil {
+				partial, lastBad = 0, "" // a valid snapshot resets malformed reads
 				if state == "working" {
 					stable, lastText = 0, "" // still rewriting: no stable draft
 				}
@@ -240,6 +241,7 @@ func awaitReport(terminal, report string, baseline float64, known bool, delivery
 					}
 				}
 			} else {
+				stable, lastText = 0, "" // a changed or invalid snapshot breaks stability
 				if state == "working" {
 					partial = 0
 				}
@@ -286,7 +288,7 @@ func finalSnapshot(report, terminal string) (string, error) {
 // honored before the next get, so a replacement program or a vanished
 // terminal cannot mask it.
 func reviewerWait(terminal, timeout string, baseline float64, known bool, delivery string, fresh bool) (bool, string, float64, error) {
-	ended := func(reply map[string]any, first bool) bool {
+	ended := func(reply map[string]any) bool {
 		if reply["state"] != "live" || bareShell(reply) {
 			return true
 		}
@@ -294,11 +296,8 @@ func reviewerWait(terminal, timeout string, baseline float64, known bool, delive
 		switch status["state"] {
 		case "done", "blocked", "error":
 			turn, _ := reply["turn"].(float64)
-			if known && !fresh && status["state"] == delivery && turn <= baseline {
-				return false // unchanged startup status predating delivery
-			}
-			if first && known && delivery != "" && status["state"] == delivery && (status["state"] == "idle" || turn <= baseline) {
-				return false // first poll: a pre-delivery status is not ours
+			if !fresh && status["state"] == delivery && turn <= baseline {
+				return false // unchanged startup status: awaitReport's bounded grace
 			}
 			return true
 		case "idle":
@@ -317,7 +316,7 @@ func reviewerWait(terminal, timeout string, baseline float64, known bool, delive
 		return false, "", 0, err
 	}
 	turn, _ := reply["turn"].(float64)
-	if ended(reply, true) {
+	if ended(reply) {
 		return true, deliveryState(reply), turn, nil
 	}
 	if state := deliveryState(reply); state != "" && state != delivery {
@@ -341,7 +340,7 @@ func reviewerWait(terminal, timeout string, baseline float64, known bool, delive
 			}
 			if state == "done" || state == "blocked" || state == "error" {
 				turn, _ := waited["turn"].(float64)
-				if known && !fresh && state == delivery && turn <= baseline {
+				if !fresh && state == delivery && turn <= baseline {
 					break // startup status predating delivery
 				}
 				return true, state, turn, nil
@@ -361,7 +360,7 @@ func reviewerWait(terminal, timeout string, baseline float64, known bool, delive
 		return false, "", 0, err
 	}
 	turn, _ = reply["turn"].(float64)
-	return ended(reply, false), deliveryState(reply), turn, nil
+	return ended(reply), deliveryState(reply), turn, nil
 }
 
 // terminalGone reports whether hc failed because the terminal is missing.
