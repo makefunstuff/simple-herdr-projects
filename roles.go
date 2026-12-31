@@ -201,8 +201,11 @@ func loadWorkflow(name string) (workflow, error) {
 			return workflow{}, refuse("%s: role %q appears twice", tilde(path), step)
 		}
 		seen[step] = true
-		if step == "reviewer" && i != len(steps)-1 {
-			return workflow{}, refuse("%s: reviewer must be the last step", tilde(path))
+		if step == "reviewer" && (i != len(steps)-1 || len(steps) == 1) {
+			return workflow{}, refuse("%s: reviewer is only a final independent review after a working step", tilde(path))
+		}
+		if (step == "assistant" || step == "coordinator") && mode != "single" {
+			return workflow{}, refuse("%s: assistant is a space role, not a task step", tilde(path))
 		}
 		if _, err := loadRole(step, true); err != nil {
 			return workflow{}, refuse("%s: %v", tilde(path), err)
@@ -329,6 +332,13 @@ func handoffCmd(raw []string) error {
 	if index < 0 {
 		return refuse("%s is at stage %q, not a step of workflow %s", t.id, stage, wfName)
 	}
+	if t.head.text("handoff_claim") != "" {
+		return refuse("%s already has a handoff in flight for %s; wait for it to finish", t.id, t.head.text("handoff_claim"))
+	}
+	t.head.set("handoff_claim", stage)
+	if err := writeText(t.path, render(t.head, t.body)); err != nil {
+		return err
+	}
 	if t.head.text("handoff") == "" {
 		kept := filepath.Join(filepath.Dir(t.path), fmt.Sprintf("%s.handoff-%s.md", t.id, stage))
 		if err := writeText(kept, string(data)); err != nil {
@@ -353,6 +363,8 @@ func handoffCmd(raw []string) error {
 		// clears it, so clear it here to leave a safe recovery path.
 		_, _ = update(t.id, func(cur *task) error {
 			cur.head.set("handoff", nil)
+			cur.head.set("handoff_claim", nil)
+			cur.head.set("pending_review", nil)
 			return nil
 		})
 		return err
@@ -372,12 +384,18 @@ func advance(id string, wf workflow, index int) error {
 			return err
 		}
 		if err := reviewCmd([]string{id}); err != nil {
+			_, _ = update(id, func(cur *task) error {
+				cur.head.set("pending_review", nil)
+				cur.head.set("handoff_claim", nil)
+				return nil
+			})
 			return err
 		}
 		_, _ = update(id, func(cur *task) error {
 			cur.head.set("stage", "reviewer")
 			cur.head.set("handoff", nil)
 			cur.head.set("pending_review", nil)
+			cur.head.set("handoff_claim", nil)
 			return nil
 		})
 		return nil
@@ -407,6 +425,9 @@ func launchNext(id string, wf workflow, index int) error {
 	argv := roleAgent(step, r, nil, cfg)
 	var previous string
 	if name := t.head.text("handoff"); name != "" {
+		if want := fmt.Sprintf("%s.handoff-%s.md", t.id, wf.steps[index-1]); name != want {
+			return refuse("%s: recorded handoff %q is not for stage %s", id, name, wf.steps[index-1])
+		}
 		data, err := os.ReadFile(filepath.Join(filepath.Dir(t.path), name))
 		if err != nil {
 			return refuse("%s: recorded handoff %s cannot be read: %v", id, name, err)
@@ -431,6 +452,7 @@ func launchNext(id string, wf workflow, index int) error {
 	_, err = update(id, func(cur *task) error {
 		cur.head.set("stage", step)
 		cur.head.set("handoff", nil)
+		cur.head.set("handoff_claim", nil)
 		cur.head.set("step", "workflow "+wf.name+": "+step)
 		return nil
 	})

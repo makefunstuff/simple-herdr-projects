@@ -38,6 +38,11 @@ func workerTerminal(id string) (string, error) {
 	return alive[0], nil
 }
 
+func workflowIsSeparate(name string) bool {
+	wf, err := loadWorkflow(name)
+	return err == nil && wf.mode == "separate"
+}
+
 // currentTerminal is the terminal to talk to for a task: exactly one live
 // terminal for its current workflow stage, or the worker otherwise.
 func currentTerminal(id string) (string, error) {
@@ -45,7 +50,7 @@ func currentTerminal(id string) (string, error) {
 	if err != nil {
 		return "", err
 	}
-	if stage := t.head.text("stage"); stage != "" && t.head.text("workflow") != "" {
+	if stage := t.head.text("stage"); stage != "" && t.head.text("workflow") != "" && workflowIsSeparate(t.head.text("workflow")) {
 		reply, err := hcJSON("ls", "--label", "herdr.task="+id)
 		if err != nil {
 			return "", err
@@ -369,6 +374,8 @@ func launch(spaceHead header, t task) (string, error) {
 			} else {
 				argv = roleAgent(wf.steps[0], r, nil, cfg)
 			}
+		} else if r, err := loadRole("worker", false); err == nil && len(r.agent) > 0 {
+			argv = r.agent
 		} else {
 			argv = cfg.words("worker") // config refuses an empty worker
 		}
@@ -437,7 +444,7 @@ func launchPrompt(t task, taskArgv []string) (string, []string, error) {
 	if wfName == "" {
 		if roleName := t.head.text("role"); roleName != "" {
 			if r, err := loadRole(roleName, true); err == nil {
-				return workerContract(t) + "\n" + fillRole(r.body, t), []string{"herdr.role=" + roleName, "herdr.stage=" + roleName}, nil
+				return workerContract(t) + "\n" + fillRole(r.body, t), []string{"herdr.role=worker"}, nil
 			}
 		}
 		return workerPrompt(t), []string{"herdr.role=worker"}, nil

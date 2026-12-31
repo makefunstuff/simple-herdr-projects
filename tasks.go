@@ -243,6 +243,9 @@ func addCmd(raw []string) error {
 	}
 	chosenRole := ""
 	if roleName, ok := a.value("role"); ok {
+		if roleName == "reviewer" || roleName == "assistant" || roleName == "coordinator" {
+			return refuse("--role %s is not a worker role; use it in a workflow or the review path", roleName)
+		}
 		if _, err := loadRole(roleName, true); err != nil {
 			return err
 		}
