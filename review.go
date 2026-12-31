@@ -215,16 +215,18 @@ func awaitReport(terminal, report string, baseline float64, delivery string) (st
 		const startupGrace = 65 * time.Second
 		settled := state == "idle" || state == "done" || state == "blocked" || state == "error"
 		if settled && !isFile(report) && turn <= baseline {
-			idleStreak++ // consecutive settled polls without progress, across status changes
-			if state == "idle" {
+			if state == "idle" || state == "done" {
 				if startupSince.IsZero() {
 					startupSince = time.Now()
 				}
 				if time.Since(startupSince) >= startupGrace {
-					return "", refuse("the reviewer in %s stayed idle without writing %s; no round recorded", terminal, report)
+					return "", refuse("the reviewer in %s stayed %s without writing %s; no round recorded", terminal, state, report)
 				}
-			} else if idleStreak >= 3 {
-				return "", refuse("the reviewer in %s stayed %s without writing %s; no round recorded", terminal, state, report)
+			} else {
+				idleStreak++
+				if idleStreak >= 3 {
+					return "", refuse("the reviewer in %s stayed %s without writing %s; no round recorded", terminal, state, report)
+				}
 			}
 		} else {
 			idleStreak, startupSince = 0, time.Time{}
