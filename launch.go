@@ -279,7 +279,7 @@ func start(id string, queued bool) (task, error) {
 		var unknown uncertainLaunch
 		if errors.As(err, &unknown) {
 			saveErr := markUncertain(id, unknown.reason)
-			msg := refuse("%s: launch outcome is unknown (%s); check Herdr for a new workspace or tab, close it, then remove uncertain from %s and set the task to todo", id, unknown.reason, tilde(t.path))
+			msg := refuse("%s: launch outcome is unknown (%s); check Herdr for a new workspace or tab, close it, then remove pending_launch and uncertain from %s and set the task to todo", id, unknown.reason, tilde(t.path))
 			if saveErr != nil {
 				return task{}, errors.Join(msg, saveErr)
 			}
@@ -551,6 +551,7 @@ func launch(spaceHead header, t task, plan workerLaunch) (string, string, error)
 		}
 		cur.head.set("launch_id", plan.launchID)
 		cur.head.set("pending_launch", plan.launchID)
+		cur.head.set("orphan", nil)
 		return nil
 	}); err != nil {
 		return "", "", err
@@ -573,7 +574,7 @@ func launch(spaceHead header, t task, plan workerLaunch) (string, string, error)
 		if errors.As(err, &reported) && reported.structured {
 			return "", "", err
 		}
-		return "", "", uncertainLaunch{err.Error()}
+		return "", "", uncertainLaunch{"herdr-app gave no definite reply"}
 	}
 	if terminal == "" {
 		// A reply that names no terminal is an unknown outcome: the launcher
@@ -666,7 +667,7 @@ func noPendingLaunch(t task) error {
 
 func noUncertain(t task) error {
 	if msg := t.head.text("uncertain"); msg != "" {
-		return refuse("%s: its last launch outcome is unknown (%s); check Herdr for its workspace, close it, then remove the uncertain line from %s", t.id, msg, tilde(t.path))
+		return refuse("%s: its last launch outcome is unknown (%s); check Herdr for its workspace, close it, then remove the pending_launch and uncertain lines from %s", t.id, msg, tilde(t.path))
 	}
 	return nil
 }
@@ -694,6 +695,33 @@ func noOrphan(t task) error {
 
 // stopTerminal kills a terminal and confirms it is gone, so nothing else is
 // started beside an agent that may still be writing.
+// spaceOpen checks Herdr's live space list; a close can be acknowledged and
+// still leave the space open.
+func spaceOpen(id string) (bool, error) {
+	spaces, err := herdrSpaces()
+	if err != nil {
+		return false, err
+	}
+	for _, space := range spaces {
+		if space.ID == id {
+			return true, nil
+		}
+	}
+	return false, nil
+}
+
+// cleanupTerminal stops a partially created terminal and names it if it will
+// not stop.
+func cleanupTerminal(terminal string, cause error) error {
+	if terminal == "" {
+		return cause
+	}
+	if err := stopTerminal(terminal); err != nil {
+		return errors.Join(cause, err)
+	}
+	return cause
+}
+
 func stopTerminal(terminal string) error {
 	if _, err := hc("kill", terminal); err != nil {
 		return refuse("cannot stop %s: %v; close it before retrying", terminal, err)
@@ -719,6 +747,13 @@ func release(before task, previous, workspace, terminal, launchID string) error 
 	var err error
 	if workspace != "" {
 		_, err = herdrApp("space.close", map[string]any{"id": workspace, "confirmed": true})
+		if err == nil {
+			if open, lsErr := spaceOpen(workspace); lsErr != nil {
+				err = lsErr
+			} else if open {
+				err = refuse("workspace %s is still open", workspace)
+			}
+		}
 	}
 	// Checked by address: a failed launch may never have gained its labels.
 	if terminal != "" {

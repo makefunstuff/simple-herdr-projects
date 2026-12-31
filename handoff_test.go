@@ -1501,3 +1501,121 @@ func TestResumeOwnershipChangeDoesNotTellOldAgentToRerun(t *testing.T) {
 		}
 	}
 }
+
+func TestSuccessorPromptHashAllowsSay(t *testing.T) {
+	f, id, handoff := startPlanned(t)
+	f.ok(handoff...)
+	launch := fmt.Sprint(f.header(id)["launch_id"])
+	_, prompts := f.agentLaunches(id)
+	f.fact("ls.json", map[string]any{"terminals": []any{map[string]any{
+		"address": "t11", "state": "live", "pid": 1,
+		"foreground": map[string]any{"pid": 2, "name": "pi", "argv": []any{"pi", prompts[1]}},
+		"labels":     map[string]any{"herdr.task": id, "herdr.stage": "worker", "herdr.launch": launch},
+	}}})
+	f.ok("ask", id, "Which check?")
+	f.ok("say", id, "Use tests")
+	if !hasCall(f.calls("hc.log"), "send", "--", "t11", "Use tests") {
+		t.Error("answer to the handoff successor failed")
+	}
+}
+
+func TestWorkspaceOnlyErrorStaysUncertainWhenCloseLeavesItOpen(t *testing.T) {
+	f := newFixture(t)
+	f.makeSpace("work")
+	id := f.addTask("Workspace only", "--status", "queued")
+	f.fact("workspace_only_error", true)
+	f.fact("spaces.json", map[string]any{"spaces": []any{map[string]any{"id": "sp-test", "folder": f.repo}}})
+	got := f.refused("start", id)
+	if !strings.Contains(got, "still open") && !strings.Contains(got, "partial workspace") {
+		t.Fatalf("workspace-only error: %s", got)
+	}
+	if header := f.header(id); header["status"] != "working" || header["pending_launch"] == nil {
+		t.Fatalf("open workspace was requeued: %v", header)
+	}
+}
+
+func TestOrphanClearedBeforeNewPendingLaunch(t *testing.T) {
+	f := newFixture(t)
+	f.makeSpace("work")
+	id := f.addTask("Orphan retry")
+	f.fact("label_fails", true)
+	f.fact("ls.json", map[string]any{"terminals": []any{map[string]any{"address": "t9", "state": "live"}}})
+	f.refused("start", id)
+	if f.header(id)["orphan"] != "t9" {
+		t.Fatalf("no orphan recorded: %v", f.header(id))
+	}
+	f.fact("ls.json", map[string]any{"terminals": []any{}})
+	f.unset("label_fails")
+	f.setStatus(id, "todo")
+	f.fact("app_slow", true)
+	starting := f.startBackground("start", id)
+	deadline := time.Now().Add(2 * time.Second)
+	for countLaunches(f.calls("app.log")) < 2 && time.Now().Before(deadline) {
+		time.Sleep(10 * time.Millisecond)
+	}
+	if err := starting.cmd.Process.Kill(); err != nil {
+		t.Fatal(err)
+	}
+	_ = f.waitBackground(starting)
+	header := f.header(id)
+	if header["orphan"] != nil || header["pending_launch"] == nil {
+		t.Fatalf("old orphan not cleared with new pending launch: %v", header)
+	}
+	f.setStatus(id, "todo")
+	f.fact("ls.json", map[string]any{"terminals": []any{map[string]any{"address": "t9", "state": "live"}}})
+	wantIn(t, f.refused("start", id), "pending_launch")
+}
+
+func TestPythonModuleEntryAndAnswer(t *testing.T) {
+	f := newFixture(t)
+	f.makeSpace("work")
+	f.writeStore("roles/mod.md", "---\nagent: [\"python3\", \"-m\", \"agent\"]\n---\nBuild it.\n")
+	id := f.addTask("Python module", "--role", "mod")
+	f.ok("start", id)
+	f.worker(id)
+	f.ok("ask", id, "Which check?")
+	f.fact("get.json", map[string]any{"state": "live", "pid": 1,
+		"foreground": map[string]any{"pid": 2, "name": "python3", "argv": []any{"python3", "-m", "agent"}}})
+	f.ok("say", id, "Use tests")
+}
+
+func TestLegacySuffixIdentity(t *testing.T) {
+	f := newFixture(t)
+	f.makeSpace("work")
+	f.writeConfig("---\nworker: [\"pi\"]\n---\n")
+	id := f.addTask("Legacy suffix")
+	f.setStatus(id, "working")
+	f.worker(id)
+	worktree := f.worktree(id)
+	if err := os.MkdirAll(worktree, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	f.transcript(worktree, "s-legacy", "You are the worker for task "+id+" in space work.", time.Hour)
+	f.ok("ask", id, "Which check?")
+	opening := "You are the worker for task " + id + " in space work."
+	f.fact("get.json", map[string]any{"state": "live", "pid": 1,
+		"foreground": map[string]any{"pid": 2, "name": "pi", "argv": []any{"pi", opening + "\nThe brief."}}})
+	f.ok("say", id, "Use tests")
+	f.fact("get.json", map[string]any{"state": "live", "pid": 1,
+		"foreground": map[string]any{"pid": 2, "name": "pi", "argv": []any{"pi", "--resume", "other-task-session"}}})
+	wantIn(t, f.refused("say", id, "Again"), "no confirmed agent")
+	f.fact("get.json", map[string]any{"state": "live", "pid": 1,
+		"foreground": map[string]any{"pid": 2, "name": "pi", "argv": []any{"pi", "--resume", "s-legacy"}}})
+	f.ok("say", id, "Again")
+}
+
+func TestFailureMarkersDoNotLeakLauncherDiagnostics(t *testing.T) {
+	f := newFixture(t)
+	f.makeSpace("work")
+	id := f.addTask("Loud failure")
+	f.fact("loud_failure", true)
+	f.refused("start", id)
+	for _, args := range [][]string{{"show", id}, {"list", "--json"}} {
+		if out := f.ok(args...); strings.Contains(out, "placeholder") {
+			t.Errorf("shp %v leaked launcher diagnostics: %s", args, out)
+		}
+	}
+	if header := f.header(id); header["uncertain"] == nil || strings.Contains(fmt.Sprint(header["uncertain"]), "placeholder") {
+		t.Fatalf("unsafe uncertain marker: %v", header)
+	}
+}

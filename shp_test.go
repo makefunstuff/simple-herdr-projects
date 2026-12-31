@@ -266,6 +266,14 @@ func fakeApp(state string, args []string) int {
 			fmt.Println(`{"space": "sp-test", "terminal": "t9", "error": "partial failure"}`)
 			return 1
 		}
+		if exists(filepath.Join(state, "workspace_only_error")) {
+			fmt.Println(`{"space": "sp-test", "error": "partial workspace"}`)
+			return 1
+		}
+		if exists(filepath.Join(state, "loud_failure")) {
+			fmt.Fprintln(os.Stderr, "herdr-app: TOKEN=placeholder")
+			return 1
+		}
 		if exists(filepath.Join(state, "missing_workspace")) {
 			fmt.Println(`{"tab": "tb-test", "terminal": "t9"}`)
 		} else {

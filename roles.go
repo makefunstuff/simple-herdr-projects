@@ -473,11 +473,15 @@ func handoffCmd(raw []string) error {
 	if err != nil {
 		return err
 	}
-	if err := validateReviewerFor(t, cfg); err != nil {
-		return err
-	}
 	if t.head.text("reviewed") == "1" {
 		return refuse("%s already completed its final handoff; use shp review for fixes", t.id)
+	}
+	reviewer, err := reviewRole(t)
+	if err != nil {
+		return err
+	}
+	if err := checkArgv("reviewer", roleAgent("reviewer", reviewer, nil, cfg)); err != nil {
+		return err
 	}
 	var next roleDef
 	var argv []string
@@ -486,27 +490,12 @@ func handoffCmd(raw []string) error {
 		if err != nil {
 			return err
 		}
-		cfg, err := config()
-		if err != nil {
-			return err
-		}
 		argv = roleAgent(next.name, next, nil, cfg)
 		if err := checkArgv(next.name, argv); err != nil {
 			return err
 		}
-	}
-	if next.name == "" {
-		next, err = reviewRole(t)
-		if err != nil {
-			return err
-		}
-		cfg, err := config()
-		if err != nil {
-			return err
-		}
-		if err := checkArgv(next.name, roleAgent(next.name, next, nil, cfg)); err != nil {
-			return err
-		}
+	} else {
+		next = reviewer
 	}
 	if _, err := update(t.id, func(cur *task) error {
 		if err := checkHandoffState(t, *cur); err != nil {
@@ -523,7 +512,7 @@ func handoffCmd(raw []string) error {
 	}
 	handoffPath := tilde(filepath.Join(filepath.Dir(t.path), fmt.Sprintf("%s.handoff-%s.md", t.id, wantStage)))
 	if next.name == "reviewer" {
-		err = runReview(t.id, a.bools["again"], true, next)
+		err = runReview(t.id, a.bools["again"], true, next, cfg)
 	} else {
 		err = launchNext(t, wf, next, argv, handoffPath)
 	}
@@ -585,7 +574,7 @@ func launchNext(t task, wf workflow, r roleDef, argv []string, previous string) 
 		var reported herdrError
 		if terminal != "" {
 			if stopErr := stopTerminal(terminal); stopErr != nil {
-				_ = setSuccessorUncertain(id, err.Error())
+				_ = setSuccessorUncertain(id, "herdr-app gave no definite reply")
 				return refuse("%s: the successor launch failed and its terminal %s could not be stopped: %v; close it, then remove the successor and successor_uncertain lines from %s and retry", id, terminal, stopErr, tilde(t.path))
 			}
 			_ = setSuccessor(id, "")
@@ -597,8 +586,8 @@ func launchNext(t task, wf workflow, r roleDef, argv []string, previous string) 
 			removeLaunchArgv(id, launchID)
 			return err
 		}
-		_ = setSuccessorUncertain(id, err.Error())
-		return refuse("%s: the successor launch outcome is unknown (%v); check Herdr for a new %s tab, close it, then remove the successor and successor_uncertain lines from %s and retry the handoff", id, err, step, tilde(t.path))
+		_ = setSuccessorUncertain(id, "herdr-app gave no definite reply")
+		return refuse("%s: the successor launch outcome is unknown; check Herdr for a new %s tab, close it, then remove the successor and successor_uncertain lines from %s and retry the handoff", id, step, tilde(t.path))
 	}
 	// Until it takes over, the task names the new terminal, so no retry
 	// starts a second successor beside one that would not stop.
@@ -635,6 +624,8 @@ func launchNext(t task, wf workflow, r roleDef, argv []string, previous string) 
 		cur.head.set("previous_launch", prevLaunchID)
 		cur.head.set("handoff_in", fmt.Sprintf("%s.handoff-%s.md", t.id, previousStage))
 		cur.head.set("step", "workflow "+wf.name+": "+step)
+		cur.head.set("prompt_sha", textHash(prompt))
+		cur.head.set("resumed_session", nil)
 		return nil
 	}); err != nil {
 		return fail(err)

@@ -20,6 +20,7 @@ import (
 type agentTab struct {
 	who      string   // "space work's Assistant" or a task id
 	taskID   string   // the task, when this is a worker tab
+	launchID string   // the task launch this tab belongs to
 	terminal string   // its hc address
 	folder   string   // where its agent ran, so where Claude kept the session
 	argv     []string // the role's argv
@@ -250,6 +251,7 @@ func agentTabs() (tabs []agentTab, failed bool, err error) {
 			tabs = append(tabs, agentTab{
 				who:      t.id,
 				taskID:   t.id,
+				launchID: t.head.text("launch_id"),
 				ready:    status == "ready",
 				terminal: terminal,
 				folder:   expand(t.head.text("worktree")),
@@ -387,9 +389,17 @@ func resume(tab agentTab, session string) error {
 	}
 	message := tab.message
 	if tab.taskID != "" {
+		unlock, err := lockTaskFile(tab.taskID, "routing", true)
+		if err != nil {
+			return err
+		}
+		defer unlock()
 		current, err := loadTask(tab.taskID)
 		if err != nil {
 			return refuse("typed the resume of %s, but task %s: %v; it was not told of the restart", session, tab.taskID, err)
+		}
+		if tab.launchID != "" && current.head.text("launch_id") != tab.launchID {
+			return refuse("typed the resume of %s, but task %s changed owner while resuming; %s was not told to rerun", session, tab.taskID, tab.terminal)
 		}
 		if !resumeStatuses[current.head.text("status")] {
 			return refuse("typed the resume of %s, but task %s is now %s; %s was not told to rerun", session, tab.taskID, current.head.text("status"), tab.terminal)

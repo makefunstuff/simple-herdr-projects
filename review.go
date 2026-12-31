@@ -54,12 +54,12 @@ func reviewCmd(raw []string) error {
 		return err
 	}
 	defer unlock()
-	return runReview(id, a.bools["again"], false, roleDef{})
+	return runReview(id, a.bools["again"], false, roleDef{}, header{})
 }
 
 // runReview is called with the task operation lock held. A final handoff
 // records the round and workflow completion together.
-func runReview(id string, again, finalHandoff bool, reviewer roleDef) error {
+func runReview(id string, again, finalHandoff bool, reviewer roleDef, cfg header) error {
 	t, err := loadTask(id)
 	if err != nil {
 		return err
@@ -74,9 +74,11 @@ func runReview(id string, again, finalHandoff bool, reviewer roleDef) error {
 	} else if err := workflowGate(t); err != nil {
 		return err
 	}
-	cfg, err := config()
-	if err != nil {
-		return err
+	if len(cfg.fields) == 0 {
+		cfg, err = config()
+		if err != nil {
+			return err
+		}
 	}
 	if reviewer.name == "" {
 		reviewer, err = reviewRole(t)
@@ -124,21 +126,21 @@ func runReview(id string, again, finalHandoff bool, reviewer roleDef) error {
 		payload["space"] = workspace
 	}
 	reply, err := herdrApp("tab.new", payload)
-	if err != nil {
-		return err
-	}
 	terminal, _ := reply["terminal"].(string)
+	if err != nil {
+		return cleanupTerminal(terminal, err)
+	}
 	if terminal == "" {
 		return refuse("herdr-app made no reviewer terminal for %s", id)
 	}
 	if _, err := hc("label", terminal, "herdr.task="+id, "herdr.role=reviewer"); err != nil {
-		return err
+		return cleanupTerminal(terminal, err)
 	}
 	if err := deliver(terminal, id, reviewerArgv, prompt); err != nil && !isFile(report) {
 		if strings.Contains(err.Error(), "exited right after launch") {
 			return refuse("the reviewer in %s ended without writing %s; no round recorded", terminal, report)
 		}
-		return err
+		return cleanupTerminal(terminal, err)
 	}
 	kill(previous)
 	fmt.Printf("%s: round %d is with the reviewer in %s\n", id, round, terminal)
@@ -212,7 +214,7 @@ func reviewerWait(terminal, report string, argv []string, promptHash string) err
 	if err != nil {
 		return err
 	}
-	if reply["state"] != "live" || !agentForegroundFor(reply, argv, promptHash, "") {
+	if reply["state"] != "live" || !agentForegroundFor(reply, argv, promptHash, "", "", "") {
 		if isFile(report) { // written just before the reviewer ended
 			return nil
 		}

@@ -132,10 +132,10 @@ func startCoordinator(name string) error {
 		"argv":   argv,
 		"task":   prompt,
 	})
-	if err != nil {
-		return err
-	}
 	terminal, _ := reply["terminal"].(string)
+	if err != nil {
+		return cleanupTerminal(terminal, err)
+	}
 	if terminal == "" {
 		return refuse("herdr-app made no Assistant terminal for space %s", name)
 	}
