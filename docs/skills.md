@@ -23,8 +23,7 @@ Run from this repo checkout; the installer copies standalone files (never links 
 ```sh
 sh scripts/install-skills.sh           # install missing files; identical files are a no-op
 sh scripts/install-skills.sh --check   # show what would change; write nothing
-sh scripts/install-skills.sh --force   # update differing copies of our files
-sh scripts/install-skills.sh --remove  # remove our files; --force also removes edited copies
+sh scripts/install-skills.sh --remove  # remove only unmodified files this script installed
 ```
 
 Targets:
@@ -37,7 +36,7 @@ Targets:
 | Pi | `~/.agents/skills/<name>/SKILL.md` | `~/.pi/agent/prompts/<name>.md` forwarding `/name` + `$ARGUMENTS` to the shared skill |
 | Mistral Vibe | `~/.agents/skills/<name>/SKILL.md` | — |
 
-Re-running is safe. A destination that exists and differs from the repo copy is kept and reported as a conflict unless `--force` is given. The installer refuses to write through a symlinked path or treat a directory as a file, and `--remove` cleans only the twelve installed files and empty skill folders. It never touches `~/.herdr/simple`, `config.md`, settings or other skills.
+Re-running is safe. A destination that exists and differs from the repo copy is always kept and reported as a conflict. To update or remove a conflicting file, compare it (`diff <installed> <repo copy>`), move it aside yourself (`mv <installed> <installed>.bak`), then re-run the installer. The installer refuses to write through a symlinked path or treat a directory as a file, and removes empty skill folders only after removing a verified shipped file. It never touches `~/.herdr/simple`, `config.md`, settings or other skills.
 
 Manual removal: prefer `--remove`; it touches only the twelve installed files and empty folders.
 
@@ -53,7 +52,7 @@ Names are the same everywhere: `/coordinator-mode [space]`, `/implementer-mode [
 | Pi | `/shp-project-init`, `/coordinator-mode work`, `/implementer-mode WORK-3`, `/reviewer-mode WORK-3` (native `/skill:implementer-mode WORK-3` also works) | `/reload`; `/` completion shows `/name` templates and `/skill:name` commands |
 | Mistral Vibe | `/shp-project-init`, `/coordinator-mode work`, `/implementer-mode WORK-3`, `/reviewer-mode WORK-3 /tmp/report.md` | `/skills` lists scope and source; `/reload` if a change does not show |
 
-Notes: Codex uses `/skills` or `$name`; Antigravity and Vibe turn Agent Skills into `/name` commands; Pi uses `/skill:name`, with the thin prompt adapters adding `/name`; Claude Code uses `/name`. Automatic `shp resume` remains Claude only; `/shp-project-init` remembers the caller's harness for future coordinator launches when identifiable.
+Notes: Codex uses `/skills` or `$name`; Antigravity and Vibe turn Agent Skills into `/name` commands; Pi uses `/skill:name`, with the thin prompt adapters adding `/name`; Claude Code uses `/name`. Automatic `shp resume` remains Claude only and refuses a Claude worker or coordinator argv without `--model`, so ask for a model when choosing Claude for those roles. `/shp-project-init` remembers the caller's harness for future coordinator launches when identifiable, without shadowing a matching global launch choice.
 
 ## Example: init, then roles
 
@@ -63,7 +62,7 @@ In a repo checkout, in any harness above:
 /shp-project-init
 ```
 
-It identifies the repo, creates or finds the space, asks together for missing implementer (worker) and reviewer harness/model/argv choices, shows the effective choices (`shp space configure <space> --expect-folder <root>`), persists them for this space only, and leaves this conversation as coordinator without launching another coordinator or starting tasks. Re-running is safe: brief, metadata and unchanged settings stay; `--expect-folder` refuses a misaddressed space. Existing folder-only spaces (no `base`) are preserved and cannot start tasks; `shp space add` only adds git repos.
+It identifies the repo or owning space (including from inside a task worktree), creates or finds the space, asks together for missing implementer (worker) and reviewer harness/model/argv choices (including `--model` for Claude), shows the effective choices (`shp space configure <space> --expect-folder <root>`), persists them for this space only, and leaves this conversation as coordinator without launching another coordinator or starting tasks. Re-running is safe: brief, metadata and unchanged settings stay; `--expect-folder` refuses a misaddressed space. Existing folder-only spaces (no `base`) are preserved and cannot start tasks; `shp space add` only adds git repos.
 
 Then, in fresh agents:
 

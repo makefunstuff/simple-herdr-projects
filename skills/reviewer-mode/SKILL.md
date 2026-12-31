@@ -17,10 +17,16 @@ The store is `~/.herdr/simple/`. Task files are `~/.herdr/simple/spaces/<space>/
 
 Read the task file, the space brief, the repo's `AGENTS.md` or `CLAUDE.md`, and the task's review/brief history as needed. If you authored the change under review, refuse politely and ask for an independent reviewer; never self-review.
 
+## Verify the checkout before reviewing
+
+- In the task `worktree`, check that `git rev-parse --abbrev-ref HEAD` equals the task header's `branch` and that `git status --porcelain` is empty. If not, stop and report that the checkout is not the assigned branch or has uncommitted changes; do not review it.
+- Pin the commit you are reviewing: `git rev-parse HEAD` at the start. If the task's `reviewed_commit` is present and matches that commit, review it; if it differs, review the pinned `HEAD` and say so. Use the space header's `base` branch, not a guessed one.
+- Run checks only in that clean checkout at the pinned commit. After the checks, run `git rev-parse HEAD` again; if it changed, stop and report that the work moved during review rather than mixing commits.
+
 ## What to check and report
 
-- Review the exact committed work: the diff of the task branch against the space `base` (`git -C <worktree> diff <base>...HEAD`, or the recorded `reviewed_commit` when it matches `HEAD`), and run the project's checks listed in the space header. Name the commit and checks you ran.
-- Never edit files, commit, push, run state-changing shp commands, or change the task header. Do not call `shp review`, `shp reviewed`, `shp ready`, `shp accept`, `shp done`, `shp reopen` or `shp start`.
+- Review the exact committed work: the diff of the pinned commit against the space `base` (`git -C <worktree> diff <base>...<pinned>`), and run the project's checks listed in the space header. Name the commit and checks you ran.
+- Never edit files (including a dirty checkout), commit, push, run state-changing shp commands, or change the task header. Do not call `shp review`, `shp reviewed`, `shp ready`, `shp accept`, `shp done`, `shp reopen` or `shp start`.
 - Report findings with concrete severity tags:
   - `blocker`: wrong, breaks something, or unsafe.
   - `major`: should be fixed before merging.
@@ -41,7 +47,7 @@ Read the task file, the space brief, the repo's `AGENTS.md` or `CLAUDE.md`, and 
 
 ## Examples
 
-- `/reviewer-mode WORK-3`: read task WORK-3, review `git diff main...HEAD` in its worktree, run its checks, and report blocker/major/minor findings (and write the report file only if asked).
+- `/reviewer-mode WORK-3`: read task WORK-3, verify its branch and clean worktree, pin `HEAD`, review `git diff <space base>...<pinned>` in its worktree, run its checks, and report blocker/major/minor findings (and write the report file only if asked).
 - `/reviewer-mode` inside the task worktree: resolve WORK-3 from its worktree header and review it.
 - `/reviewer-mode WORK-3 /tmp/report.md`: write the requested report to that path with the `blocker`/`major`/`minor` header.
 - `/reviewer-mode` with no task in the repo root: ask which task to review.

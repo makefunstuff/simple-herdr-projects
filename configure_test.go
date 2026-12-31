@@ -1,7 +1,6 @@
 package main
 
 import (
-	"encoding/json"
 	"os"
 	"path/filepath"
 	"strings"
@@ -57,13 +56,19 @@ func TestSpaceConfigure(t *testing.T) {
 		wantIn(t, string(mustRead(t, path)), "The brief.\n")
 	})
 
-	t.Run("read-only call prints effective choices", func(t *testing.T) {
+	t.Run("read-only call prints effective choices with argument boundaries", func(t *testing.T) {
 		f := newFixture(t)
 		f.makeSpace("work")
 		f.writeConfig("---\nworker: [\"pi\", \"--model\", \"small\"]\n---\n")
 		out := f.ok("space", "configure", "work")
 		wantIn(t, out, "work worker: pi --model small (config)")
 		wantIn(t, out, "work reviewer: pi (config)")
+		f.ok("space", "configure", "work", "--worker", `["pi", "--model", "a b"]`)
+		out = f.ok("space", "configure", "work")
+		wantIn(t, out, `work worker: pi --model 'a b' (space)`)
+		if strings.Contains(out, "pi --model a b") {
+			t.Errorf("ambiguous argv display: %s", out)
+		}
 	})
 
 	t.Run("invalid input leaves the space and global config alone", func(t *testing.T) {
@@ -121,31 +126,20 @@ func mustRead(t *testing.T, path string) []byte {
 	return data
 }
 
-// launchArgv is the argv of the last space.new launch (a worker) or tab.new
-// (a reviewer or Assistant).
-func (f *fixture) launchArgv(t *testing.T, command string) []any {
+// namedPayload is the last herdr-app call's payload for a command, optionally
+// narrowed to a decoded name field (Assistant or Review).
+func namedPayload(t *testing.T, f *fixture, command, name string) map[string]any {
 	t.Helper()
-	var argv []any
-	for _, call := range f.calls("app.log") {
-		if len(call) != 3 || call[1] != command {
-			continue
-		}
-		var payload map[string]any
-		if err := jsonUnmarshal(call[2], &payload); err != nil {
-			continue
-		}
-		if command == "space.new" && payload["argv"] != nil {
-			argv, _ = payload["argv"].([]any)
-		}
-		if command == "tab.new" && strings.Contains(call[2], `"name":"Review"`) {
-			argv, _ = payload["argv"].([]any)
+	var found map[string]any
+	for _, payload := range f.appCalls(command) {
+		if name == "" || payload["name"] == name {
+			found = payload
 		}
 	}
-	return argv
-}
-
-func jsonUnmarshal(text string, value any) error {
-	return json.Unmarshal([]byte(text), value)
+	if found == nil {
+		t.Fatalf("no %s payload named %q", command, name)
+	}
+	return found
 }
 
 func TestRolePrecedence(t *testing.T) {
@@ -156,13 +150,13 @@ func TestRolePrecedence(t *testing.T) {
 		f.ok("space", "configure", "work", "--worker", `["claude", "--model", "opus"]`)
 		id := f.addTask("uses the space worker")
 		f.ok("start", id)
-		got := f.launchArgv(t, "space.new")
-		wantField(t, map[string]any{"argv": got}, "argv", []any{"claude", "--model", "opus"})
+		payload := namedPayload(t, f, "space.new", "")
+		wantField(t, payload, "argv", []any{"claude", "--model", "opus"})
 
 		second := f.addTask("uses the task agent", "--agent", `["codex", "--model", "gpt-6"]`)
 		f.ok("start", second)
-		got = f.launchArgv(t, "space.new")
-		wantField(t, map[string]any{"argv": got}, "argv", []any{"codex", "--model", "gpt-6"})
+		payload = namedPayload(t, f, "space.new", "")
+		wantField(t, payload, "argv", []any{"codex", "--model", "gpt-6"})
 	})
 
 	t.Run("review launch uses the space reviewer over the global config", func(t *testing.T) {
@@ -176,8 +170,8 @@ func TestRolePrecedence(t *testing.T) {
 		worktree := f.worktree(id)
 		f.commit(worktree, "feature.txt", "x\n")
 		f.ok("review", id)
-		got := f.launchArgv(t, "tab.new")
-		wantField(t, map[string]any{"argv": got}, "argv", []any{"codex", "--model", "gpt-6"})
+		payload := namedPayload(t, f, "tab.new", "Review")
+		wantField(t, payload, "argv", []any{"codex", "--model", "gpt-6"})
 	})
 
 	t.Run("coordinator launch uses the space coordinator over the global config", func(t *testing.T) {
@@ -186,16 +180,35 @@ func TestRolePrecedence(t *testing.T) {
 		f.makeSpace("work")
 		f.ok("space", "configure", "work", "--coordinator", `["claude", "--model", "opus"]`)
 		f.ok("space", "start", "work")
-		var argv []any
-		for _, call := range f.calls("app.log") {
-			if len(call) == 3 && call[1] == "tab.new" && strings.Contains(call[2], `"name":"Assistant"`) {
-				var payload map[string]any
-				if err := jsonUnmarshal(call[2], &payload); err == nil {
-					argv, _ = payload["argv"].([]any)
-				}
-			}
+		payload := namedPayload(t, f, "tab.new", "Assistant")
+		wantField(t, payload, "argv", []any{"claude", "--model", "opus"})
+	})
+
+	t.Run("queued launches keep distinct space overrides and fall back to config", func(t *testing.T) {
+		f := newFixture(t)
+		f.writeConfig("---\nworker: [\"pi\", \"--model\", \"global\"]\nreviewer: [\"pi\"]\ncoordinator: [\"pi\"]\nmax_running: 10\n---\n")
+		repos := map[string]string{}
+		for _, name := range []string{"one", "two", "three"} {
+			repos[name] = f.makeRepo(name)
+			f.ok("space", "add", name, "--folder", repos[name])
 		}
-		wantField(t, map[string]any{"argv": argv}, "argv", []any{"claude", "--model", "opus"})
+		f.ok("space", "configure", "one", "--worker", `["claude", "--model", "one"]`)
+		f.ok("space", "configure", "two", "--worker", `["codex", "--model", "two"]`)
+		one := strings.TrimSpace(f.ok("add", "one task", "--space", "one", "--status", "queued"))
+		two := strings.TrimSpace(f.ok("add", "two task", "--space", "two", "--status", "queued"))
+		f.ok("tick")
+		wantLaunch(t, f, one, []any{"claude", "--model", "one"})
+		wantLaunch(t, f, two, []any{"codex", "--model", "two"})
+
+		// Clearing one space's override leaves the other alone and uses config.
+		f.ok("space", "configure", "two", "--clear-worker")
+		three := strings.TrimSpace(f.ok("add", "three task", "--space", "three", "--status", "queued"))
+		twoAgain := strings.TrimSpace(f.ok("add", "two again", "--space", "two", "--status", "queued"))
+		oneAgain := strings.TrimSpace(f.ok("add", "one again", "--space", "one", "--status", "queued"))
+		f.ok("tick")
+		wantLaunch(t, f, three, []any{"pi", "--model", "global"})
+		wantLaunch(t, f, twoAgain, []any{"pi", "--model", "global"})
+		wantLaunch(t, f, oneAgain, []any{"claude", "--model", "one"})
 	})
 
 	t.Run("resume prefers a task's agent over the space worker", func(t *testing.T) {
@@ -259,9 +272,26 @@ func TestRolePrecedence(t *testing.T) {
 	})
 }
 
+// wantLaunch checks the argv of the space.new launch for task id.
+func wantLaunch(t *testing.T, f *fixture, id string, argv []any) {
+	t.Helper()
+	for _, payload := range f.appCalls("space.new") {
+		name, _ := payload["name"].(string)
+		if strings.HasPrefix(name, id+" ") {
+			wantField(t, payload, "argv", argv)
+			return
+		}
+	}
+	t.Fatalf("no launch for %s", id)
+}
+
 func TestSpaceConfigureHelp(t *testing.T) {
 	f := newFixture(t)
 	out := f.ok("space", "configure", "--help")
 	wantIn(t, out, "usage: shp space configure")
 	wantIn(t, f.ok("space", "--help"), "configure")
+	got := f.shp("", "space")
+	if got.code != 2 || !strings.Contains(got.stderr, "configure") {
+		t.Errorf("missing space command diagnostic: %d %q", got.code, got.stderr)
+	}
 }

@@ -24,6 +24,12 @@ func installSkills(t *testing.T, home string, args ...string) (string, int) {
 
 func TestInstallSkills(t *testing.T) {
 	names := []string{"coordinator-mode", "implementer-mode", "reviewer-mode", "shp-project-init"}
+	arguments := map[string]string{
+		"coordinator-mode": "work",
+		"implementer-mode": "WORK-3",
+		"reviewer-mode":    "WORK-3 /tmp/report.md",
+		"shp-project-init": "~/work/app",
+	}
 
 	t.Run("installs all four skills for all five harnesses and repeats safely", func(t *testing.T) {
 		home := t.TempDir()
@@ -47,12 +53,10 @@ func TestInstallSkills(t *testing.T) {
 					t.Errorf("%s SKILL.md carries nonportable frontmatter %q", name, bad)
 				}
 			}
-			targets := []string{
+			for _, target := range []string{
 				filepath.Join(home, ".agents", "skills", name, "SKILL.md"),
 				filepath.Join(home, ".claude", "skills", name, "SKILL.md"),
-				filepath.Join(home, ".agents", "skills", name, "SKILL.md"),
-			}
-			for _, target := range targets {
+			} {
 				info, err := os.Lstat(target)
 				if err != nil {
 					t.Fatalf("%s: %v", target, err)
@@ -70,13 +74,27 @@ func TestInstallSkills(t *testing.T) {
 			if err != nil {
 				t.Fatalf("%s: %v", adapterPath, err)
 			}
-			for _, want := range []string{"$ARGUMENTS", "~/.agents/skills/" + name + "/SKILL.md", "argument-hint:"} {
+			own := "~/.agents/skills/" + name + "/SKILL.md"
+			for _, want := range []string{"$ARGUMENTS", own, "argument-hint:"} {
 				if !strings.Contains(string(adapter), want) {
 					t.Errorf("Pi adapter %s lacks %q", name, want)
 				}
 			}
-			if got := strings.ReplaceAll(string(adapter), "$ARGUMENTS", "WORK-3"); strings.Contains(got, "$ARGUMENTS") || !strings.Contains(got, "WORK-3") {
-				t.Errorf("Pi adapter %s did not forward arguments", name)
+			// Each adapter forwards its role's arguments (space, task/report, folder)
+			// to its own skill, including the empty invocation.
+			for _, arg := range []string{arguments[name], ""} {
+				got := strings.ReplaceAll(string(adapter), "$ARGUMENTS", arg)
+				if strings.Contains(got, "$ARGUMENTS") || !strings.Contains(got, own) {
+					t.Errorf("Pi adapter %s does not forward %q to %s", name, arg, own)
+				}
+				if arg != "" && !strings.Contains(got, arg) {
+					t.Errorf("Pi adapter %s dropped its arguments %q", name, arg)
+				}
+				for _, other := range names {
+					if other != name && strings.Contains(got, other) {
+						t.Errorf("Pi adapter %s mentions %s", name, other)
+					}
+				}
 			}
 		}
 
@@ -91,18 +109,23 @@ func TestInstallSkills(t *testing.T) {
 		}
 	})
 
-	t.Run("warns on conflicting customization, keeps it without --force, and check writes nothing", func(t *testing.T) {
+	t.Run("keeps a conflicting customization, and a manual move aside lets it update", func(t *testing.T) {
 		home := t.TempDir()
 		installSkills(t, home)
 		custom := filepath.Join(home, ".claude", "skills", "reviewer-mode", "SKILL.md")
 		if err := os.WriteFile(custom, []byte("my custom reviewer\n"), 0o644); err != nil {
 			t.Fatal(err)
 		}
-		if out, code := installSkills(t, home, "--check"); code == 0 || !strings.Contains(out, "would update "+custom) {
+		if out, code := installSkills(t, home, "--check"); code == 0 || !strings.Contains(out, "conflict: "+custom+" differs") {
 			t.Errorf("--check exited %d:\n%s", code, out)
 		}
 		if got, _ := os.ReadFile(custom); string(got) != "my custom reviewer\n" {
 			t.Errorf("--check wrote to %s", custom)
+		}
+		// Make one missing prompt to check that a conflict does not stop other files.
+		prompt := filepath.Join(home, ".pi", "agent", "prompts", "reviewer-mode.md")
+		if err := os.Remove(prompt); err != nil {
+			t.Fatal(err)
 		}
 		out, code := installSkills(t, home)
 		if code == 0 || !strings.Contains(out, "conflict: kept "+custom) {
@@ -111,20 +134,30 @@ func TestInstallSkills(t *testing.T) {
 		if got, _ := os.ReadFile(custom); string(got) != "my custom reviewer\n" {
 			t.Errorf("conflict overwrote the customization: %q", got)
 		}
-		// Other missing files were still installed after a conflict.
-		if _, err := os.Stat(filepath.Join(home, ".pi", "agent", "prompts", "reviewer-mode.md")); err != nil {
+		if _, err := os.Stat(prompt); err != nil {
 			t.Errorf("install stopped at the conflict: %v", err)
 		}
-		if out, code := installSkills(t, home, "--force"); code != 0 || !strings.Contains(out, "updated "+custom) {
-			t.Fatalf("--force install exited %d:\n%s", code, out)
+		if out, code := installSkills(t, home, "--force"); code != 2 || !strings.Contains(out, "unknown option") {
+			t.Fatalf("--force is gone: exited %d:\n%s", code, out)
+		}
+		// Compare, move the conflict aside, and reinstall: the backup stays.
+		backup := custom + ".bak"
+		if err := os.Rename(custom, backup); err != nil {
+			t.Fatal(err)
+		}
+		if out, code := installSkills(t, home); code != 0 || !strings.Contains(out, "installed "+custom) {
+			t.Fatalf("reinstall after moving aside exited %d:\n%s", code, out)
 		}
 		src, _ := os.ReadFile(filepath.Join("skills", "reviewer-mode", "SKILL.md"))
 		if got, _ := os.ReadFile(custom); string(got) != string(src) {
-			t.Errorf("--force did not update %s", custom)
+			t.Errorf("reinstall did not install %s", custom)
+		}
+		if got, _ := os.ReadFile(backup); string(got) != "my custom reviewer\n" {
+			t.Errorf("backup lost: %q", got)
 		}
 	})
 
-	t.Run("removal removes only our files and keeps unrelated skills", func(t *testing.T) {
+	t.Run("removal removes only unmodified files and keeps unrelated skills", func(t *testing.T) {
 		home := t.TempDir()
 		installSkills(t, home)
 		other := filepath.Join(home, ".agents", "skills", "other-skill", "SKILL.md")
@@ -174,9 +207,9 @@ func TestInstallSkills(t *testing.T) {
 	t.Run("skills carry the role rules, invocation examples and no machine paths", func(t *testing.T) {
 		wants := map[string][]string{
 			"coordinator-mode": {"/coordinator-mode work", "Never write or edit code", "Only the person accepts", "shp say", "shp list --space"},
-			"implementer-mode": {"/implementer-mode WORK-3", "Never self-review", "Never accept, merge", "shp status", "shp ask", "shp review", "shp ready", "Only the person accepts"},
-			"reviewer-mode":    {"/reviewer-mode WORK-3", "blocker: <n>", "major: <n>", "minor: <n>", "Never edit files", "self-review", "/tmp/report.md"},
-			"shp-project-init": {"/shp-project-init", "--expect-folder", "--worker", "--reviewer", "--coordinator", "do not start any tasks", "global config", "folder-only"},
+			"implementer-mode": {"/implementer-mode WORK-3", "Never self-review", "Never accept, merge", "shp status", "shp ask", "shp review", "shp ready", "Only the person accepts", "herdr.role=worker", "PAUSED:", "STOPPED:", "explicit handoff"},
+			"reviewer-mode":    {"/reviewer-mode WORK-3", "blocker: <n>", "major: <n>", "minor: <n>", "Never edit files", "self-review", "/tmp/report.md", "git status --porcelain", "pinned"},
+			"shp-project-init": {"/shp-project-init", "--expect-folder", "--worker", "--reviewer", "--coordinator", "do not start any tasks", "global config", "folder-only", "worktree", "--model"},
 		}
 		for name, lists := range wants {
 			data, err := os.ReadFile(filepath.Join("skills", name, "SKILL.md"))
@@ -199,7 +232,7 @@ func TestInstallSkills(t *testing.T) {
 }
 
 func TestInstallSkillsSafety(t *testing.T) {
-	t.Run("refuses to write through a symlinked destination or parent", func(t *testing.T) {
+	t.Run("refuses a symlinked destination or parent and skips its Pi prompt", func(t *testing.T) {
 		home := t.TempDir()
 		outside := t.TempDir()
 		target := filepath.Join(outside, "target.md")
@@ -220,14 +253,12 @@ func TestInstallSkillsSafety(t *testing.T) {
 		if got, _ := os.ReadFile(target); string(got) != "outside\n" {
 			t.Errorf("install wrote through the symlink: %q", got)
 		}
-		if out, code := installSkills(t, home, "--force"); code == 0 || !strings.Contains(out, "symlink") {
-			t.Fatalf("--force through symlink exited %d:\n%s", code, out)
-		}
-		if got, _ := os.ReadFile(target); string(got) != "outside\n" {
-			t.Errorf("--force wrote through the symlink: %q", got)
+		// Shared skill did install, so its Pi prompt is fine for this case.
+		if _, err := os.Stat(filepath.Join(home, ".pi", "agent", "prompts", "coordinator-mode.md")); err != nil {
+			t.Errorf("prompt missing when shared skill was installed: %v", err)
 		}
 
-		// A symlinked skill directory must not receive new files either.
+		// A symlinked shared skill directory must receive no files and no Pi prompt.
 		home2 := t.TempDir()
 		dirTarget := filepath.Join(t.TempDir(), "outside-dir")
 		if err := os.MkdirAll(dirTarget, 0o755); err != nil {
@@ -247,6 +278,34 @@ func TestInstallSkillsSafety(t *testing.T) {
 		if _, err := os.Stat(filepath.Join(dirTarget, "SKILL.md")); !os.IsNotExist(err) {
 			t.Errorf("install wrote into the symlinked directory")
 		}
+		if _, err := os.Stat(filepath.Join(home2, ".pi", "agent", "prompts", "shp-project-init.md")); !os.IsNotExist(err) {
+			t.Errorf("Pi prompt installed without its shared skill")
+		}
+	})
+
+	t.Run("never installs a Pi prompt whose shared skill is a customization", func(t *testing.T) {
+		home := t.TempDir()
+		shared := filepath.Join(home, ".agents", "skills", "reviewer-mode", "SKILL.md")
+		if err := os.MkdirAll(filepath.Dir(shared), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(shared, []byte("my custom shared skill\n"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		out, code := installSkills(t, home)
+		if code == 0 || !strings.Contains(out, "conflict: kept "+shared) || !strings.Contains(out, "skipped "+filepath.Join(home, ".pi", "agent", "prompts", "reviewer-mode.md")) {
+			t.Fatalf("install with custom shared skill exited %d:\n%s", code, out)
+		}
+		if got, _ := os.ReadFile(shared); string(got) != "my custom shared skill\n" {
+			t.Errorf("shared customization changed: %q", got)
+		}
+		if _, err := os.Stat(filepath.Join(home, ".pi", "agent", "prompts", "reviewer-mode.md")); !os.IsNotExist(err) {
+			t.Errorf("Pi prompt points at a custom shared skill")
+		}
+		// Other roles still installed their prompts.
+		if _, err := os.Stat(filepath.Join(home, ".pi", "agent", "prompts", "implementer-mode.md")); err != nil {
+			t.Errorf("other prompts were skipped: %v", err)
+		}
 	})
 
 	t.Run("never treats a directory at a destination as a regular file", func(t *testing.T) {
@@ -262,15 +321,12 @@ func TestInstallSkillsSafety(t *testing.T) {
 		if _, err := os.Stat(dir); err != nil {
 			t.Errorf("directory destination was removed: %v", err)
 		}
-		if out, code := installSkills(t, home, "--force"); code == 0 || !strings.Contains(out, "directory") {
-			t.Fatalf("--force over directory exited %d:\n%s", code, out)
-		}
 		if out, code := installSkills(t, home, "--remove"); code == 0 || !strings.Contains(out, "conflict: kept "+dir) {
 			t.Fatalf("remove over directory exited %d:\n%s", code, out)
 		}
 	})
 
-	t.Run("remove keeps a symlinked destination and its target", func(t *testing.T) {
+	t.Run("remove keeps a symlinked destination, its target and linked external folders", func(t *testing.T) {
 		home := t.TempDir()
 		outside := t.TempDir()
 		target := filepath.Join(outside, "target.md")
@@ -284,12 +340,33 @@ func TestInstallSkillsSafety(t *testing.T) {
 		if err := os.Symlink(target, link); err != nil {
 			t.Skipf("symlinks unavailable: %v", err)
 		}
-		out, code := installSkills(t, home, "--remove", "--force")
+		out, code := installSkills(t, home, "--remove")
 		if code == 0 || !strings.Contains(out, "conflict: kept "+link) {
 			t.Fatalf("remove symlink exited %d:\n%s", code, out)
 		}
 		if got, err := os.ReadFile(target); err != nil || string(got) != "outside\n" {
 			t.Errorf("remove touched the symlink target: %v %q", err, got)
+		}
+
+		// A linked parent must not have empty folders removed from outside HOME.
+		home2 := t.TempDir()
+		external := filepath.Join(t.TempDir(), "external-skills")
+		emptyDir := filepath.Join(external, "coordinator-mode")
+		if err := os.MkdirAll(emptyDir, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.MkdirAll(filepath.Join(home2, ".agents"), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Symlink(external, filepath.Join(home2, ".agents", "skills")); err != nil {
+			t.Skipf("symlinks unavailable: %v", err)
+		}
+		out, code = installSkills(t, home2, "--remove")
+		if code == 0 || !strings.Contains(out, "conflict: kept "+filepath.Join(home2, ".agents", "skills", "coordinator-mode", "SKILL.md")) {
+			t.Fatalf("remove through linked parent exited %d:\n%s", code, out)
+		}
+		if _, err := os.Stat(emptyDir); err != nil {
+			t.Errorf("remove deleted an external empty folder: %v", err)
 		}
 	})
 }

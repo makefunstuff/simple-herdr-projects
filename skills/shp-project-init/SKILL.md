@@ -9,8 +9,8 @@ When invoked, you become the coordinator for this project in this very conversat
 
 ## 1. Identify the repo or project
 
-- Use the folder named in the request if given; otherwise use the current repo root (`git rev-parse --show-toplevel`).
-- Resolve symlinks and `~`. If the folder is not a git repo, it may be an existing folder-only space (no `base`; tasks cannot start there). Preserve such a space's brief and settings. New spaces come only from `shp space add`, which requires a git repo; for a new non-git folder, explain this and ask the person, and never hand-edit a space file.
+- If the request names a folder, resolve symlinks and `~` and use it. Otherwise, before trusting `git rev-parse --show-toplevel`, check whether the current folder is inside an existing task or linked worktree: match the task `worktree` headers in `~/.herdr/simple/spaces/*/*.md` (and the space `folder` fields). Inside a task worktree, resolve its owning space and permanent `folder` and configure that space; never create a space on the temporary worktree. If you are in a linked worktree with no matching space or task, find the main checkout (from `git rev-parse --git-common-dir`, its parent) and ask before creating anything.
+- For an ordinary repo checkout, the project root is the git top level. If the folder is not a git repo, it may be an existing folder-only space (no `base`; tasks cannot start there) or a notes folder. Preserve an existing folder-only space's brief and settings. New spaces come only from `shp space add`, which requires a git repo; for a new non-git folder, explain this and ask the person, and never hand-edit a space file.
 - If the folder or project is ambiguous, ask the person before changing anything.
 
 ## 2. Find or create the space
@@ -27,13 +27,13 @@ Implementer means the shp **worker**. Ask in one message for the missing choices
 - If a choice is already persisted and the person is only re-running setup, show it and keep it unless they ask to change it.
 - Build each choice as a JSON argv list, for example `["claude", "--model", "<model>"]`, and pass it as one literal argument (no shell eval, no string concatenation through a shell):
   `shp space configure <name> --expect-folder <root> --worker '<argv JSON>' --reviewer '<argv JSON>'`
-  Use `--clear-worker` or `--clear-reviewer` only when the person explicitly wants that role to fall back to the global config.
+  A Claude worker needs `--model <model>` for automatic `shp resume`; ask for the model if missing rather than inventing one. Use `--clear-worker` or `--clear-reviewer` only when the person explicitly wants that role to fall back to the global config.
 
 ## 4. Remember the coordinator
 
 You are the coordinator now; do not run `shp space start`, `shp start` or `shp tick`.
 
-For future coordinator launches, remember the caller's harness on this space when you can identify it from your runtime: Claude Code → `["claude"]`, Codex CLI → `["codex"]`, Antigravity CLI → `["agy"]`, Pi → `["pi"]`, Mistral Vibe → `["vibe"]`. Persist it with `shp space configure <name> --expect-folder <root> --coordinator '<argv JSON>'` only if the space has no coordinator setting yet (preserve an existing one unless asked to change it). Never invent a model or copy session flags; if the harness is not identifiable, or a launch needs flags you do not know, ask the person. All changes stay on this space; never edit the global config.
+For future coordinator launches, preserve an existing space `coordinator` setting. If the space has none, identify the caller's harness from your runtime when certain: Claude Code → `claude`, Codex CLI → `codex`, Antigravity CLI → `agy`, Pi → `pi`, Mistral Vibe → `vibe`. Read the effective global coordinator (`shp config` and `shp space configure <name> --expect-folder <root>`). If the global coordinator already uses this harness, leave the space setting unset so its model and flags stay effective. Otherwise ask the person for the coordinator model and extra argv and persist them with `shp space configure <name> --expect-folder <root> --coordinator '<argv JSON>'`; if the harness is not identifiable, ask whether to leave the global coordinator or set one. Automatic `shp resume` is Claude only and refuses a Claude argv without `--model`, so never invent a model and never copy flags, secrets or session flags from another harness; ask when a model or flag is needed. All changes stay on this space; never edit the global config.
 
 ## 5. Show, verify and stay
 

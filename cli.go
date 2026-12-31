@@ -223,7 +223,7 @@ func configCmd(raw []string) error {
 
 func spaceCmd(raw []string) error {
 	if len(raw) == 0 {
-		return usage("space needs a command: add or start")
+		return usage("space needs a command: add, start or configure")
 	}
 	switch raw[0] {
 	case "add":
@@ -414,8 +414,8 @@ options:
   --status {todo,queued}
   --parent PARENT
   --after AFTER
-  --agent AGENT         argv JSON, e.g. ["claude"]; empty runs the config
-                        worker
+  --agent AGENT         argv JSON, e.g. ["claude"]; empty runs the space's
+                        worker, then the config's
 `
 
 const listHelp = `usage: shp list [-h] [--json] [--space SPACE]

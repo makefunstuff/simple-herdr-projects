@@ -1,13 +1,14 @@
 #!/bin/sh
 # Install the shp role skills for Claude Code, Codex CLI, Antigravity CLI,
 # Pi and Mistral Vibe from this repo. Copies files; never links to this tree.
-# Re-running is safe; differing existing files are kept unless --force is given.
+# Re-running is safe. Existing files that differ are kept and reported; move
+# a conflicting file aside yourself before reinstalling to update it.
 set -eu
 
 here=$(CDPATH= cd -- "$(dirname -- "$0")/.." && pwd)
 usage() {
   cat <<'USAGE'
-usage: install-skills.sh [-h] [--force] [--remove] [--check]
+usage: install-skills.sh [-h] [--remove] [--check]
 
 Install the shp skills into $HOME:
   ~/.agents/skills/<name>/SKILL.md    Codex CLI, Antigravity CLI, Pi, Mistral Vibe
@@ -15,19 +16,16 @@ Install the shp skills into $HOME:
   ~/.pi/agent/prompts/<name>.md       Pi /name prompt adapters (forward $ARGUMENTS)
 
 options:
-  --force   replace (or with --remove, delete) existing files that differ
-  --remove  remove only the files this script installs
+  --remove  remove only unmodified files this script installs
   --check   report what would change; write nothing
   -h, --help
 USAGE
 }
 
-force=0
 remove=0
 check=0
 for arg in "$@"; do
   case "$arg" in
-    --force) force=1 ;;
     --remove) remove=1 ;;
     --check) check=1 ;;
     -h|--help) usage; exit 0 ;;
@@ -41,116 +39,121 @@ claude="$HOME/.claude/skills"
 pi="$HOME/.pi/agent/prompts"
 status=0
 
-path_issue() { # exits 0 and prints why when dst is unsafe to write through
-  dst=$1
-  case "$dst" in
-    "$HOME"/*) rest=${dst#"$HOME"/} ;;
-    *) rest=$dst ;;
+# path_issue returns 0 and prints why when dst is unsafe to write through.
+path_issue() {
+  _p_rest=${1#"$HOME"/}
+  case "$1" in
+    "$HOME"/*) ;;
+    *) _p_rest=$1 ;;
   esac
-  cur=$HOME
-  while [ -n "$rest" ]; do
-    case "$rest" in
-      */*) part=${rest%%/*}; rest=${rest#*/} ;;
-      *) part=$rest; rest="" ;;
+  _p_cur=$HOME
+  while [ -n "$_p_rest" ]; do
+    case "$_p_rest" in
+      */*) _p_part=${_p_rest%%/*}; _p_rest=${_p_rest#*/} ;;
+      *) _p_part=$_p_rest; _p_rest="" ;;
     esac
-    cur="$cur/$part"
-    if [ -L "$cur" ]; then
+    _p_cur="$_p_cur/$_p_part"
+    if [ -L "$_p_cur" ]; then
       echo "path goes through a symlink"
       return 0
     fi
   done
-  if [ -d "$dst" ]; then
+  if [ -d "$1" ]; then
     echo "is a directory"
     return 0
   fi
-  if [ -e "$dst" ] && [ ! -f "$dst" ]; then
+  if [ -e "$1" ] && [ ! -f "$1" ]; then
     echo "is not a regular file"
     return 0
   fi
   return 1
 }
 
-install_file() { # source destination
-  src=$1
-  dst=$2
-  if issue=$(path_issue "$dst"); then
-    echo "conflict: kept $dst ($issue)" >&2
+# install_file copies src to dst unless dst differs, which is always kept.
+# It returns 0 when dst is (or, with --check, would be) the shipped copy.
+install_file() {
+  if _i_issue=$(path_issue "$2"); then
+    echo "conflict: kept $2 ($_i_issue)" >&2
     status=1
-    return 0
+    return 1
   fi
-  if [ -f "$dst" ]; then
-    if cmp -s "$src" "$dst"; then
-      echo "same $dst"
+  if [ -f "$2" ]; then
+    if cmp -s "$1" "$2"; then
+      echo "same $2"
       return 0
     fi
     if [ "$check" = 1 ]; then
-      echo "would update $dst"
-      status=1
-      return 0
-    fi
-    if [ "$force" = 1 ]; then
-      cp "$src" "$dst"
-      echo "updated $dst"
+      echo "conflict: $2 differs from $1" >&2
     else
-      echo "conflict: kept $dst (differs from $src; pass --force to replace)" >&2
-      status=1
+      echo "conflict: kept $2 (differs from $1; compare with diff, move aside, then re-run)" >&2
     fi
-    return 0
+    status=1
+    return 1
   fi
   if [ "$check" = 1 ]; then
-    echo "would install $dst"
+    echo "would install $2"
     status=1
     return 0
   fi
-  mkdir -p "$(dirname -- "$dst")"
-  cp "$src" "$dst"
-  echo "installed $dst"
+  mkdir -p "$(dirname -- "$2")"
+  cp "$1" "$2"
+  echo "installed $2"
+  return 0
 }
 
-remove_file() { # source destination; keeps a differing existing file unless --force
-  src=$1
-  dst=$2
-  if issue=$(path_issue "$dst"); then
-    echo "conflict: kept $dst ($issue)" >&2
+# remove_file removes dst only when it matches src; differing files are kept.
+remove_file() {
+  if _r_issue=$(path_issue "$2"); then
+    echo "conflict: kept $2 ($_r_issue)" >&2
+    status=1
+    return 1
+  fi
+  if [ ! -f "$2" ]; then
+    return 0
+  fi
+  if ! cmp -s "$1" "$2"; then
+    if [ "$check" = 1 ]; then
+      echo "conflict: $2 differs from $1" >&2
+    else
+      echo "conflict: kept $2 (differs from $1; compare with diff, move aside, then re-run)" >&2
+    fi
+    status=1
+    return 1
+  fi
+  if [ "$check" = 1 ]; then
+    echo "would remove $2"
     status=1
     return 0
   fi
-  if [ -f "$dst" ]; then
-    if ! cmp -s "$src" "$dst" && [ "$force" != 1 ]; then
-      echo "conflict: kept $dst (differs from $src; pass --force to remove it)" >&2
-      status=1
-      return 0
-    fi
-    if [ "$check" = 1 ]; then
-      echo "would remove $dst"
-      status=1
-      return 0
-    fi
-    rm -f -- "$dst"
-    echo "removed $dst"
-  fi
+  rm -f -- "$2"
+  echo "removed $2"
+  return 0
 }
 
 for name in $skills; do
-  for target in "$agents/$name/SKILL.md" "$claude/$name/SKILL.md" "$pi/$name.md"; do
-    if [ "$target" = "$pi/$name.md" ]; then
-      src="$here/adapters/pi/$name.md"
-    else
-      src="$here/skills/$name/SKILL.md"
+  src="$here/skills/$name/SKILL.md"
+  adapter="$here/adapters/pi/$name.md"
+  if [ "$remove" = 1 ]; then
+    if remove_file "$src" "$agents/$name/SKILL.md" && [ "$check" = 0 ]; then
+      rmdir "$agents/$name" 2>/dev/null || true
     fi
-    if [ "$remove" = 1 ]; then
-      remove_file "$src" "$target"
-    else
-      install_file "$src" "$target"
+    if remove_file "$src" "$claude/$name/SKILL.md" && [ "$check" = 0 ]; then
+      rmdir "$claude/$name" 2>/dev/null || true
     fi
-  done
+    remove_file "$adapter" "$pi/$name.md" || true
+    continue
+  fi
+  shared_ok=0
+  if install_file "$src" "$agents/$name/SKILL.md"; then
+    shared_ok=1
+  fi
+  if [ "$shared_ok" = 1 ]; then
+    install_file "$adapter" "$pi/$name.md" || true
+  else
+    echo "skipped $pi/$name.md: shared skill $agents/$name/SKILL.md is not the shipped copy" >&2
+    status=1
+  fi
+  install_file "$src" "$claude/$name/SKILL.md" || true
 done
-
-if [ "$remove" = 1 ] && [ "$check" = 0 ]; then
-  for name in $skills; do
-    rmdir "$agents/$name" 2>/dev/null || true
-    rmdir "$claude/$name" 2>/dev/null || true
-  done
-fi
 
 exit "$status"

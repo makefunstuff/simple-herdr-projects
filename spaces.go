@@ -260,7 +260,7 @@ func spaceConfigure(raw []string) error {
 		return refuse("a space name is lowercase letters, digits, - and _")
 	}
 	roles := []string{"coordinator", "worker", "reviewer"}
-	set := map[string][]string{}
+	set := map[string][]any{} // nil means clear
 	for _, role := range roles {
 		value, given := a.value(role)
 		cleared := a.bools["clear-"+role]
@@ -280,29 +280,14 @@ func spaceConfigure(raw []string) error {
 		}
 		set[role] = words
 	}
-	if len(set) == 0 {
-		_, head, _, err := loadSpace(name)
+	update := len(set) > 0
+	if update {
+		unlock, err := lock()
 		if err != nil {
 			return err
 		}
-		if expected, ok := a.value("expect-folder"); ok {
-			if err := expectFolder(name, head, expected); err != nil {
-				return err
-			}
-		}
-		cfg, err := config()
-		if err != nil {
-			return err
-		}
-		printSpaceRoles(name, head, cfg)
-		return nil
+		defer unlock()
 	}
-
-	unlock, err := lock()
-	if err != nil {
-		return err
-	}
-	defer unlock()
 	path, head, body, err := loadSpace(name)
 	if err != nil {
 		return err
@@ -316,6 +301,10 @@ func spaceConfigure(raw []string) error {
 	if err != nil {
 		return err
 	}
+	if !update {
+		printSpaceRoles(name, head, cfg)
+		return nil
+	}
 	for _, role := range roles {
 		words, given := set[role]
 		if !given {
@@ -325,11 +314,7 @@ func spaceConfigure(raw []string) error {
 			removeField(&head, role)
 			continue
 		}
-		items := make([]any, len(words))
-		for i, word := range words {
-			items[i] = word
-		}
-		head.set(role, items)
+		head.set(role, words)
 	}
 	if err := writeText(path, render(head, body)); err != nil {
 		return err
@@ -354,17 +339,21 @@ func expectFolder(name string, head header, flag string) error {
 	return nil
 }
 
-// argvFlag reads an argv JSON list: non-empty strings, none with a newline or NUL.
-func argvFlag(text string) ([]string, error) {
+// argvFlag reads an argv JSON list, kept as the header stores it.
+func argvFlag(text string) ([]any, error) {
 	var parsed any
 	if err := json.Unmarshal([]byte(text), &parsed); err != nil {
 		return nil, refuse("argv is JSON like [\"claude\", \"--model\", \"opus\"]")
 	}
-	words, ok := asStrings(parsed)
+	words, ok := parsed.([]any)
 	if !ok || len(words) == 0 {
 		return nil, refuse("argv is a non-empty JSON list of strings")
 	}
-	for _, word := range words {
+	for _, item := range words {
+		word, ok := item.(string)
+		if !ok {
+			return nil, refuse("argv is a non-empty JSON list of strings")
+		}
 		if word == "" || strings.ContainsAny(word, "\n\r\x00") {
 			return nil, refuse("argv has an empty word, a line break or a NUL")
 		}
@@ -386,7 +375,7 @@ func printSpaceRoles(name string, head, cfg header) {
 			argv = cfg.words(role)
 			source = "config"
 		}
-		fmt.Printf("%s %s: %s (%s)\n", name, role, strings.Join(argv, " "), source)
+		fmt.Printf("%s %s: %s (%s)\n", name, role, shellLine(argv), source)
 	}
 }
 
