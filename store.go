@@ -443,6 +443,8 @@ var taskRules = []rule{
 	{"handoff_claim", isStringOrNil, "a stage"},
 	{"reviewed", isStringOrNil, "a flag"},
 	{"last_handoff_sha", isStringOrNil, "a hash"},
+	{"workflow_steps", isStringsOrNil, "a list of role names"},
+	{"workflow_mode", isStringOrNil, "single or separate"},
 }
 
 var spaceRules = []rule{

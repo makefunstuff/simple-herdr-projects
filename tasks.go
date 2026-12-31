@@ -289,6 +289,14 @@ func addCmd(raw []string) error {
 	}
 	if chosenWorkflow != "" {
 		fields = append(fields, field{"workflow", chosenWorkflow})
+		if wf, err := loadWorkflow(chosenWorkflow); err == nil {
+			steps := make([]any, len(wf.steps))
+			for i, step := range wf.steps {
+				steps[i] = step
+			}
+			fields = append(fields, field{"workflow_steps", steps})
+			fields = append(fields, field{"workflow_mode", wf.mode})
+		}
 	}
 	if parent != "" {
 		fields = append(fields, field{"parent", parent})

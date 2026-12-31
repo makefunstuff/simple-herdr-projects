@@ -221,7 +221,7 @@ func start(id string, queued bool) (task, error) {
 		return task{}, err
 	}
 	if t.head.text("workflow") != "" {
-		if _, err := loadWorkflow(t.head.text("workflow")); err != nil {
+		if _, err := workflowForTask(t); err != nil {
 			return task{}, err
 		}
 	} else if t.head.text("role") != "" {
@@ -367,17 +367,29 @@ func launch(spaceHead header, t task) (string, error) {
 			} else {
 				argv = roleAgent(roleName, r, nil, cfg)
 			}
-		} else if wfName := t.head.text("workflow"); wfName != "" {
-			wf, err := loadWorkflow(wfName)
+		} else if t.head.text("workflow") != "" {
+			wf, err := workflowForTask(t)
 			if err != nil {
 				return "", err
 			}
-			if r, err := loadRole(wf.steps[0], true); err != nil {
+			step := wf.steps[0]
+			if saved := t.head.text("stage"); saved != "" {
+				found := false
+				for _, candidate := range wf.steps {
+					if candidate == saved {
+						step, found = saved, true
+					}
+				}
+				if !found {
+					return "", refuse("%s: saved stage %q is not in workflow %s", t.id, saved, wf.name)
+				}
+			}
+			if r, err := loadRole(step, true); err != nil {
 				return "", err
 			} else if len(r.agent) > 0 {
 				argv = r.agent
 			} else {
-				argv = roleAgent(wf.steps[0], r, nil, cfg)
+				argv = roleAgent(step, r, nil, cfg)
 			}
 		} else if r, err := loadRole("worker", false); err == nil && len(r.agent) > 0 {
 			argv = r.agent
@@ -426,10 +438,10 @@ func launch(spaceHead header, t task) (string, error) {
 	if wfName := t.head.text("workflow"); wfName != "" {
 		if wf, err := loadWorkflow(wfName); err == nil {
 			_, _ = update(t.id, func(cur *task) error {
-				cur.head.set("role", wf.steps[0])
 				if cur.head.text("stage") == "" {
 					cur.head.set("stage", wf.steps[0])
 				}
+				cur.head.set("role", cur.head.text("stage"))
 				return nil
 			})
 		}
@@ -456,7 +468,7 @@ func launchPrompt(t task, taskArgv []string) (string, []string, error) {
 		}
 		return workerPrompt(t), []string{"herdr.role=worker"}, nil
 	}
-	wf, err := loadWorkflow(wfName)
+	wf, err := workflowForTask(t)
 	if err != nil {
 		return "", nil, err
 	}
@@ -473,19 +485,30 @@ func launchPrompt(t task, taskArgv []string) (string, []string, error) {
 	}
 	first := wf.steps[0]
 	if saved := t.head.text("stage"); saved != "" && saved != first {
-		for _, step := range wf.steps {
+		index := -1
+		for i, step := range wf.steps {
 			if step == saved {
-				var previous string
-				if name := t.head.text("handoff"); name != "" {
-					if data, err := os.ReadFile(filepath.Join(filepath.Dir(t.path), name)); err == nil {
-						previous = string(data)
-					}
-				}
-				return stepPrompt(t, saved, previous), []string{"herdr.role=" + saved, "herdr.stage=" + saved}, nil
+				index = i
 			}
 		}
+		if index < 0 {
+			return "", nil, refuse("%s: saved stage %q is not in workflow %s", t.id, saved, wf.name)
+		}
+		var previous string
+		if index > 0 {
+			want := fmt.Sprintf("%s.handoff-%s.md", t.id, wf.steps[index-1])
+			if t.head.text("handoff") != want {
+				return "", nil, refuse("%s: no saved handoff for stage %s before restarting %s", t.id, wf.steps[index-1], saved)
+			}
+			data, err := os.ReadFile(filepath.Join(filepath.Dir(t.path), want))
+			if err != nil {
+				return "", nil, refuse("%s: saved handoff %s cannot be read: %v", t.id, want, err)
+			}
+			previous = string(data)
+		}
+		return stepPrompt(t, saved, previous, saved == lastWorkingStep(wf)), []string{"herdr.role=" + saved, "herdr.stage=" + saved}, nil
 	}
-	return stepPrompt(t, first, ""), []string{"herdr.role=" + first, "herdr.stage=" + first}, nil
+	return stepPrompt(t, first, "", first == lastWorkingStep(wf)), []string{"herdr.role=" + first, "herdr.stage=" + first}, nil
 }
 
 // release undoes a failed launch: it closes the space and puts the task back,

@@ -64,7 +64,7 @@ Use a role on its own with `shp add "Title" --role planner`. A role file:
 agent: ["pi", "--model", "plan"]
 ---
 Read the brief and the repo rules. Write a scoped plan with proof steps.
-Do not edit code; hand it on with shp handoff.
+Do not edit code; hand it on with shp handoff --stage planner.
 ```
  A workflow is
 `~/.herdr/simple/workflows/<name>.md`:
@@ -79,7 +79,7 @@ mode: separate
 `shp add "Title" --workflow plan-build` picks it (not with `--role`). A single-worker workflow uses `mode: single` and `steps: ["planner", "worker"]` the same way. To see which guide is active, `shp show <id>` names the `role`/`workflow`/`stage`, and the prompt itself starts with the identity and lifecycle contract.
 `mode: single` gives one worker every step's instructions in order;
 `mode: separate` launches a distinct agent per step, and each step hands off
-with `shp handoff <id> --file <output>`, which launches the next step (or the
+with `shp handoff <id> --stage <current-stage> --file <output>`, which launches the next step (or the
 usual independent review when none is left). `shp show <id>` and `--json`
 show `role`, `workflow` and the current `stage`. A missing or invalid role,
 guide or workflow is refused before anything is written; a failed handoff

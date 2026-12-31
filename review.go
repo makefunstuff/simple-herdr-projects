@@ -176,7 +176,7 @@ func workflowGate(t task) error {
 	if t.head.text("workflow") == "" {
 		return nil
 	}
-	wf, err := loadWorkflow(t.head.text("workflow"))
+	wf, err := workflowForTask(t)
 	if err != nil {
 		return err
 	}
@@ -309,6 +309,9 @@ func readyCmd(raw []string) error {
 	t, err = update(t.id, func(cur *task) error {
 		if status := cur.head.text("status"); status != "working" {
 			return refuse("%s is %s; only working tasks get ready", cur.id, status)
+		}
+		if cur.head.text("pending_review") == "1" {
+			return refuse("%s is mid-review; wait for the round to finish", cur.id)
 		}
 		if err := workflowGate(*cur); err != nil {
 			return err
