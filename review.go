@@ -167,101 +167,87 @@ func reviewCmd(raw []string) error {
 // awaitReport waits for the reviewer's report however long it takes; it gives
 // up only when the reviewer has ended without writing one. A file that has
 // just appeared may still be being written, so it must parse cleanly before
-// it counts.
+// it counts. One poll per iteration: the timeout is short once a file
+// exists, long while it is absent.
 func awaitReport(terminal, report string, baseline float64, known bool, delivery string) (string, error) {
-	fresh := false // some status other than the delivery one has been seen
-	partial := 0   // unparsable reads of unchanged content only
-	var lastBad string
+	fresh := false  // some status other than the delivery one has been seen
+	partial := 0    // unparsable reads of unchanged content only
+	stable := 0     // unchanged, parseable reads while settling
+	idleStreak := 0 // repeated settled statuses with no turn advance
+	var lastBad, lastState string
 	var lastSize int64
 	var lastMod time.Time
-	stable := 0
-	settle := false // last wait saw no status, or only idle, to settle on
-	idleStreak := 0
 	for {
+		timeout := "60"
 		if isFile(report) {
-			if counts, validated, err := reportCounts(report); err == nil {
-				if settle {
-					if info, err := os.Stat(report); err == nil && info.Size() == lastSize && info.ModTime().Equal(lastMod) {
-						stable++
-						if stable >= 2 {
-							if counts[0]+counts[1]+counts[2] == 0 || hasFindings(report, validated) {
-								return validated, nil
-							}
-							if stable >= 4 { // header only, still no body: give up
-								return "", refuse("the reviewer in %s left %s with counts but no findings; no round recorded", terminal, report)
-							}
-						}
-					} else if err == nil {
-						lastSize, lastMod, stable = info.Size(), info.ModTime(), 0
-					}
-				}
-				ended, state, _, err := reviewerWait(terminal, "5", baseline, known, delivery, fresh)
-				if err != nil {
-					if errors.Is(err, errTerminalGone) && isFile(report) {
-						return finalSnapshot(report, terminal)
-					}
-					return "", err
-				}
-				settle = state == "" || state == "idle"
-				if state != "" && state != delivery {
-					fresh = true
-				}
-				if ended {
-					return finalSnapshot(report, terminal)
-				}
-				time.Sleep(time.Second)
-				continue
-			}
-			if text, err := readText(report); err == nil && text != lastBad {
-				lastBad, partial = text, 0 // the file is advancing
-			}
-			partial++
-			if partial > 3 { // unchanged malformed content
-				return "", refuse("%s has no header of blocker, major and minor counts; no round recorded", tilde(report))
-			}
-			ended, state, _, err := reviewerWait(terminal, "5", baseline, known, delivery, fresh)
-			if err != nil {
-				if errors.Is(err, errTerminalGone) && isFile(report) {
-					return finalSnapshot(report, terminal)
-				}
-				return "", err
-			}
-			if state == "working" {
-				partial = 0 // still writing: do not cut it off
-			}
-			if ended {
-				return finalSnapshot(report, terminal)
-			}
-			time.Sleep(time.Second) // a fast wait must not burn the retries
-			continue
+			timeout = "5"
 		}
 		started := time.Now()
-		ended, state, turn, err := reviewerWait(terminal, "60", baseline, known, delivery, fresh)
+		ended, state, turn, err := reviewerWait(terminal, timeout, baseline, known, delivery, fresh)
 		if state != "" && state != delivery {
 			fresh = true
 		}
-		if err != nil && errors.Is(err, errTerminalGone) && isFile(report) {
-			return finalSnapshot(report, terminal)
-		}
-		if isFile(report) { // written just before the reviewer ended
-			if ended {
-				return finalSnapshot(report, terminal)
-			}
-			continue
-		}
-		if ended {
-			return "", refuse("the reviewer in %s ended without writing %s; no round recorded", terminal, report)
-		}
 		if err != nil {
+			if errors.Is(err, errTerminalGone) && isFile(report) {
+				return finalSnapshot(report, terminal) // it vanished after writing
+			}
 			return "", err
 		}
-		if !known && state == "idle" && turn > 0 {
-			idleStreak++
-			if idleStreak >= 3 { // sustained idle past delivery: it is done
-				return "", refuse("the reviewer in %s ended without writing %s; no round recorded", terminal, report)
+		// A settled status that has not advanced the turn counts toward a
+		// bounded startup grace, then the review is refused.
+		settled := state == "idle" || state == "done" || state == "blocked" || state == "error"
+		if settled && turn <= baseline && (!known || (state == delivery && state != "idle")) {
+			if state == lastState {
+				idleStreak++
+			} else {
+				idleStreak, lastState = 1, state
+			}
+			if idleStreak >= 3 {
+				if isFile(report) {
+					return finalSnapshot(report, terminal)
+				}
+				return "", refuse("the reviewer in %s stayed %s without writing %s; no round recorded", terminal, state, report)
 			}
 		} else {
-			idleStreak = 0
+			idleStreak, lastState = 0, ""
+		}
+		if ended {
+			if isFile(report) {
+				return finalSnapshot(report, terminal)
+			}
+			return "", refuse("the reviewer in %s ended without writing %s; no round recorded", terminal, report)
+		}
+		if isFile(report) {
+			if counts, validated, err := reportCounts(report); err == nil {
+				// A header can land before the findings: only trust it once
+				// the reviewer has finished, or once the file has sat
+				// unchanged through two settle waits.
+				if state == "" || state == "idle" {
+					if info, err := os.Stat(report); err == nil && info.Size() == lastSize && info.ModTime().Equal(lastMod) {
+						stable++
+					} else {
+						lastSize, lastMod, stable = info.Size(), info.ModTime(), 0
+					}
+					if stable >= 2 {
+						if counts[0]+counts[1]+counts[2] == 0 || hasFindings(report, validated) {
+							return validated, nil
+						}
+						if stable >= 4 {
+							return "", refuse("the reviewer in %s left %s with counts but no findings; no round recorded", terminal, report)
+						}
+					}
+				}
+			} else {
+				if text, err := readText(report); err == nil && text != lastBad {
+					lastBad, partial = text, 0 // the file is advancing
+				}
+				partial++
+				if partial > 3 && state != "working" { // unchanged malformed content
+					return "", refuse("%s has no header of blocker, major and minor counts; no round recorded", tilde(report))
+				}
+			}
+			time.Sleep(time.Second)
+			continue
 		}
 		if time.Since(started) < 5*time.Second {
 			time.Sleep(5 * time.Second) // an idle reviewer ends a wait at once
@@ -287,12 +273,12 @@ func finalSnapshot(report, terminal string) (string, error) {
 }
 
 // reviewerWait waits once on a reviewer, reporting whether it has ended and
-// the terminal's last status state ("" when hc reports none). "done",
-// "blocked" and "error" end it at any turn; "idle" only once a turn has
-// completed (turn > 0), so startup idle before the first turn does not look
-// finished. A definitive result from the wait itself (exit, or a status
-// change) is honored before the next get, so a replacement program or a
-// vanished terminal cannot mask it.
+// the terminal's last status state ("" when hc reports none), plus the turn.
+// "done", "blocked" and "error" end it once the delivery status has moved
+// on or the turn has advanced; "idle" only past the delivery turn. A
+// definitive result from the wait itself (exit, or a status change) is
+// honored before the next get, so a replacement program or a vanished
+// terminal cannot mask it.
 func reviewerWait(terminal, timeout string, baseline float64, known bool, delivery string, fresh bool) (bool, string, float64, error) {
 	ended := func(reply map[string]any, first bool) bool {
 		if reply["state"] != "live" || bareShell(reply) {
@@ -305,8 +291,8 @@ func reviewerWait(terminal, timeout string, baseline float64, known bool, delive
 			if known && !fresh && status["state"] == delivery && turn <= baseline {
 				return false // unchanged startup status predating delivery
 			}
-			if first && known && delivery != "" && status["state"] == delivery {
-				return false // first poll: a pre-delivery block is not ours
+			if first && known && delivery != "" && status["state"] == delivery && (status["state"] == "idle" || turn <= baseline) {
+				return false // first poll: a pre-delivery status is not ours
 			}
 			return true
 		case "idle":
@@ -318,14 +304,6 @@ func reviewerWait(terminal, timeout string, baseline float64, known bool, delive
 		}
 		return false
 	}
-	stateOf := func(reply map[string]any) string {
-		if status, _ := reply["status"].(map[string]any); status != nil {
-			if state, _ := status["state"].(string); state != "" {
-				return state
-			}
-		}
-		return ""
-	}
 	reply, err := hcJSON("get", terminal)
 	if err != nil {
 		if terminalGone(err) {
@@ -335,9 +313,9 @@ func reviewerWait(terminal, timeout string, baseline float64, known bool, delive
 	}
 	turn, _ := reply["turn"].(float64)
 	if ended(reply, true) {
-		return true, stateOf(reply), turn, nil
+		return true, deliveryState(reply), turn, nil
 	}
-	if stateOf(reply) != "" && stateOf(reply) != delivery {
+	if state := deliveryState(reply); state != "" && state != delivery {
 		fresh = true // a different status was seen: delivery status is stale
 	}
 	waited, err := hcJSON("wait", terminal, "--timeout", timeout)
@@ -357,7 +335,7 @@ func reviewerWait(terminal, timeout string, baseline float64, known bool, delive
 				state, _ = waited["state"].(string)
 			}
 			if state == "done" || state == "blocked" || state == "error" {
-				turn := waitedTurn(waited)
+				turn, _ := waited["turn"].(float64)
 				if known && !fresh && state == delivery && turn <= baseline {
 					break // startup status predating delivery
 				}
@@ -378,7 +356,7 @@ func reviewerWait(terminal, timeout string, baseline float64, known bool, delive
 		return false, "", 0, err
 	}
 	turn, _ = reply["turn"].(float64)
-	return ended(reply, false), stateOf(reply), turn, nil
+	return ended(reply, false), deliveryState(reply), turn, nil
 }
 
 // terminalGone reports whether hc failed because the terminal is missing.
@@ -387,12 +365,6 @@ func terminalGone(err error) bool { return strings.Contains(err.Error(), "not_fo
 // errTerminalGone marks a follow-up get failing after a wait: the terminal
 // disappeared, which is an exit, not an unrelated hc failure.
 var errTerminalGone = errors.New("terminal gone")
-
-// waitedTurn is the turn a wait result reports, if any.
-func waitedTurn(waited map[string]any) float64 {
-	turn, _ := waited["turn"].(float64)
-	return turn
-}
 
 // reviewLock lets one review of a task run at a time, so two never race on
 // the same round number or report file.

@@ -491,5 +491,8 @@ func deliveryState(reply map[string]any) string {
 			return state
 		}
 	}
+	if state, _ := reply["status"].(string); state != "" { // hc send's reply
+		return state
+	}
 	return ""
 }

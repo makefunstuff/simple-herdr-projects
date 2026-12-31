@@ -791,7 +791,7 @@ func TestReview(t *testing.T) {
 		f.report(0, 0, 0)
 		f.fact("review_never", true)
 		f.fact("get.json", map[string]any{"state": "live", "status": map[string]any{"state": "idle"}, "turn": 1, "first_message": map[string]any{"sent": true}})
-		wantIn(t, f.refused("review", id), "ended without writing")
+		wantIn(t, f.refused("review", id), "without writing")
 	})
 
 	t.Run("a complete report survives the terminal vanishing after a wait", func(t *testing.T) {
