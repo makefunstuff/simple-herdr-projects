@@ -89,8 +89,12 @@ func reviewCmd(raw []string) error {
 	if err != nil {
 		return err
 	}
+	argv := spaceHead.words("reviewer")
+	if len(argv) == 0 {
+		argv = cfg.words("reviewer")
+	}
 	prompt := reviewPrompt(t, spaceHead, head, report)
-	payload := map[string]any{"name": "Review", "folder": worktree, "argv": cfg.words("reviewer"), "task": prompt}
+	payload := map[string]any{"name": "Review", "folder": worktree, "argv": argv, "task": prompt}
 	if workspace := t.head.text("workspace"); workspace != "" {
 		payload["space"] = workspace
 	}

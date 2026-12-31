@@ -171,6 +171,18 @@ func agentTabs() (tabs []agentTab, failed bool, err error) {
 		}
 		argv := t.head.words("agent")
 		if len(argv) == 0 {
+			// The space's worker is the next choice: a space that will not
+			// read must not quietly fall back to the global worker, which
+			// could run the wrong agent. Skip this task and say so.
+			_, spaceHead, _, err := loadSpace(t.space)
+			if err != nil {
+				fmt.Printf("%s: could not: its space %s will not read: %v\n", t.id, t.space, err)
+				failed = true
+				continue
+			}
+			argv = spaceHead.words("worker")
+		}
+		if len(argv) == 0 {
 			argv = cfg.words("worker")
 		}
 		message := fmt.Sprintf("%s Check task %s with shp show %s and re-run what was in flight.", restarted, t.id, t.id)

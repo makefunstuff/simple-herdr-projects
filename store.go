@@ -445,6 +445,8 @@ var spaceRules = []rule{
 	{"next", isIntOrNil, "a number"},
 	{"herdr_space", isStringOrNil, "an id"},
 	{"coordinator", isStringsOrNil, "an argv list"},
+	{"worker", isArgvOrNil, "an argv list"},
+	{"reviewer", isArgvOrNil, "an argv list"},
 }
 
 // checkFields refuses a file whose known fields hold the wrong kind of value.
