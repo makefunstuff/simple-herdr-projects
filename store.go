@@ -445,6 +445,7 @@ var taskRules = []rule{
 	{"last_handoff_sha", isStringOrNil, "a hash"},
 	{"workflow_steps", isStringsOrNil, "a list of role names"},
 	{"workflow_mode", isStringOrNil, "single or separate"},
+	{"handoff_in", isStringOrNil, "a handoff file"},
 }
 
 var spaceRules = []rule{

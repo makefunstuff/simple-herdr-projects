@@ -497,8 +497,8 @@ func launchPrompt(t task, taskArgv []string) (string, []string, error) {
 		var previous string
 		if index > 0 {
 			want := fmt.Sprintf("%s.handoff-%s.md", t.id, wf.steps[index-1])
-			if t.head.text("handoff") != want {
-				return "", nil, refuse("%s: no saved handoff for stage %s before restarting %s", t.id, wf.steps[index-1], saved)
+			if t.head.text("handoff_in") != "" && t.head.text("handoff_in") != want {
+				return "", nil, refuse("%s: saved input %q is not for stage %s", t.id, t.head.text("handoff_in"), wf.steps[index-1])
 			}
 			data, err := os.ReadFile(filepath.Join(filepath.Dir(t.path), want))
 			if err != nil {

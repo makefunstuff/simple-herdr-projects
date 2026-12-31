@@ -287,7 +287,27 @@ func stepPrompt(t task, step string, previous string, final bool) string {
 // present, so editing the file does not change a running task.
 func workflowForTask(t task) (workflow, error) {
 	if steps := t.head.words("workflow_steps"); len(steps) > 0 {
-		return workflow{name: t.head.text("workflow"), steps: steps, mode: t.head.text("workflow_mode")}, nil
+		mode := t.head.text("workflow_mode")
+		if mode != "single" && mode != "separate" {
+			return workflow{}, refuse("%s: workflow_mode is %q, not single or separate", tilde(t.path), mode)
+		}
+		seen := map[string]bool{}
+		for i, step := range steps {
+			if err := validName("role", step); err != nil {
+				return workflow{}, refuse("%s: %v", tilde(t.path), err)
+			}
+			if seen[step] {
+				return workflow{}, refuse("%s: workflow step %q appears twice", tilde(t.path), step)
+			}
+			seen[step] = true
+			if step == "reviewer" && (i != len(steps)-1 || len(steps) == 1) {
+				return workflow{}, refuse("%s: reviewer is only a final independent review after a working step", tilde(t.path))
+			}
+			if step == "assistant" || step == "coordinator" {
+				return workflow{}, refuse("%s: assistant is a space role, not a task step", tilde(t.path))
+			}
+		}
+		return workflow{name: t.head.text("workflow"), steps: steps, mode: mode}, nil
 	}
 	return loadWorkflow(t.head.text("workflow"))
 }
@@ -500,10 +520,6 @@ func launchNext(id string, wf workflow, index int, token string) error {
 	if workspace == "" {
 		return refuse("%s has no workspace yet; start it first", id)
 	}
-	// Retire the outgoing owner before the successor can write.
-	if prev, err := liveTerminals("herdr.task="+t.id, "herdr.stage="+wf.steps[index-1]); err == nil {
-		kill(prev)
-	}
 	prompt := stepPrompt(t, step, previous, step == lastWorkingStep(wf))
 	terminal, err := openStepTab(t, step, argv, prompt, workspace)
 	if err != nil {
@@ -516,23 +532,29 @@ func launchNext(id string, wf workflow, index int, token string) error {
 	if _, err := hc("label", terminal, "herdr.task="+t.id, "herdr.role="+step, "herdr.stage="+step); err != nil {
 		return fail(err)
 	}
+	// Publish the new owner before delivering its prompt, so an ask from
+	// the successor routes to it, not to the outgoing stage.
+	if _, err := update(id, func(cur *task) error {
+		if cur.head.text("status") != "working" || paused(cur.head.text("step")) || cur.head.text("handoff_claim") != claim {
+			return refuse("%s: state changed while launching %s; the new tab was retired", id, step)
+		}
+		cur.head.set("stage", step)
+		cur.head.set("handoff_in", fmt.Sprintf("%s.handoff-%s.md", t.id, wf.steps[index-1]))
+		cur.head.set("handoff_claim", nil)
+		cur.head.set("step", "workflow "+wf.name+": "+step)
+		return nil
+	}); err != nil {
+		return fail(err)
+	}
 	if err := deliver(terminal, prompt, t.id); err != nil {
 		return fail(err)
 	}
 	if reply, err := hcJSON("get", terminal); err != nil || reply["state"] != "live" {
 		return fail(refuse("%s: the %s step exited right after launch", t.id, step))
 	}
-	_, err = update(id, func(cur *task) error {
-		if cur.head.text("status") != "working" || paused(cur.head.text("step")) || cur.head.text("handoff_claim") != claim {
-			return refuse("%s: state changed while launching %s; the new tab was retired", id, step)
-		}
-		cur.head.set("stage", step)
-		cur.head.set("handoff_claim", nil)
-		cur.head.set("step", "workflow "+wf.name+": "+step)
-		return nil
-	})
-	if err != nil {
-		return fail(err)
+	// Retire the outgoing owner only once the successor is live.
+	if prev, err := liveTerminals("herdr.task="+t.id, "herdr.stage="+wf.steps[index-1]); err == nil {
+		kill(prev)
 	}
 	return nil
 }
