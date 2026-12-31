@@ -363,11 +363,16 @@ func TestInstallSkillsSafety(t *testing.T) {
 		if err := os.WriteFile(filepath.Join(home, ".agents", "skills"), []byte("blocked\n"), 0o644); err != nil {
 			t.Fatal(err)
 		}
-		out, code := installSkills(t, home)
-		if code == 0 || !strings.Contains(out, "error: could not create folder for "+filepath.Join(home, ".agents", "skills", "coordinator-mode", "SKILL.md")) {
+		shared := filepath.Join(home, ".agents", "skills", "coordinator-mode", "SKILL.md")
+		out, code := installSkills(t, home, "--check")
+		if code == 0 || !strings.Contains(out, "parent path is not a directory") || strings.Contains(out, "would install "+shared) {
+			t.Fatalf("blocked parent check exited %d:\n%s", code, out)
+		}
+		out, code = installSkills(t, home)
+		if code == 0 || !strings.Contains(out, "conflict: kept "+shared) || !strings.Contains(out, "parent path is not a directory") {
 			t.Fatalf("blocked parent install exited %d:\n%s", code, out)
 		}
-		if strings.Contains(out, "installed "+filepath.Join(home, ".agents", "skills", "coordinator-mode", "SKILL.md")) {
+		if strings.Contains(out, "installed "+shared) {
 			t.Errorf("failed write was reported as installed: %s", out)
 		}
 		if _, err := os.Stat(filepath.Join(home, ".pi", "agent", "prompts", "coordinator-mode.md")); !os.IsNotExist(err) {

@@ -52,7 +52,7 @@ Names are the same everywhere: `/coordinator-mode [space]`, `/implementer-mode [
 | Pi | `/shp-project-init`, `/coordinator-mode work`, `/implementer-mode WORK-3`, `/reviewer-mode WORK-3` (native `/skill:implementer-mode WORK-3` also works) | `/reload`; `/` completion shows `/name` templates and `/skill:name` commands |
 | Mistral Vibe | `/shp-project-init`, `/coordinator-mode work`, `/implementer-mode WORK-3`, `/reviewer-mode WORK-3 /tmp/report.md` | `/skills` lists scope and source; `/reload` if a change does not show |
 
-Notes: Codex uses `/skills` or `$name`; Antigravity and Vibe turn Agent Skills into `/name` commands; Pi uses `/skill:name`, with the thin prompt adapters adding `/name`; Claude Code uses `/name`. Automatic `shp resume` remains Claude only and refuses a Claude worker or coordinator argv without `--model`, so ask for a model when choosing Claude for those roles. `/shp-project-init` remembers the caller's harness for future coordinator launches when identifiable, without shadowing a matching global launch choice.
+Notes: Codex uses `/skills` or `$name`; Antigravity and Vibe turn Agent Skills into `/name` commands; Pi uses `/skill:name`, with the thin prompt adapters adding `/name`; Claude Code uses `/name`. Automatic `shp resume` remains Claude only and refuses a Claude worker or coordinator argv without `--model`, so ask for a model when choosing Claude for those roles. `/shp-project-init` persists the caller's harness and confirmed model/argv on a space with no coordinator setting (or asks if you explicitly prefer to keep following global changes).
 
 ## Example: init, then roles
 
@@ -64,13 +64,14 @@ In a repo checkout, in any harness above:
 
 It identifies the repo or owning space (including from inside a task worktree), creates or finds the space, asks together for missing implementer (worker) and reviewer harness/model/argv choices (including `--model` for Claude), shows the effective choices (`shp space configure <space> --expect-folder <root>`), persists them for this space only, and leaves this conversation as coordinator without launching another coordinator or starting tasks. Re-running is safe: brief, metadata and unchanged settings stay; `--expect-folder` refuses a misaddressed space. Existing folder-only spaces (no `base`) are preserved and cannot start tasks; `shp space add` only adds git repos.
 
-Then, in fresh agents:
+Then, in fresh agents for the space:
 
 ```
 /coordinator-mode work
-/implementer-mode WORK-3
 /reviewer-mode WORK-3
 ```
+
+Run `/implementer-mode WORK-3` only in the task's Chat tab as its sole live `herdr.task=WORK-3` worker terminal (launched by `shp start`), or after the person arranges a verified handoff. In an ordinary fresh session the skill stops and asks for that handoff before changing state; the task must be `working` and not marked `PAUSED:` or `STOPPED:`.
 
 ## Generic fallback
 

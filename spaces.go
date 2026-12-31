@@ -324,20 +324,45 @@ func spaceConfigure(raw []string) error {
 }
 
 // expectFolder refuses a configure aimed at a space that lives elsewhere.
+// It compares the folders the filesystem resolves, so a symlink followed by
+// .. cannot make a wrong folder look like the space's own.
 func expectFolder(name string, head header, flag string) error {
-	want, err := resolveDir(flag)
-	if err != nil {
-		return err
+	if strings.TrimSpace(flag) == "" {
+		return refuse("--expect-folder needs a folder")
 	}
-	got, err := resolveDir(expand(head.text("folder")))
+	want, err := os.Stat(expand(flag))
 	if err != nil {
-		return err
+		return refuse("--expect-folder %s: %v", flag, err)
 	}
-	if want != got {
-		return refuse("space %s is %s, not %s; refusing to configure the wrong space", name, tilde(got), tilde(want))
+	folder := expand(head.text("folder"))
+	got, err := os.Stat(folder)
+	if err != nil {
+		return refuse("space %s's folder %s: %v", name, tilde(folder), err)
+	}
+	if !os.SameFile(want, got) {
+		return refuse("space %s is %s, not %s; refusing to configure the wrong space", name, tilde(folder), flag)
 	}
 	return nil
 }
+
+// validArgvList reports whether value is a non-empty JSON list of non-empty
+// strings that can be exec arguments.
+func validArgvList(value any) bool {
+	words, ok := value.([]any)
+	if !ok || len(words) == 0 {
+		return false
+	}
+	for _, item := range words {
+		word, ok := item.(string)
+		if !ok || word == "" || strings.ContainsAny(word, "\n\r\x00") {
+			return false
+		}
+	}
+	return true
+}
+
+// isArgvOrNil keeps missing stored overrides compatible while refusing bad ones.
+func isArgvOrNil(value any) bool { return value == nil || validArgvList(value) }
 
 // argvFlag reads an argv JSON list, kept as the header stores it.
 func argvFlag(text string) ([]any, error) {
@@ -345,20 +370,10 @@ func argvFlag(text string) ([]any, error) {
 	if err := json.Unmarshal([]byte(text), &parsed); err != nil {
 		return nil, refuse("argv is JSON like [\"claude\", \"--model\", \"opus\"]")
 	}
-	words, ok := parsed.([]any)
-	if !ok || len(words) == 0 {
-		return nil, refuse("argv is a non-empty JSON list of strings")
+	if !validArgvList(parsed) {
+		return nil, refuse("argv is a non-empty JSON list of strings without empty words, line breaks or NUL")
 	}
-	for _, item := range words {
-		word, ok := item.(string)
-		if !ok {
-			return nil, refuse("argv is a non-empty JSON list of strings")
-		}
-		if word == "" || strings.ContainsAny(word, "\n\r\x00") {
-			return nil, refuse("argv has an empty word, a line break or a NUL")
-		}
-	}
-	return words, nil
+	return parsed.([]any), nil
 }
 
 // removeField drops a header key, keeping the order of the rest.

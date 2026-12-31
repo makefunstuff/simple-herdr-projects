@@ -57,6 +57,10 @@ path_issue() {
       echo "path goes through a symlink"
       return 0
     fi
+    if [ -n "$_p_rest" ] && [ -e "$_p_cur" ] && [ ! -d "$_p_cur" ]; then
+      echo "parent path is not a directory"
+      return 0
+    fi
   done
   if [ -d "$1" ]; then
     echo "is a directory"

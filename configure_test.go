@@ -114,6 +114,79 @@ func TestSpaceConfigure(t *testing.T) {
 		}
 		f.ok("space", "configure", "work", "--worker", `["claude"]`, "--expect-folder", f.repo)
 		wantField(t, f.spaceHeader("work"), "worker", []any{"claude"})
+
+	})
+
+	t.Run("expect-folder resolves symlinks and rejects empty values", func(t *testing.T) {
+		f := newFixture(t)
+		work := f.makeRepo("work")
+		other := filepath.Join(f.root, "other", "app")
+		if err := os.MkdirAll(other, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		f.ok("space", "add", "work", "--folder", work)
+		link := filepath.Join(work, "link")
+		if err := os.Symlink(other, link); err != nil {
+			t.Skipf("symlinks unavailable: %v", err)
+		}
+		path := filepath.Join(f.store, "spaces", "work.md")
+		before := string(mustRead(t, path))
+		got := f.refused("space", "configure", "work", "--worker", `["claude"]`, "--expect-folder", link+"/..")
+		wantIn(t, got, "refusing to configure the wrong space")
+		if after := string(mustRead(t, path)); after != before {
+			t.Errorf("the symlink expect-folder changed the space:\n%s", after)
+		}
+		got = f.refused("space", "configure", "work", "--worker", `["claude"]`, "--expect-folder", "")
+		wantIn(t, got, "--expect-folder needs a folder")
+	})
+
+	t.Run("malformed stored overrides fail before launch, resume or review", func(t *testing.T) {
+		f := newFixture(t)
+		f.writeConfig("---\nworker: [\"pi\"]\nreviewer: [\"pi\"]\ncoordinator: [\"pi\"]\n---\n")
+		f.makeSpace("work")
+		path := filepath.Join(f.store, "spaces", "work.md")
+		text := string(mustRead(t, path))
+		write := func(field string) {
+			if err := os.WriteFile(path, []byte(strings.Replace(text, "herdr_space:", field+"\nherdr_space:", 1)), 0o644); err != nil {
+				t.Fatal(err)
+			}
+		}
+		starting := f.addTask("bad start")
+		write(`worker: [""]`)
+		launches := len(f.appCalls("space.new"))
+		got := f.refused("start", starting)
+		wantIn(t, got, "worker is an argv list")
+		if calls := f.appCalls("space.new"); len(calls) != launches {
+			t.Errorf("malformed worker launched: %v", calls[launches:])
+		}
+
+		// Start another task while the space is valid so it has a worktree.
+		write(`worker: ["pi"]`)
+		id := f.addTask("bad review")
+		f.ok("start", id)
+		worktree := f.worktree(id)
+		f.commit(worktree, "feature.txt", "x\n")
+		tabsBefore := len(f.appCalls("tab.new"))
+		write(`reviewer: ["pi", "bad\narg"]`)
+		got = f.refused("review", id)
+		wantIn(t, got, "reviewer is an argv list")
+		if calls := f.appCalls("tab.new"); len(calls) != tabsBefore {
+			t.Errorf("malformed reviewer launched: %v", calls[tabsBefore:])
+		}
+
+		write(`worker: [""]`)
+		f.transcript(worktree, "s-bad", "You are the worker for task "+id+" in space work.", time.Hour)
+		f.fact("ls.json", map[string]any{"terminals": []any{
+			shell("t6", map[string]any{"herdr.role": "worker", "herdr.task": id}),
+		}})
+		res := f.shp("", "resume")
+		if res.code == 0 {
+			t.Fatalf("resume accepted a malformed worker override: %s", res.stdout)
+		}
+		wantIn(t, res.stdout, id+": could not: its space work will not read")
+		if len(f.sent("t6")) != 0 {
+			t.Errorf("resume typed into a malformed space's worker: %q", f.sent("t6"))
+		}
 	})
 }
 
