@@ -67,10 +67,13 @@ func resumeCmd(raw []string) error {
 			failed = true
 			continue
 		}
-		program := foreground(reply)
-		if program == "" {
+		if bareShell(reply) {
 			bare = append(bare, tab)
 			continue
+		}
+		program := foreground(reply)
+		if program == "" {
+			program = "a program hc does not name"
 		}
 		if status, _ := reply["status"].(map[string]any); program == "claude" || status["app"] == "claude-code" {
 			agentIn[tab.who] = tab.terminal
@@ -278,6 +281,22 @@ func resumeMessage(t task) string {
 	return fmt.Sprintf("%s Check task %s with shp show %s and re-run what was in flight.", restarted, t.id, t.id)
 }
 
+// bareShell reports a live terminal whose own process is a recognized shell.
+func bareShell(reply map[string]any) bool {
+	if reply["state"] != "live" {
+		return false
+	}
+	front, _ := reply["foreground"].(map[string]any)
+	if front == nil {
+		return false
+	}
+	name, _ := front["name"].(string)
+	pid := foregroundPID(reply)
+	shellPID, _ := front["pid"].(float64)
+	termPID, _ := reply["pid"].(float64)
+	return shellProgram(name) && pid > 0 && shellPID == termPID && shellPID > 0
+}
+
 // foreground is the program running in a terminal's shell, empty only when
 // the shell itself is in front.
 func foreground(reply map[string]any) string {
@@ -372,16 +391,25 @@ func resume(tab agentTab, session string) error {
 	if !slices.ContainsFunc(tab.argv, func(arg string) bool { return arg == "--model" || strings.HasPrefix(arg, "--model=") }) {
 		return refuse("its agent has no --model") // it would run on the default model
 	}
-	// A half-typed line would prefix the command, so clear it first.
-	if _, err := hc("keys", tab.terminal, "ctrl+e", "ctrl+u"); err != nil {
-		return err
-	}
 	beforeResume, err := hcJSON("get", tab.terminal)
 	if err != nil {
 		return refuse("could not check %s before resuming: %v", tab.terminal, err)
 	}
-	if foreground(beforeResume) != "" {
-		return refuse("%s is no longer the bare shell it was; not resuming into it", tab.terminal)
+	if !bareShell(beforeResume) {
+		return refuse("%s is not a bare shell; not resuming into it", tab.terminal)
+	}
+	shellPID, _ := beforeResume["pid"].(float64)
+	// A half-typed line would prefix the command, so clear it first.
+	if _, err := hc("keys", tab.terminal, "ctrl+e", "ctrl+u"); err != nil {
+		return err
+	}
+	again, err := hcJSON("get", tab.terminal)
+	if err != nil {
+		return refuse("could not recheck %s before resuming: %v", tab.terminal, err)
+	}
+	againPID, _ := again["pid"].(float64)
+	if !bareShell(again) || againPID != shellPID {
+		return refuse("%s changed before the resume command; not typing into it", tab.terminal)
 	}
 	startedBare := true
 	command := append(slices.Clone(tab.argv), "--resume", session)

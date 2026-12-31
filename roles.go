@@ -195,6 +195,13 @@ func validateWorkflowAgents(wf workflow, override []string, cfg header) error {
 	return nil
 }
 
+func validateStandaloneAgents(worker, reviewer roleDef, override []string, cfg header) error {
+	if err := checkArgv(worker.name, roleAgent(worker.name, worker, override, cfg)); err != nil {
+		return err
+	}
+	return checkArgv("reviewer", roleAgent("reviewer", reviewer, nil, cfg))
+}
+
 // checkArgv validates a role's agent: a non-empty list of non-empty words.
 // It is argv, never a shell string, so nothing is evaluated.
 func checkArgv(name string, argv []string) error {
@@ -339,7 +346,7 @@ func workerContract(t task, launch string) string {
 			"The task file is %s: its header is the state, the Markdown below is the brief.\n"+
 			"Report with: shp status %s --progress <0-100> --step \"<what you are doing>\" --left <e.g. 20m>\n"+
 			"If you need the person, run: shp ask %s \"<your question>\" and wait for the answer here.\n"+
-			"When your work is committed, run: shp review %s. Check the report's blocking count: fix blocking findings, commit and review again.\n"+
+			"When your work is committed, run: shp review %s. Use the command's \"to fix\" count: fix those findings, commit and review again.\n"+
 			"The review command prints the \"to fix\" count (findings at or above must_fix), stored as blocking in shp show %s --json. Once blocking is 0, run: shp ready %s --summary \"<what the person can now do, with verification evidence and outstanding limitations>\".\n"+
 			"Review refuses past the rounds limit; then ask the person: only a person passes --again.\n",
 		expand(t.head.text("worktree")), t.head.text("branch"), tilde(t.path),

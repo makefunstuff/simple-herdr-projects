@@ -164,7 +164,7 @@ func fakeHC(state string, args []string) int {
 // fakeTerminal is what hc get says of a terminal: its ls.json entry, if it
 // has one, running Claude once a claude command was sent to it.
 func fakeTerminal(state, address string) map[string]any {
-	reply := map[string]any{"state": "live", "first_message": map[string]any{"sent": true}}
+	reply := map[string]any{"state": "live"}
 	if argv, _ := fact(state, "argv-"+address).([]any); len(argv) > 0 {
 		words, _ := asStrings(argv)
 		words = fakeEffectiveArgv(words)
@@ -177,11 +177,10 @@ func fakeTerminal(state, address string) map[string]any {
 		reply["state"] = "live"
 		reply["pid"] = 1
 		reply["foreground"] = map[string]any{"pid": 1, "name": "bash"}
-		reply["first_message"] = map[string]any{"sent": true}
+		reply["state"] = "live"
 	}
 	if address == "t10" && exists(filepath.Join(state, "reviewer_exited")) {
 		reply["state"] = "finished"
-		reply["first_message"] = map[string]any{"sent": true}
 	}
 	listed, _ := fact(state, "ls.json").(map[string]any)
 	all, _ := listed["terminals"].([]any)

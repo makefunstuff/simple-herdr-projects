@@ -226,20 +226,18 @@ func reviewerExitedAfterDelivery(terminal string) bool {
 	if err != nil {
 		return false
 	}
-	ack, _ := reply["first_message"].(map[string]any)
-	if sent, _ := ack["sent"].(bool); !sent {
-		return false
+	if ackVal, present := reply["first_message"]; present {
+		ack, ok := ackVal.(map[string]any)
+		sent, boolOK := ack["sent"].(bool)
+		if !ok || !boolOK || !sent {
+			return false
+		}
 	}
 	if reply["state"] != "live" {
 		return true
 	}
 	// The reviewer may have exited back to its original shell tab.
-	if foreground(reply) == "" {
-		return true
-	}
-	front, _ := reply["foreground"].(map[string]any)
-	program, _ := front["name"].(string)
-	return program != "" && shellProgram(program)
+	return bareShell(reply)
 }
 
 // reviewerWait waits once on a reviewer, refusing one that has ended.

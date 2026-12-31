@@ -258,10 +258,7 @@ func addCmd(raw []string) error {
 		}
 		words, _ := asStrings(agent)
 		if hasRole {
-			if err := checkArgv(chosenRole, roleAgent(chosenRole, chosenRoleDef, words, cfg)); err != nil {
-				return err
-			}
-			if err := checkArgv("reviewer", roleAgent("reviewer", chosenReviewer, nil, cfg)); err != nil {
+			if err := validateStandaloneAgents(chosenRoleDef, chosenReviewer, words, cfg); err != nil {
 				return err
 			}
 		}
@@ -290,14 +287,11 @@ func addCmd(raw []string) error {
 		if err != nil {
 			return err
 		}
-		if err := checkArgv(worker.name, roleAgent(worker.name, worker, words, cfg)); err != nil {
-			return err
-		}
 		reviewer, err := loadRole("reviewer", false)
 		if err != nil {
 			return err
 		}
-		if err := checkArgv("reviewer", roleAgent("reviewer", reviewer, nil, cfg)); err != nil {
+		if err := validateStandaloneAgents(worker, reviewer, words, cfg); err != nil {
 			return err
 		}
 	}
@@ -749,11 +743,15 @@ func awaitMessage(terminal, id string, argv []string, text string, attempts int,
 		return 0, refuse("%s: malformed first-message acknowledgement from %s", id, terminal)
 	}
 	if !firstSent && last != nil && agentForegroundFor(last, argv, textHash(text), "", "", "", 0) && text != "" {
+		retryPID := foregroundPID(last)
+		if retryPID <= 0 {
+			return 0, refuse("%s: the agent's PID is unknown; not retrying delivery", id)
+		}
 		if stdout, stderr, err := run("hc", "send", "--", terminal, text); err != nil {
 			return 0, refuse("%s: the agent's first message was not sent: %s", id, reason(stderr, stdout))
 		}
-		if reply, err := hcJSON("get", terminal); err == nil && agentForegroundFor(reply, argv, textHash(text), "", "", "", 0) {
-			return foregroundPID(reply), nil
+		if reply, err := hcJSON("get", terminal); err == nil && agentForegroundFor(reply, argv, textHash(text), "", "", "", retryPID) {
+			return retryPID, nil
 		}
 		return 0, refuse("%s: the agent took the first message but is no longer running", id)
 	}
@@ -925,10 +923,23 @@ func agentForegroundFor(reply map[string]any, argv []string, promptHash, resumed
 	if name == "pi" && program == "pi" && len(actual) == 1 && filepath.Base(actual[0]) == "pi" && resumedSession == "" {
 		return expectedPID == 0 || foregroundPID(reply) == expectedPID
 	}
-	if filepath.Base(actual[0]) != name || len(actual) < len(eff) || !slices.Equal(actual[1:len(eff)], eff[1:]) {
-		return false
+	restAt := 0
+	if filepath.Base(actual[0]) != name {
+		// An executable script may appear as interpreter + script path.
+		if !scriptRuntime(filepath.Base(actual[0])) || len(actual) < 2 || !sameScript(eff[0], actual[1]) {
+			return false
+		}
+		if len(actual) < len(eff)+1 || !slices.Equal(actual[2:len(eff)+1], eff[1:]) {
+			return false
+		}
+		restAt = len(eff) + 1
+	} else {
+		if len(actual) < len(eff) || !slices.Equal(actual[1:len(eff)], eff[1:]) {
+			return false
+		}
+		restAt = len(eff)
 	}
-	rest := actual[len(eff):]
+	rest := actual[restAt:]
 	if resumedSession != "" {
 		if len(rest) == 2 && rest[0] == "--resume" && rest[1] == resumedSession {
 			return true
@@ -965,6 +976,16 @@ func looksLikePrompt(args []string) bool {
 		if strings.HasPrefix(arg, "You ") {
 			return true
 		}
+	}
+	return false
+}
+
+func sameScript(configured, actual string) bool {
+	if filepath.Clean(configured) == filepath.Clean(actual) {
+		return true
+	}
+	if !strings.ContainsRune(configured, filepath.Separator) {
+		return filepath.Base(actual) == configured
 	}
 	return false
 }
