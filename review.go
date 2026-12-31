@@ -50,6 +50,34 @@ func reviewCmd(raw []string) error {
 }
 
 func runReview(raw []string, bypassGate bool) error {
+	if bypassGate {
+		return runReviewBody(raw, true)
+	}
+	if len(raw) == 1 {
+		if t, err := loadTask(raw[0]); err == nil {
+			if t.head.text("pending_review") == "1" {
+				return refuse("%s is mid-review; wait for that round", t.id)
+			}
+			// Reserve the round before launching the reviewer, so a
+			// second review cannot reuse its number and report path.
+			_, _ = update(t.id, func(cur *task) error {
+				cur.head.set("pending_review", "1")
+				cur.head.set("pending_at", time.Now().UTC().Format(time.RFC3339))
+				return nil
+			})
+			defer func() {
+				_, _ = update(t.id, func(cur *task) error {
+					cur.head.set("pending_review", nil)
+					cur.head.set("pending_at", nil)
+					return nil
+				})
+			}()
+		}
+	}
+	return runReviewBody(raw, false)
+}
+
+func runReviewBody(raw []string, bypassGate bool) error {
 	a, err := parseArgs(raw, nil, []string{"again"})
 	if err != nil {
 		return err
@@ -66,9 +94,6 @@ func runReview(raw []string, bypassGate bool) error {
 		return err
 	}
 	if !bypassGate {
-		if t.head.text("pending_review") == "1" {
-			return refuse("%s is mid-review from a handoff; wait for that round", t.id)
-		}
 		if err := workflowGate(t); err != nil {
 			return err
 		}
@@ -232,9 +257,7 @@ func reviewedCmd(raw []string) error {
 	// A standalone custom role also needs an independent round first: its
 	// worker may not certify its own work with a manual report.
 	if t.head.text("workflow") == "" && t.head.text("role") != "" {
-		if round, _ := t.head.number("review"); round == 0 {
-			return refuse("%s has no review round; run shp review %s first", t.id, t.id)
-		}
+		return refuse("%s uses role %s; its verdicts come from shp review, not a manual report", t.id, t.head.text("role"))
 	}
 	// Workflow tasks get verdicts only from the independent reviewer: a
 	// manual report may not replace a completed round, and may not start
