@@ -112,7 +112,11 @@ func reviewCmd(raw []string) error {
 		return err
 	}
 	prompt := reviewPrompt(t, spaceHead, head, report)
-	payload := map[string]any{"name": "Review", "folder": worktree, "argv": cfg.words("reviewer"), "task": prompt, "focus": false}
+	argv := spaceHead.words("reviewer")
+	if len(argv) == 0 {
+		argv = cfg.words("reviewer")
+	}
+	payload := map[string]any{"name": "Review", "folder": worktree, "argv": argv, "task": prompt, "focus": false}
 	workspace := t.head.text("workspace")
 	if workspace == "" {
 		if repo, err := repoSpace(t.space, expand(spaceHead.text("folder"))); err != nil {
@@ -187,7 +191,7 @@ func awaitReport(terminal, report string, baseline float64, delivery string) (st
 	partial := 0    // unparsable reads of unchanged content only
 	stable := 0     // unchanged, parseable reads while settling
 	idleStreak := 0 // repeated settled statuses with no turn advance
-	var lastBad, lastState, lastText string
+	var lastBad, lastText string
 	for {
 		timeout := "60"
 		if isFile(report) {
@@ -207,22 +211,13 @@ func awaitReport(terminal, report string, baseline float64, delivery string) (st
 		// A settled status that has not advanced the turn counts toward a
 		// bounded startup grace, then the review is refused.
 		settled := state == "idle" || state == "done" || state == "blocked" || state == "error"
-		startupIdle := state == "idle" && turn <= baseline // persistent idle, including a known delivery turn
 		if settled && !isFile(report) && turn <= baseline {
-			if state == lastState {
-				idleStreak++
-			} else {
-				idleStreak, lastState = 1, state
-			}
-			limit := 3
-			if startupIdle {
-				limit = 4 // a slow start gets more time, then the review is refused
-			}
-			if idleStreak >= limit {
+			idleStreak++ // consecutive settled polls without progress, across status changes
+			if idleStreak >= 4 {
 				return "", refuse("the reviewer in %s stayed %s without writing %s; no round recorded", terminal, state, report)
 			}
 		} else {
-			idleStreak, lastState = 0, ""
+			idleStreak = 0
 		}
 		if ended {
 			if isFile(report) {
