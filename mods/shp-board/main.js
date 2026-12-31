@@ -14,6 +14,9 @@ const TICK = 10000; // how often queued work is started
 const ID_FONT = "JetBrains Mono";
 const caps = (x) => (shared("layout") === "workbench" ? String(x).toUpperCase() : String(x));
 const lastLine = (text) => String(text ?? "").trim().split("\n").pop();
+// A refusal leads with what was refused (`shp: check … failed; … stays ready:`);
+// the check's own output follows, so the first line is the actionable one.
+const firstLine = (text) => String(text ?? "").trim().split("\n").find((line) => line) ?? "";
 const errorLine = (error) => lastLine(error?.stderr || error?.message || error) || "No shp here, or this machine can't be reached.";
 
 // A small boxed word, in its colour: "2 need you", "1 ready", ACCEPT.
@@ -23,16 +26,20 @@ function chip(id, text, color) {
 }
 
 // A section bar as the workbench draws them: the label in a raised block, the count beside it.
-function bar(t, label, n, color) {
-  return h_flex().w_full().h(22).mt(10).flex_none().items_center().border_b(1).border_color(t.border)
-    .child(div().h_full().px(8).flex().items_center().bg(t.raised).text_size(10).font_semibold().text_color(color).child(caps(label)))
+function bar(t, label, n, color, onClick, id) {
+  const el = h_flex().w_full().h(22).mt(10).flex_none().items_center().border_b(1).border_color(t.border)
+    .child(div().h_full().px(8).flex().items_center().gap(6).bg(t.raised).text_size(10).font_semibold().text_color(color)
+      .child(caps(label)).when(Boolean(onClick), (e) => e.child("▸")))
     .child(div().px(8).text_size(10).font_semibold().text_color(t.dim).child(String(n)))
     .child(div().flex_1());
+  if (id) el.id(id);
+  if (onClick) el.cursor_pointer().on_click(onClick);
+  return el;
 }
 
 // A place is one machine's share of the board; name null is this computer.
 // answered: its shp listed tasks, even beside a bad task file; only then does it get the tick.
-const newPlace = (name, connected) => ({ name, connected, tasks: [], error: null, read: false, answered: false, loading: false });
+const newPlace = (name, connected) => ({ name, connected, tasks: [], error: null, read: false, answered: false, loading: false, ticking: false });
 
 export default class Board extends View {
   init(_props, cx) {
@@ -43,13 +50,16 @@ export default class Board extends View {
       this.handle.focus();
       return;
     }
+    this.doneOpen = false; // the Done section starts collapsed
     this.places = [newPlace(null, true)];
     this.seen = {}; // the toast keys of the tasks that need the person or are ready
     this.refresh(cx);
     cx.timer.every(POLL, (cx) => this.refresh(cx));
     cx.timer.every(TICK, () => {
       for (const place of this.places) {
-        if (place.answered) exec("shp", ["tick"], { on: place.name }).catch(() => null);
+        if (!place.answered || place.ticking) continue; // a slow tick holds up only its own machine
+        place.ticking = true;
+        (async () => { try { await exec("shp", ["tick"], { on: place.name }); } catch {} finally { place.ticking = false; } })();
       }
     });
   }
@@ -114,7 +124,7 @@ export default class Board extends View {
 
   // The row's Accept: confirm first, and say why if shp refuses.
   ask(task) {
-    openOverlay({ mod: "shp-board", kind: "dialog", modal: true, width: 440, height: 200, props: { accept: task } });
+    openOverlay({ mod: "shp-board", kind: "dialog", modal: true, width: 440, height: 220, props: { accept: task } });
   }
 
   accept(task, cx) {
@@ -126,7 +136,7 @@ export default class Board extends View {
       let refused = null;
       try {
         const reply = await exec("shp", ["accept", task.id, "--yes"], { on: task.machine });
-        if (reply.code !== 0) refused = lastLine(reply.stderr) || `shp accept exited ${reply.code}`;
+        if (reply.code !== 0) refused = firstLine(reply.stderr) || `shp accept exited ${reply.code}`;
       } catch (error) {
         refused = errorLine(error);
       }
@@ -152,7 +162,9 @@ export default class Board extends View {
     if (place.error) body.child(div().px(9).py(6).truncate().text_size(11).text_color(t.dim).child(place.error));
     for (const section of group(place.tasks)) {
       const color = t[section.color] ?? t.dim;
-      body.child(bar(t, section.label, section.tasks.length, color));
+      const done = section.key === "done";
+      body.child(bar(t, section.label, section.tasks.length, color, done ? () => { this.doneOpen = !this.doneOpen; } : null, done ? "section-done" : null));
+      if (done && !this.doneOpen) continue;
       for (const task of section.tasks) body.child(this.row(task, all, t));
     }
   }
@@ -166,9 +178,9 @@ export default class Board extends View {
       .when(Boolean(space), (e) => e.cursor_pointer().hover((s) => s.bg(t.hover)).on_click(open))
       .child(v_flex().flex_1().min_w(0).gap(2)
         .child(h_flex().min_w(0).gap(8).items_center()
-          .child(div().flex_none().w(64).font_family(ID_FONT).text_size(11.5).text_color(task.status === "needs" ? t.blocked : t.dim).child(String(task.id)))
+          .child(div().flex_none().w(80).font_family(ID_FONT).text_size(11.5).text_color(task.status === "needs" ? t.blocked : t.dim).child(String(task.id)))
           .child(div().flex_1().min_w(0).truncate().child(String(task.title ?? ""))))
-        .when(Boolean(under), (e) => e.child(div().pl(72).min_w(0).truncate().text_size(11).text_color(t.muted).child(under))))
+        .when(Boolean(under), (e) => e.child(div().pl(88).min_w(0).truncate().text_size(11).text_color(t.muted).child(under))))
       .when(Boolean(info), (e) => e.child(div().flex_none().text_size(11).text_color(t.dim).child(info)))
       .when(task.status === "ready", (e) => e.child(chip(`accept-${task.machine ?? "here"}-${task.id}`, "Accept", t.accent)
         .cursor_pointer().hover((s) => s.bg(t.accent).text_color(t.accent_foreground)).on_mouse_down("left", (ev, cx) => cx.stop_propagation())

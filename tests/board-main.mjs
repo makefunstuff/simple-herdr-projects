@@ -170,6 +170,16 @@ slow.refresh(stalled);
 for (let i = 0; i < 5; i++) await tick();
 eq(calls.exec.map((c) => c.on), [null], "the next poll reads this computer again, not the silent mac");
 
+// A tick still in flight is not started again for the same machine.
+reset();
+state.exec = async (_command, args) => args[0] === "tick" ? new Promise(() => {}) : listings(_command, args, { on: null });
+const ticking = await startBoard();
+calls.exec.length = 0;
+ticking.cx.timers[1].fn(ticking.cx);
+ticking.cx.timers[1].fn(ticking.cx);
+await tick();
+eq(calls.exec.filter((c) => c.args[0] === "tick").length, 1, "a second tick waits for the first");
+
 // Accept asks first and runs nothing until the person says yes.
 reset();
 const { board } = await startBoard();
@@ -206,6 +216,26 @@ await settle(refusedCx);
 eq(refused.busy, false, "a refusal frees the button");
 eq(refused.error, "needs a review round", "and shows the reason");
 eq(calls.closed.length, 0, "the dialog stays open to say it");
+
+// A multi-line check failure shows which check failed, not its trailing line.
+reset();
+state.exec = async () => ({ code: 1, stdout: "", stderr: "shp: check go test ./... failed; A-1 stays ready:\nFAIL: TestX\nexit status 1\n" });
+const checkFailed = startDialog(ready);
+const checkCx = fakeCx();
+checkFailed.accept(ready, checkCx);
+await settle(checkCx);
+eq(checkFailed.error, "shp: check go test ./... failed; A-1 stays ready:", "the refusal leads with the failed check");
+
+// Done starts collapsed with its count, and expands on click.
+reset();
+state.exec = async () => ({ code: 0, stdout: JSON.stringify([{ id: "D-1", title: "Old", status: "done" }, { id: "HMWL-100", title: "Long id", status: "done" }]), stderr: "" });
+const { board: doneBoard } = await startBoard();
+let rendered = doneBoard.render();
+ok(!find(rendered, "task-here-D-1"), "done rows are hidden at first");
+ok(texts(rendered).includes("2"), "the Done bar still shows its count");
+find(rendered, "section-done").calls.on_click[0][0]({}, fakeCx());
+rendered = doneBoard.render();
+ok(find(rendered, "task-here-HMWL-100"), "clicking the Done bar shows its rows");
 
 // A machine that cannot be reached says so instead of throwing.
 reset();

@@ -38,7 +38,7 @@ export function detail(task) {
 
 // subtitle is a row's second line: the open question, else the worker's step.
 export function subtitle(task) {
-  const ask = task.asks?.[0];
+  const ask = task.asks?.at(-1);
   if (task.status === "needs" && ask?.text) return String(ask.text);
   return task.step ? String(task.step) : "";
 }
@@ -49,8 +49,12 @@ export function notice(task) {
   const status = String(task.status ?? "");
   if (status !== "needs" && status !== "ready") return null;
   const who = task.machine ? `${task.id} on ${task.machine}` : String(task.id);
+  // A needs task can grow a second open ask while staying needs; its key names the
+  // open asks, so the new question toasts instead of being swallowed as seen.
+  const asks = status === "needs" && Array.isArray(task.asks)
+    ? `:${task.asks.map((ask) => ask?.id ?? ask?.text ?? "").join(",")}` : "";
   return {
-    key: `${task.machine ?? ""}/${task.id}:${status}`,
+    key: `${task.machine ?? ""}/${task.id}:${status}${asks}`,
     title: `${who} ${status === "ready" ? "is ready" : "needs you"}`,
     body: subtitle(task) || String(task.title ?? ""),
     level: status === "ready" ? "success" : "warning",
