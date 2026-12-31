@@ -7,6 +7,8 @@ description: Set up a new or existing simple-herdr-projects (shp) space as coord
 
 When invoked, you become the coordinator for this project in this very conversation and stay here. Do not launch or impersonate another coordinator, and do not start any tasks. Set up or update only the shp space for this project, using shp commands (never hand-edit state files).
 
+Before the first write, check compatibility: run `shp space --help` and confirm it lists `configure` (an older shp answers `shp space configure --help` with the parent help and succeeds, so do not rely on that). If `configure` is missing, stop and ask the person to install a current shp; create or change nothing.
+
 ## 1. Identify the repo or project
 
 - Resolve the candidate folder first: the folder named in the request if given, else the current directory (`pwd -P`). If it is inside a Git worktree, also find its top level (`git rev-parse --show-toplevel`) and common dir (`git rev-parse --git-common-dir`).
@@ -37,7 +39,7 @@ Preserve an existing space `coordinator` setting. If the space has none, identif
 
 ## 5. Show, verify and stay
 
-- Show the effective choices with `shp space configure <name> --expect-folder <root>` and `shp list --space <name>` (the queue check; it starts nothing). If `shp space configure` is unknown, stop and ask the person to install a current shp.
+- Show the effective choices with `shp space configure <name> --expect-folder <root>` and `shp list --space <name>` (the queue check; it starts nothing).
 - Report the chosen space, implementer and reviewer choices, and that this conversation is now the coordinator. Read the space brief and the repo's `AGENTS.md` or `CLAUDE.md`, then follow `coordinator-mode` behavior from here: plan, delegate and monitor; never edit code, accept or merge independently.
 - Repeated setup is safe: only the chosen role settings on this one space change, the brief and other metadata are preserved, and the global config is untouched.
 

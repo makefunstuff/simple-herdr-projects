@@ -100,8 +100,18 @@ func TestInstallSkills(t *testing.T) {
 			}
 		}
 
-		// Repeat install is a no-op and reports identical.
+		// Previewing removal writes nothing.
 		before := snapshotSkills(t, home)
+		out, code = installSkills(t, home, "--remove", "--check")
+		if code == 0 || !strings.Contains(out, "would remove "+filepath.Join(home, ".agents", "skills", "coordinator-mode", "SKILL.md")) {
+			t.Fatalf("remove preview exited %d:\n%s", code, out)
+		}
+		if after := snapshotSkills(t, home); after != before {
+			t.Errorf("remove preview changed files")
+		}
+
+		// Repeat install is a no-op and reports identical.
+		before = snapshotSkills(t, home)
 		out, code = installSkills(t, home)
 		if code != 0 || !strings.Contains(out, "same "+filepath.Join(home, ".claude", "skills", "coordinator-mode", "SKILL.md")) {
 			t.Fatalf("repeat install exited %d:\n%s", code, out)
@@ -217,7 +227,7 @@ func TestInstallSkills(t *testing.T) {
 			"coordinator-mode": {"/coordinator-mode work", "Never write or edit code", "Only the person accepts", "shp say", "shp list --space", "folder-only", "pwd -P"},
 			"implementer-mode": {"/implementer-mode WORK-3", "Never self-review", "Never accept, merge", "shp status", "shp ask", "shp review", "shp ready", "Only the person accepts", "herdr.role=worker", "sole live terminal", "shp say", "PAUSED:", "STOPPED:"},
 			"reviewer-mode":    {"/reviewer-mode WORK-3", "blocker: <n>", "major: <n>", "minor: <n>", "Never edit files", "self-review", "/tmp/report.md", "git status --porcelain", "pinned", "named commit"},
-			"shp-project-init": {"/shp-project-init", "--expect-folder", "--worker", "--reviewer", "--coordinator", "do not start any tasks", "global config", "folder-only", "worktree", "--model", "explicit path"},
+			"shp-project-init": {"/shp-project-init", "--expect-folder", "--worker", "--reviewer", "--coordinator", "do not start any tasks", "global config", "folder-only", "worktree", "--model", "explicit path", "shp space --help"},
 		}
 		for name, lists := range wants {
 			data, err := os.ReadFile(filepath.Join("skills", name, "SKILL.md"))
@@ -331,6 +341,28 @@ func TestInstallSkillsSafety(t *testing.T) {
 		}
 		if out, code := installSkills(t, home, "--remove"); code == 0 || !strings.Contains(out, "conflict: kept "+dir) {
 			t.Fatalf("remove over directory exited %d:\n%s", code, out)
+		}
+	})
+
+	t.Run("refuses empty or relative HOME for install and remove", func(t *testing.T) {
+		dir := t.TempDir()
+		script, err := filepath.Abs(filepath.Join("scripts", "install-skills.sh"))
+		if err != nil {
+			t.Fatal(err)
+		}
+		for _, args := range [][]string{{}, {"--remove"}} {
+			for _, home := range []string{"", "relative-home"} {
+				cmd := exec.Command("sh", append([]string{script}, args...)...)
+				cmd.Env = append(os.Environ(), "HOME="+home)
+				cmd.Dir = dir
+				out, err := cmd.CombinedOutput()
+				if exitErr, ok := err.(*exec.ExitError); !ok || exitErr.ExitCode() != 2 || !strings.Contains(string(out), "HOME must be an absolute path") {
+					t.Errorf("HOME=%q args=%v: code=%v out=%s", home, args, err, out)
+				}
+			}
+		}
+		if _, err := os.Stat(filepath.Join(dir, "relative-home")); !os.IsNotExist(err) {
+			t.Errorf("relative HOME wrote inside the working directory")
 		}
 	})
 

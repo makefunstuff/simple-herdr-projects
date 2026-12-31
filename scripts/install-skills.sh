@@ -33,6 +33,12 @@ for arg in "$@"; do
   esac
 done
 
+case "${HOME:-}" in
+  "") echo "install-skills.sh: HOME must be an absolute path" >&2; exit 2 ;;
+  /*) ;;
+  *) echo "install-skills.sh: HOME must be an absolute path" >&2; exit 2 ;;
+esac
+
 skills="coordinator-mode implementer-mode reviewer-mode shp-project-init"
 agents="$HOME/.agents/skills"
 claude="$HOME/.claude/skills"

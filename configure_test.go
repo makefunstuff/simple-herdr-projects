@@ -140,6 +140,26 @@ func TestSpaceConfigure(t *testing.T) {
 		wantIn(t, got, "--expect-folder needs a folder")
 	})
 
+	t.Run("legacy empty coordinator falls back to global and can be configured", func(t *testing.T) {
+		f := newFixture(t)
+		f.writeConfig("---\ncoordinator: [\"pi\", \"--model\", \"global\"]\nworker: [\"pi\"]\nreviewer: [\"pi\"]\n---\n")
+		f.makeSpace("work")
+		path := filepath.Join(f.store, "spaces", "work.md")
+		text := strings.Replace(string(mustRead(t, path)), "herdr_space:", "coordinator: []\nherdr_space:", 1)
+		if err := os.WriteFile(path, []byte(text), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		f.ok("space", "start", "work")
+		payload := namedPayload(t, f, "tab.new", "Assistant")
+		wantField(t, payload, "argv", []any{"pi", "--model", "global"})
+		f.ok("space", "configure", "work", "--worker", `["claude", "--model", "opus"]`, "--expect-folder", f.repo)
+		wantField(t, f.spaceHeader("work"), "worker", []any{"claude", "--model", "opus"})
+		f.ok("space", "configure", "work", "--clear-coordinator", "--expect-folder", f.repo)
+		if _, ok := f.spaceHeader("work")["coordinator"]; ok {
+			t.Errorf("empty legacy coordinator was not cleared")
+		}
+	})
+
 	t.Run("malformed stored overrides fail before launch, resume or review", func(t *testing.T) {
 		f := newFixture(t)
 		f.writeConfig("---\nworker: [\"pi\"]\nreviewer: [\"pi\"]\ncoordinator: [\"pi\"]\n---\n")

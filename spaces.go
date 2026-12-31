@@ -364,6 +364,15 @@ func validArgvList(value any) bool {
 // isArgvOrNil keeps missing stored overrides compatible while refusing bad ones.
 func isArgvOrNil(value any) bool { return value == nil || validArgvList(value) }
 
+// isCoordinatorArgv also accepts an empty list: older files used it to mean
+// the global coordinator, and it still reads as that fallback.
+func isCoordinatorArgv(value any) bool {
+	if words, ok := value.([]any); ok && len(words) == 0 {
+		return true
+	}
+	return isArgvOrNil(value)
+}
+
 // argvFlag reads an argv JSON list, kept as the header stores it.
 func argvFlag(text string) ([]any, error) {
 	var parsed any

@@ -36,7 +36,7 @@ Targets:
 | Pi | `~/.agents/skills/<name>/SKILL.md` | `~/.pi/agent/prompts/<name>.md` forwarding `/name` + `$ARGUMENTS` to the shared skill |
 | Mistral Vibe | `~/.agents/skills/<name>/SKILL.md` | — |
 
-Re-running is safe. A destination that exists and differs from the repo copy is always kept and reported as a conflict. To update or remove a conflicting file, compare it (`diff <installed> <repo copy>`), move it into a fresh backup directory so no earlier backup is overwritten (`backup=$(mktemp -d) && mv <installed> "$backup"/ && test ! -e <installed>`), then re-run the installer. The installer refuses to write through a symlinked path or treat a directory as a file, and removes empty skill folders only after removing a verified shipped file. It never touches `~/.herdr/simple`, `config.md`, settings or other skills.
+Re-running is safe. A destination that exists and differs from the repo copy is always kept and reported as a conflict. To update or remove a conflicting file, compare it (`diff <installed> <repo copy>`), move it into a fresh backup directory so no earlier backup is overwritten (`backup=$(mktemp -d) && mv <installed> "$backup"/ && test ! -e <installed>`), then re-run the installer. The installer refuses to write through a symlinked path or treat a directory as a file, and removes empty skill folders only after removing a verified shipped file. Removal deletes every byte-identical copy at the twelve listed paths (even a manual copy); preview it with `sh scripts/install-skills.sh --remove --check`. It never touches `~/.herdr/simple`, `config.md`, settings or other skills.
 
 Manual removal: prefer `--remove`; it touches only the twelve installed files and empty folders.
 
