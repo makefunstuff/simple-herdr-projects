@@ -444,6 +444,7 @@ var spaceRules = []rule{
 	{"checks", isArgvList, "argv lists"},
 	{"next", isIntOrNil, "a number"},
 	{"herdr_space", isStringOrNil, "an id"},
+	{"merge", isMerge, `"local" or "pr"`},
 	{"coordinator", isStringsOrNil, "an argv list"},
 	{"worker", isArgvOrNil, "an argv list"},
 	{"reviewer", isArgvOrNil, "an argv list"},
@@ -457,6 +458,10 @@ func checkFields(path string, h header, rules []rule) error {
 		}
 	}
 	return nil
+}
+
+func isMerge(value any) bool {
+	return value == nil || value == "local" || value == "pr"
 }
 
 func isString(value any) bool {

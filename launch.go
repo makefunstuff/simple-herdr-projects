@@ -128,10 +128,17 @@ func makeWorktree(spaceHead header, t task) error {
 	if branchExists(repo, branch) {
 		return refuse("branch %s already exists", branch)
 	}
+	startRef := spaceHead.text("base")
+	if spaceHead.text("merge") == "pr" {
+		syncBase(repo, startRef)
+		if _, err := git("-C", repo, "rev-parse", "--verify", "--quiet", "refs/remotes/origin/"+startRef+"^{commit}"); err == nil {
+			startRef = "origin/" + startRef
+		}
+	}
 	if err := os.MkdirAll(filepath.Dir(worktree), 0o755); err != nil {
 		return wrap(filepath.Dir(worktree), err)
 	}
-	_, err = git("-C", repo, "worktree", "add", "-b", branch, worktree, spaceHead.text("base"))
+	_, err = git("-C", repo, "worktree", "add", "-b", branch, worktree, startRef)
 	return err
 }
 
@@ -476,6 +483,10 @@ func tickCmd(raw []string) error {
 	var started []string
 	for _, t := range tasks {
 		if t.head.text("status") != "queued" || !gatesClear(t, byID) {
+			continue
+		}
+		if _, spaceHead, _, err := loadSpace(t.space); err == nil && spaceHead.text("base") == "" {
+			fmt.Fprintf(os.Stderr, "shp: %s is queued in folder space %s, which has no base; set it to todo or give the space a base\n", t.id, t.space)
 			continue
 		}
 		if _, err := start(t.id, true); err != nil {
