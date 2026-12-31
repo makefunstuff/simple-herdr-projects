@@ -415,6 +415,26 @@ func resume(tab agentTab, session string) error {
 	if !slices.ContainsFunc(tab.argv, func(arg string) bool { return arg == "--model" || strings.HasPrefix(arg, "--model=") }) {
 		return refuse("its agent has no --model") // it would run on the default model
 	}
+	if tab.taskID != "" {
+		// Held throughout, so no handoff, ask or pause changes the task's
+		// owner or state between these checks and the restart message.
+		unlock, err := lockTaskFile(tab.taskID, "routing", true)
+		if err != nil {
+			return err
+		}
+		defer unlock()
+		current, err := loadTask(tab.taskID)
+		if err != nil {
+			return err
+		}
+		if err := tabOwnsTask(tab, current); err != nil {
+			return err
+		}
+		owner, err := currentTerminal(tab.taskID)
+		if err != nil || owner != tab.terminal {
+			return refuse("%s is not task %s's one current terminal; not resuming into it", tab.terminal, tab.taskID)
+		}
+	}
 	beforeResume, err := hcJSON("get", tab.terminal)
 	if err != nil {
 		return refuse("could not check %s before resuming: %v", tab.terminal, err)
@@ -435,7 +455,6 @@ func resume(tab agentTab, session string) error {
 	if !bareShell(again) || againShell != shell || againPID != shellPID {
 		return refuse("%s changed before the resume command; not typing into it", tab.terminal)
 	}
-	startedBare := true
 	command := append(slices.Clone(tab.argv), "--resume", session)
 	if _, err := hc("send", "--", tab.terminal, shellLine(command)); err != nil {
 		return err
@@ -446,50 +465,17 @@ func resume(tab agentTab, session string) error {
 		return refuse("typed the resume of %s, but %v; it was not told of the restart", session, err)
 	}
 	_, _ = hcJSON("wait", tab.terminal, "--timeout", "60") // a resume still loading only delays the message
-	reply, err := hcJSON("get", tab.terminal)
+	pid, err := verifyResumedForeground(tab, session, true)
 	if err != nil {
-		return refuse("typed the resume of %s, but %v; it was not told of the restart", session, err)
-	}
-	if status, _ := reply["status"].(map[string]any); status["app"] != "claude-code" || status["state"] == "blocked" {
-		return refuse("typed the resume of %s, but Claude is gone or waits on a dialog; it was not told of the restart", session)
+		return err
 	}
 	message := tab.message
 	if tab.taskID != "" {
-		unlock, err := lockTaskFile(tab.taskID, "routing", true)
-		if err != nil {
-			return err
-		}
-		defer unlock()
-		current, err := loadTask(tab.taskID)
-		if err != nil {
-			return refuse("typed the resume of %s, but task %s: %v; it was not told of the restart", session, tab.taskID, err)
-		}
-		if tab.launchID != "" && current.head.text("launch_id") != tab.launchID {
-			return refuse("typed the resume of %s, but task %s changed owner while resuming; %s was not told to rerun", session, tab.taskID, tab.terminal)
-		}
-		if !resumeStatuses[current.head.text("status")] {
-			return refuse("typed the resume of %s, but task %s is now %s; %s was not told to rerun", session, tab.taskID, current.head.text("status"), tab.terminal)
-		}
-		owner, err := currentTerminal(tab.taskID)
-		if err != nil || owner != tab.terminal {
-			return refuse("typed the resume of %s, but task %s changed owner while resuming; %s was not told to rerun", session, tab.taskID, tab.terminal)
-		}
-		if err := launchConfirmed(current); err != nil {
-			return err
-		}
-		pid, err := verifyResumedForeground(tab, session, startedBare)
-		if err != nil {
-			return err
-		}
+		// Record the resumed owner before anything else can fail, so answers
+		// reach it once a startup dialog is cleared.
 		if _, err := update(tab.taskID, func(cur *task) error {
-			if tab.launchID != "" && cur.head.text("launch_id") != tab.launchID {
-				return refuse("task %s changed owner while resuming; %s was not told to rerun", tab.taskID, tab.terminal)
-			}
-			if err := launchConfirmed(*cur); err != nil {
+			if err := tabOwnsTask(tab, *cur); err != nil {
 				return err
-			}
-			if !resumeStatuses[cur.head.text("status")] {
-				return refuse("task %s is now %s; %s was not told to rerun", tab.taskID, cur.head.text("status"), tab.terminal)
 			}
 			message = resumeMessage(*cur)
 			cur.head.set("resumed_session", session)
@@ -501,15 +487,29 @@ func resume(tab agentTab, session string) error {
 			return refuse("it is back on %s, but its session could not be recorded: %v", session, err)
 		}
 	}
-	if tab.taskID == "" {
-		if _, err := verifyResumedForeground(tab, session, startedBare); err != nil {
-			return err
-		}
+	reply, err := hcJSON("get", tab.terminal)
+	if err != nil {
+		return refuse("it is back on %s, but %v; it was not told of the restart", session, err)
+	}
+	if status, _ := reply["status"].(map[string]any); status["app"] != "claude-code" || status["state"] == "blocked" {
+		return refuse("it is back on %s, but Claude is gone or waits on a dialog; it was not told of the restart", session)
 	}
 	if _, err := hc("send", "--", tab.terminal, message); err != nil {
 		return refuse("it is back on %s, but was not told of the restart: %v", session, err)
 	}
 	return nil
+}
+
+// tabOwnsTask checks a resumed tab still belongs to its task's current launch
+// and that the task still resumes.
+func tabOwnsTask(tab agentTab, t task) error {
+	if tab.launchID != "" && t.head.text("launch_id") != tab.launchID {
+		return refuse("task %s changed owner; %s was not resumed", tab.taskID, tab.terminal)
+	}
+	if !resumeStatuses[t.head.text("status")] {
+		return refuse("task %s is now %s; %s was not resumed", tab.taskID, t.head.text("status"), tab.terminal)
+	}
+	return launchConfirmed(t)
 }
 
 func verifyResumedForeground(tab agentTab, session string, startedBare bool) (int, error) {

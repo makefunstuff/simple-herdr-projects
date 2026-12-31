@@ -215,7 +215,11 @@ func fakeTerminal(state, address string) map[string]any {
 			}
 			reply["foreground"] = front
 		}
-		reply["status"] = map[string]any{"app": "claude-code"}
+		status := map[string]any{"app": "claude-code"}
+		if exists(filepath.Join(state, "claude_blocked")) {
+			status["state"] = "blocked"
+		}
+		reply["status"] = status
 	}
 	if address == "t11" && exists(filepath.Join(state, "successor_exits")) {
 		reply["state"] = "finished"

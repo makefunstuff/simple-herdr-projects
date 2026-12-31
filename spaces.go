@@ -340,8 +340,7 @@ func spaceConfigure(raw []string) error {
 			return err
 		}
 	}
-	printSpaceRoles(name, head, cfg)
-	return nil
+	return printSpaceRoles(name, head, cfg)
 }
 
 // expectFolder refuses a configure aimed at a space that lives elsewhere.
@@ -422,16 +421,25 @@ func removeField(h *header, key string) {
 }
 
 // printSpaceRoles shows a space's effective role argv over cfg.
-func printSpaceRoles(name string, head, cfg header) {
-	for _, role := range []string{"coordinator", "worker", "reviewer"} {
-		argv := head.words(role)
-		source := "space"
-		if len(argv) == 0 {
-			argv = cfg.words(role)
-			source = "config"
+// printSpaceRoles shows the argv a launch would use for each role, with
+// where it comes from: the space, the global role file or the config.
+func printSpaceRoles(name string, head, cfg header) error {
+	for _, setting := range []struct{ key, role string }{{"coordinator", "assistant"}, {"worker", "worker"}, {"reviewer", "reviewer"}} {
+		r, err := loadRole(setting.role, false)
+		if err != nil {
+			return err
 		}
-		fmt.Printf("%s %s: %s (%s)\n", name, role, shellLine(argv), source)
+		argv := roleAgent(setting.role, r, nil, head, cfg)
+		source := "config"
+		switch {
+		case len(head.words(setting.key)) > 0:
+			source = "space"
+		case len(r.agent) > 0:
+			source = "roles/" + setting.role + ".md"
+		}
+		fmt.Printf("%s %s: %s (%s)\n", name, setting.key, shellLine(argv), source)
 	}
+	return nil
 }
 
 // resolveDir makes a path absolute and follows symlinks as far as it can.

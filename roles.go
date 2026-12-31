@@ -174,6 +174,24 @@ func validateWorkflowAgents(wf workflow, override []string, space, cfg header) e
 	return checkArgv("reviewer", roleAgent("reviewer", wf.roles["reviewer"], nil, space, cfg))
 }
 
+// validateStandalone resolves a standalone task's worker (the named role, or
+// the built-in worker) and the reviewer, and checks their argv.
+func validateStandalone(role string, override []string, space, cfg header) error {
+	explicit := role != ""
+	if role == "" {
+		role = "worker"
+	}
+	worker, err := loadRole(role, explicit)
+	if err != nil {
+		return err
+	}
+	reviewer, err := loadRole("reviewer", false)
+	if err != nil {
+		return err
+	}
+	return validateStandaloneAgents(worker, reviewer, override, space, cfg)
+}
+
 func validateStandaloneAgents(worker, reviewer roleDef, override []string, space, cfg header) error {
 	if err := checkArgv(worker.name, roleAgent(worker.name, worker, override, space, cfg)); err != nil {
 		return err
@@ -406,8 +424,8 @@ func stepPrompt(t task, r roleDef, previous string, final bool, launchID string,
 	}
 	output := tilde(filepath.Join(filepath.Dir(t.path), t.id+".output-"+step+".md"))
 	head += fmt.Sprintf("Make project changes only in %s on branch %s. Read %s and the repo rules. Do not start other agents. Only the person accepts, merges, marks done or removes the worktree.\n"+
-		"Report progress with shp status %s --step TEXT. If blocked, use shp ask %s QUESTION and wait.\n",
-		expand(t.head.text("worktree")), t.head.text("branch"), tilde(t.path), t.id, t.id)
+		"Report progress with shp status %s --launch %s --step TEXT. If blocked, use shp ask %s --launch %s QUESTION and wait.\n",
+		expand(t.head.text("worktree")), t.head.text("branch"), tilde(t.path), t.id, launchID, t.id, launchID)
 	if t.head.text("reviewed") != "1" {
 		head += fmt.Sprintf("Write your handoff outside the checkout to %s, then run: shp handoff %s --stage %s --launch %s --file %s\n", output, t.id, step, launchID, output)
 	}

@@ -392,8 +392,8 @@ options:
   --expect-folder FOLDER
                         refuse when the space is in another folder
 
-A set value wins over the global config for that role; clearing falls back
-to it. Only this space's file changes, under the store's lock. With no role
+A set value wins over the role file and the global config for that role;
+clearing falls back to the role file's agent, then the config. Only this space's file changes, under the store's lock. With no role
 flags it only prints the effective choices.
 `
 
@@ -438,10 +438,12 @@ options:
   --status {todo,queued}
   --parent PARENT
   --after AFTER
-  --agent AGENT         argv JSON, e.g. ["claude"]; [] is the same as omitted.
-                        Wins over a role's agent and the space's worker; not
-                        allowed with a separate workflow. Omitted runs the
-                        role's agent, then the space's worker, then the
+  --agent AGENT         the worker's argv JSON, e.g. ["claude"]; [] is the
+                        same as omitted. It never selects the reviewer and is
+                        not allowed with a separate workflow. Omitted: the
+                        built-in worker runs the space's worker, then
+                        roles/worker.md, then the config's; a named role runs
+                        its own agent, then the space's worker, then the
                         config's
   --role ROLE           a role from ~/.herdr/simple/roles/<ROLE>.md, or
                         the built-in worker

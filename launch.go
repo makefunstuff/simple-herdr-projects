@@ -487,10 +487,6 @@ func prepareLaunch(t task, spaceHead header) (workerLaunch, error) {
 		if !p.separate {
 			selected = wf.roles[wf.steps[0]]
 		}
-		var parts []string
-		for _, name := range wf.steps {
-			parts = append(parts, "Step "+name+":\n"+ownInstructions(wf.roles[name], t, p.launchID))
-		}
 		if p.separate {
 			var previous string
 			if index := slices.Index(wf.steps, stage); index > 0 {
@@ -509,6 +505,10 @@ func prepareLaunch(t task, spaceHead header) (workerLaunch, error) {
 			p.prompt = workerContract(t, p.launchID) + "\nFollow these steps in order. As you begin each one, run: shp status " + t.id + " --stage <step> --launch " + p.launchID + "\n"
 			if saved := t.head.text("stage"); saved != "" {
 				p.prompt += "An earlier session had reached " + saved + "; check its work and continue from there.\n"
+			}
+			var parts []string
+			for _, name := range wf.steps {
+				parts = append(parts, "Step "+name+":\n"+ownInstructions(wf.roles[name], t, p.launchID))
 			}
 			p.prompt += "\n" + strings.Join(parts, "\n---\n")
 		}

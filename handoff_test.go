@@ -180,7 +180,7 @@ func TestStageReporting(t *testing.T) {
 	f.ok("status", id, "--stage", "worker", "--launch", launch)
 	wantField(t, f.header(id), "stage", "worker")
 	wantIn(t, f.refused("status", id, "--stage", "planner", "--launch", launch), "report worker")
-	wantIn(t, f.refused("status", id, "--stage", "planner", "--launch", "aaaaaa"), "stale stage report")
+	wantIn(t, f.refused("status", id, "--stage", "planner", "--launch", "aaaaaa"), "is not current")
 	wantIn(t, f.refused("status", id, "--stage", "worker"), "--stage needs --launch")
 	draft := f.addTask("Not started", "--workflow", "one")
 	wantIn(t, f.refused("status", draft, "--stage", "worker"), "--stage needs --launch")
@@ -989,7 +989,7 @@ func TestShellAndInterpreterAgentsAreRejected(t *testing.T) {
 	f.makeSpace("work")
 	for _, agent := range []string{`["nu"]`, `["python3","-q"]`} {
 		got := f.refused("add", "Bad agent", "--space", "work", "--agent", agent)
-		if !strings.Contains(got, "shell") && !strings.Contains(got, "script or module") {
+		if !strings.Contains(got, "shell") && !strings.Contains(got, "script file or module") {
 			t.Errorf("--agent %s: %s", agent, got)
 		}
 	}
@@ -1451,7 +1451,16 @@ func TestResumeMessageFollowsLatestPause(t *testing.T) {
 	for !exists(filepath.Join(f.state, "claude-in-t6")) && time.Now().Before(deadline) {
 		time.Sleep(10 * time.Millisecond)
 	}
-	f.ok("status", id, "--step", "PAUSED: hold while resuming")
+	// shp status waits for resume's routing lock; a person's direct edit
+	// lands meanwhile, and the restart message must follow it.
+	data, err := os.ReadFile(f.taskPath(id))
+	if err != nil {
+		t.Fatal(err)
+	}
+	paused := strings.Replace(string(data), "status: working\n", "status: working\nstep: \"PAUSED: hold while resuming\"\n", 1)
+	if err := os.WriteFile(f.taskPath(id), []byte(paused), 0o644); err != nil {
+		t.Fatal(err)
+	}
 	f.fact("claude-ready", true)
 	if got := f.waitBackground(resuming); got.code != 0 {
 		t.Fatalf("resume: %+v", got)
@@ -2019,5 +2028,140 @@ func TestResumeOnlyTypesIntoUnchangedPOSIXShell(t *testing.T) {
 				t.Errorf("command typed: %q", f.sent("t6"))
 			}
 		})
+	}
+}
+
+func TestNegativeAckThenOmittedNeedsConfirmedRetry(t *testing.T) {
+	f, id, handoff := startPlanned(t)
+	before := f.header(id)
+	agent := map[string]any{"pid": 2, "name": "pi", "argv": []any{"pi"}}
+	f.fact("get.json", map[string]any{"state": "live", "pid": 1, "foreground": agent,
+		"first_message": map[string]any{"sent": false, "reason": "timeout"}})
+	f.fact("get_after_wait.json", map[string]any{"state": "live", "pid": 1, "foreground": agent})
+	f.fact("message_fails", true)
+	f.refused(handoff...)
+	for _, key := range []string{"stage", "role", "launch_id"} {
+		wantField(t, f.header(id), key, before[key])
+	}
+}
+
+func TestResumeRefusesAmbiguousTabsBeforeTyping(t *testing.T) {
+	f := newFixture(t)
+	f.writeConfig(claudeConfig)
+	f.makeSpace("work")
+	id := f.addTask("Two tabs")
+	f.setStatus(id, "working")
+	worktree := f.worktree(id)
+	if err := os.MkdirAll(worktree, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	f.transcript(worktree, "s-worker", "You are the worker for task "+id+" in space work.", time.Hour)
+	f.fact("ls.json", map[string]any{"terminals": []any{
+		shell("t6", map[string]any{"herdr.role": "worker", "herdr.task": id}),
+		shell("t7", map[string]any{"herdr.role": "worker", "herdr.task": id}),
+	}})
+	got := f.shp("", "resume")
+	if got.code == 0 {
+		t.Fatalf("resume accepted ambiguous tabs: %+v", got)
+	}
+	for _, call := range f.calls("hc.log") {
+		if len(call) > 1 && (call[0] == "keys" || call[0] == "send") && (call[1] == "t6" || call[1] == "t7" || len(call) > 2 && (call[2] == "t6" || call[2] == "t7")) {
+			t.Errorf("typed into an ambiguous tab: %v", call)
+		}
+	}
+}
+
+func TestResumeRecordsOwnerBehindDialog(t *testing.T) {
+	f := newFixture(t)
+	f.writeConfig(claudeConfig)
+	f.makeSpace("work")
+	id := f.addTask("Dialog")
+	f.setStatus(id, "working")
+	worktree := f.worktree(id)
+	if err := os.MkdirAll(worktree, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	f.transcript(worktree, "s-worker", "You are the worker for task "+id+" in space work.", time.Hour)
+	f.fact("ls.json", map[string]any{"terminals": []any{
+		shell("t6", map[string]any{"herdr.role": "worker", "herdr.task": id}),
+	}})
+	f.fact("claude_blocked", true)
+	got := f.shp("", "resume")
+	if got.code == 0 || !strings.Contains(got.stdout, "waits on a dialog") {
+		t.Fatalf("resume behind a dialog: %+v", got)
+	}
+	if header := f.header(id); header["resumed_session"] != "s-worker" || header["agent_pid"] == nil {
+		t.Fatalf("resumed owner not recorded: %v", header)
+	}
+	f.unset("claude_blocked")
+	f.ok("ask", id, "Which check?")
+	f.ok("say", id, "Use tests")
+	if !hasCall(f.calls("hc.log"), "send", "--", "t6", "Use tests") {
+		t.Error("answer did not reach the resumed session after its dialog cleared")
+	}
+}
+
+func TestDelayedPredecessorCommandsAreStale(t *testing.T) {
+	f, id, handoff := startPlanned(t)
+	old := fmt.Sprint(f.header(id)["launch_id"])
+	f.ok(handoff...)
+	wantIn(t, f.refused("ask", id, "--launch", old, "Late question"), "stale ask")
+	wantIn(t, f.refused("status", id, "--launch", old, "--step", "late"), "stale status report")
+	if got := f.header(id); got["status"] != "working" || got["step"] == "late" {
+		t.Fatalf("stale predecessor changed the task: %v", got)
+	}
+	current := fmt.Sprint(f.header(id)["launch_id"])
+	f.ok("status", id, "--launch", current, "--step", "building")
+	_, prompts := f.agentLaunches(id)
+	wantIn(t, prompts[len(prompts)-1], "shp ask "+id+" --launch "+current)
+}
+
+func TestSpaceConfigureShowsLaunchPrecedence(t *testing.T) {
+	f := newFixture(t)
+	f.makeSpace("work")
+	f.writeStore("roles/reviewer.md", "---\nagent: [\"rev-role\"]\n---\nReview.\n")
+	out := f.ok("space", "configure", "work")
+	wantIn(t, out, "work reviewer: rev-role (roles/reviewer.md)")
+	out = f.ok("space", "configure", "work", "--reviewer", `["rev-space"]`)
+	wantIn(t, out, "work reviewer: rev-space (space)")
+	out = f.ok("space", "configure", "work", "--clear-reviewer")
+	wantIn(t, out, "work reviewer: rev-role (roles/reviewer.md)")
+	id := f.addTask("Reviewed by the role agent")
+	f.ok("start", id)
+	worktree := f.worktree(id)
+	if err := os.WriteFile(filepath.Join(worktree, "x.txt"), []byte("x\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	f.gitAt(worktree, "add", ".")
+	f.gitAt(worktree, "-c", "user.name=Test", "-c", "user.email=[EMAIL]", "commit", "-qm", "x")
+	if err := os.WriteFile(filepath.Join(f.state, "review.md"), []byte("---\nblocker: 0\nmajor: 0\nminor: 0\n---\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	f.ok("review", id)
+	wantField(t, namedPayload(t, f, "tab.new", "Review"), "argv", []any{"rev-role"})
+}
+
+func TestFolderNoteSkipsImplicitGuides(t *testing.T) {
+	f := newFixture(t)
+	f.shepherdr(map[string]any{"home": f.homeProject()}, roleSettings)
+	f.ok("import")
+	f.writeStore("roles/reviewer.md", "---\nagent: []\n---\nReview.\n")
+	f.ok("add", "A plain note", "--space", "home")
+	f.writeStore("roles/planner.md", "---\nagent: []\n---\nPlan.\n")
+	wantIn(t, f.refused("add", "An explicit role", "--space", "home", "--role", "planner"), "agent is a JSON argv list")
+}
+
+func TestLauncherOptionsAreLeftToTheInterpreter(t *testing.T) {
+	f := newFixture(t)
+	f.makeSpace("work")
+	for _, agent := range []string{
+		`["node","--max-old-space-size=4096","agent.js"]`,
+		`["python3","-X","utf8","agent.py"]`,
+		`["python3","-u","-m","agent"]`,
+	} {
+		f.ok("add", "Valid "+agent, "--space", "work", "--agent", agent)
+	}
+	for _, agent := range []string{`["env","-0","pi"]`, `["node","--require","fs"]`} {
+		f.refused("add", "Invalid "+agent, "--space", "work", "--agent", agent)
 	}
 }

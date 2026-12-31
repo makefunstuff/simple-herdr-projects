@@ -227,10 +227,7 @@ func addCmd(raw []string) error {
 	if hasRole && hasWorkflow {
 		return refuse("--role and --workflow are ambiguous; pick one")
 	}
-	// Resolve each guide this task will launch once, before anything is
-	// written, and check the argv each resolves to with the space's settings.
 	var wf workflow
-	var standalone, reviewer roleDef
 	if hasWorkflow {
 		wf, err = loadWorkflow(wfName)
 		if err != nil {
@@ -239,24 +236,11 @@ func addCmd(raw []string) error {
 		if _, hasAgent := a.value("agent"); hasAgent && wf.mode == "separate" {
 			return refuse("--agent with a separate workflow is ambiguous; set the agent on each role instead")
 		}
-	} else {
-		name, explicit := "worker", false
-		if hasRole {
-			if err := validateTaskRole(chosenRole, "", ""); err != nil {
-				return err
-			}
-			name, explicit = chosenRole, true
-		}
-		if standalone, err = loadRole(name, explicit); err != nil {
-			return err
-		}
-		if reviewer, err = loadRole("reviewer", false); err != nil {
-			return err
-		}
 	}
-	cfg, err := config()
-	if err != nil {
-		return err
+	if hasRole {
+		if err := validateTaskRole(chosenRole, "", ""); err != nil {
+			return err
+		}
 	}
 	unlock, err := lock()
 	if err != nil {
@@ -267,13 +251,19 @@ func addCmd(raw []string) error {
 	if err != nil {
 		return err
 	}
-	// A folder space's tasks are notes that never launch.
+	// Resolve each guide this task will launch once, before anything is
+	// written, and check the argv each resolves to with the space's settings.
+	// A plain note in a folder space never launches, so it needs none.
 	if hasRole || hasWorkflow || head.text("base") != "" {
+		cfg, err := config()
+		if err != nil {
+			return err
+		}
 		words, _ := asStrings(agent)
 		if hasWorkflow {
 			err = validateWorkflowAgents(wf, words, head, cfg)
 		} else {
-			err = validateStandaloneAgents(standalone, reviewer, words, head, cfg)
+			err = validateStandalone(chosenRole, words, head, cfg)
 		}
 		if err != nil {
 			return err
@@ -519,6 +509,9 @@ func reportCmd(raw []string) error {
 	if err != nil {
 		return err
 	}
+	if launch, ok := a.value("launch"); ok && launch != t.head.text("launch_id") {
+		return refuse("%s: launch %q is not current; a stale status report was refused", a.words[0], launch)
+	}
 	if hasStage {
 		launch, hasLaunch := a.value("launch")
 		if !hasLaunch || launch == "" {
@@ -591,7 +584,7 @@ func reportStage(t *task, stage, launch string) error {
 }
 
 func askCmd(raw []string) error {
-	a, err := parseArgs(raw, nil, nil)
+	a, err := parseArgs(raw, []string{"launch"}, nil)
 	if err != nil {
 		return err
 	}
@@ -623,6 +616,9 @@ func askCmd(raw []string) error {
 	}
 	if status := t.head.text("status"); status != "working" && status != "needs" {
 		return refuse("%s is %s; only a working worker asks", id, status)
+	}
+	if launch, ok := a.value("launch"); ok && launch != t.head.text("launch_id") {
+		return refuse("%s: launch %q is not current; a stale ask was refused", id, launch)
 	}
 	ask := map[string]any{"id": askID, "text": text, "time": askTime()}
 	t.head.set("asks", append(t.head.list("asks"), ask))
@@ -688,6 +684,17 @@ func awaitMessage(terminal, id string, argv []string, text string, attempts int,
 			ackVal, present = launchReply["first_message"]
 		}
 		if !present {
+			if ackSeen {
+				// A failure was reported; an omission later is not proof
+				// of delivery. Keep waiting, then retry or refuse.
+				if check == attempts-1 {
+					break
+				}
+				if _, err := hcJSON("wait", terminal, "--timeout", "1"); err != nil {
+					return 0, err
+				}
+				continue
+			}
 			if agentForegroundFor(reply, argv, textHash(text), "", "", "", 0) {
 				return foregroundPID(reply), nil
 			}
@@ -787,7 +794,7 @@ func unwrapEnv(argv []string) ([]string, error) {
 				}
 				rest = rest[2:]
 				continue
-			case arg == "-i" || arg == "-0" || arg == "-v" || arg == "--ignore-environment" || arg == "--null" || arg == "--debug":
+			case arg == "-i" || arg == "-v" || arg == "--ignore-environment" || arg == "--debug":
 				rest = rest[1:]
 				continue
 			case strings.HasPrefix(arg, "-"):
@@ -827,35 +834,27 @@ func agentEntry(name string, argv []string) error {
 
 // scriptEntry allows an interpreter with a script or python's -m module and
 // rejects interpreter options that hide where the entry point is.
+// scriptEntry requires an interpreter to name what it runs: a script file
+// (by its extension) or python's -m module. Options are left to the
+// interpreter; without an entry point it would open an interactive prompt.
 func scriptEntry(exe string, eff []string) error {
-	if len(eff) < 2 {
-		return refuse("agent %s needs a script or module to run", exe)
-	}
-	if eff[1] == "-m" && strings.HasPrefix(exe, "python") && len(eff) >= 3 && !strings.HasPrefix(eff[2], "-") {
-		return nil
-	}
-	at := 1
-	for at < len(eff) && strings.HasPrefix(eff[at], "-") {
-		if eff[at] == "-m" && strings.HasPrefix(exe, "python") {
-			if at+1 < len(eff) && !strings.HasPrefix(eff[at+1], "-") {
-				return nil
-			}
-			return refuse("interpreter option -m needs a module name")
+	for i, arg := range eff[1:] {
+		if arg == "-m" && strings.HasPrefix(exe, "python") && i+2 < len(eff) && !strings.HasPrefix(eff[i+2], "-") {
+			return nil
 		}
-		ok := eff[at] == "--no-warnings" || eff[at] == "--enable-source-maps" || eff[at] == "--trace-warnings" ||
-			eff[at] == "--no-deprecation" || eff[at] == "--preserve-symlinks"
-		if strings.HasPrefix(exe, "python") && (eff[at] == "-u" || eff[at] == "-B" || eff[at] == "-O" || eff[at] == "-OO" || eff[at] == "-I" || eff[at] == "-S" || eff[at] == "-E") {
-			ok = true
+		if !strings.HasPrefix(arg, "-") && scriptFile(arg) {
+			return nil
 		}
-		if !ok {
-			return refuse("interpreter option %q is not supported; pass the script or module directly", eff[at])
-		}
-		at++
 	}
-	if at >= len(eff) {
-		return refuse("agent %s needs a script or module to run", exe)
+	return refuse("agent %s needs a script file or module to run, not an interactive prompt", exe)
+}
+
+func scriptFile(arg string) bool {
+	switch strings.ToLower(filepath.Ext(arg)) {
+	case ".js", ".mjs", ".cjs", ".ts", ".mts", ".py", ".rb", ".pl", ".php", ".lua":
+		return true
 	}
-	return nil
+	return false
 }
 
 func textHash(text string) string {
