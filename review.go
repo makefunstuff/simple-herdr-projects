@@ -2,6 +2,7 @@ package main
 
 import (
 	"encoding/json"
+	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -168,7 +169,8 @@ func reviewCmd(raw []string) error {
 // just appeared may still be being written, so it must parse cleanly before
 // it counts.
 func awaitReport(terminal, report string) error {
-	partial := 0 // unparsable reads, counted only while the file exists
+	partial := 0 // unparsable reads of unchanged content only
+	var lastBad string
 	var lastSize int64
 	var lastMod time.Time
 	stable := 0
@@ -205,8 +207,11 @@ func awaitReport(terminal, report string) error {
 				time.Sleep(time.Second)
 				continue
 			}
+			if text, err := readText(report); err == nil && text != lastBad {
+				lastBad, partial = text, 0 // the file is advancing
+			}
 			partial++
-			if partial > 3 { // not just appearing: recordRound reports it
+			if partial > 3 { // unchanged malformed content: recordRound reports it
 				return nil
 			}
 			ended, _, err := reviewerWait(terminal, "5")
@@ -214,6 +219,9 @@ func awaitReport(terminal, report string) error {
 				return err
 			}
 			if ended {
+				if counts, text, err := reportCounts(report); err == nil && (counts[0]+counts[1]+counts[2] > 0 && !hasFindings(report, text)) {
+					return refuse("the reviewer in %s ended with counts but no findings in %s; no round recorded", terminal, report)
+				}
 				return nil // recordRound reports the unparsable report
 			}
 			time.Sleep(time.Second) // a fast wait must not burn the retries
@@ -323,7 +331,10 @@ func reviewLock(id string) (func(), error) {
 	}
 	if err := syscall.Flock(int(file.Fd()), syscall.LOCK_EX|syscall.LOCK_NB); err != nil {
 		file.Close()
-		return nil, refuse("another shp review of %s is already running", id)
+		if errors.Is(err, syscall.EWOULDBLOCK) {
+			return nil, refuse("another shp review of %s is already running", id)
+		}
+		return nil, wrap(path, err)
 	}
 	return func() { file.Close() }, nil
 }

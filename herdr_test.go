@@ -372,8 +372,8 @@ func TestTickClosesDoneSpaces(t *testing.T) {
 		if hasCall(f.calls("hc.log"), "kill", "t-other") {
 			t.Errorf("killed a same-task terminal outside the space: %v", f.calls("hc.log"))
 		}
-		if got := closedIDs(f); !slices.Equal(got, []string{"sp-live"}) {
-			t.Errorf("closed %v", got)
+		if got := closedIDs(f); len(got) != 0 {
+			t.Errorf("closed %v on the same tick as the kills", got)
 		}
 	})
 

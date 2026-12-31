@@ -205,6 +205,7 @@ func closeDoneSpaces(tasks []task) []string {
 					continue
 				}
 				kill(shown) // only the verified space's terminals, never others
+				continue    // close on a fresh listing, once they are gone
 			}
 			if _, err := herdrApp("space.close", map[string]any{"id": s.ID, "confirmed": true}); err != nil {
 				fmt.Fprintf(os.Stderr, "shp: %v; %s's space %s may still be open\n", err, t.id, s.ID)

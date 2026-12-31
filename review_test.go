@@ -35,7 +35,11 @@ func fakeReviewer(state, payload string) int {
 	if exists(filepath.Join(state, "review_hold")) {
 		time.Sleep(2 * time.Second)
 	}
-	if exists(filepath.Join(state, "review_header_then_body")) {
+	if exists(filepath.Join(state, "review_header_staged")) {
+		if p, _ := os.ReadFile(filepath.Join(state, "report_path")); len(p) > 0 {
+			_ = os.WriteFile(string(p), []byte("---\nblocker: 1\n"), 0o644)
+		}
+	} else if exists(filepath.Join(state, "review_header_then_body")) {
 		if p, _ := os.ReadFile(filepath.Join(state, "report_path")); len(p) > 0 {
 			_ = os.WriteFile(string(p), []byte("---\nblocker: 1\nmajor: 0\nminor: 0\n---\n"), 0o644)
 		}
@@ -56,8 +60,23 @@ func writeReport(state string) {
 		return
 	}
 	path, err := os.ReadFile(filepath.Join(state, "report_path"))
-	if err != nil || len(path) == 0 || ((!exists(filepath.Join(state, "review_partial")) && !exists(filepath.Join(state, "review_header_then_body"))) && exists(string(path))) {
+	if err != nil || len(path) == 0 || ((!exists(filepath.Join(state, "review_partial")) && !exists(filepath.Join(state, "review_header_then_body")) && !exists(filepath.Join(state, "review_header_staged"))) && exists(string(path))) {
 		return
+	}
+	if exists(filepath.Join(state, "review_header_staged")) {
+		count := 0
+		if data, err := os.ReadFile(filepath.Join(state, "wait_count")); err == nil {
+			fmt.Sscanf(string(data), "%d", &count)
+		}
+		count++
+		_ = os.WriteFile(filepath.Join(state, "wait_count"), []byte(fmt.Sprint(count)), 0o644)
+		if count == 1 {
+			_ = os.WriteFile(string(path), []byte("---\nblocker: 1\nmajor: 0\nminor: 0\n---\n"), 0o644)
+			return
+		}
+		if data, err := os.ReadFile(string(path)); err == nil && strings.Contains(string(data), "Findings.") {
+			return
+		}
 	}
 	if exists(filepath.Join(state, "review_header_then_body")) {
 		count := 0
@@ -631,9 +650,28 @@ func TestReview(t *testing.T) {
 		f.report(0, 0, 0)
 		f.fact("review_late", true)
 		f.fact("wait_status_done", true)
+		f.fact("get_fails_after_wait", true)
 		f.fact("get.json", map[string]any{"state": "live", "status": map[string]any{"state": "idle"}, "turn": 0, "first_message": map[string]any{"sent": true}})
 		f.ok("review", id)
 		wantField(t, f.header(id), "review", 1)
+	})
+
+	t.Run("a header advancing over several waits is not cut off", func(t *testing.T) {
+		f := newFixture(t)
+		f.makeSpace("work")
+		id, _ := f.working("Search box")
+		f.report(1, 0, 0)
+		f.fact("review_header_staged", true)
+		f.fact("ls.json", map[string]any{"terminals": []any{map[string]any{
+			"address": "t10", "state": "live", "status": map[string]any{"state": "working"},
+			"first_message": map[string]any{"sent": true},
+		}}})
+		f.ok("review", id)
+		kept, err := os.ReadFile(filepath.Join(f.store, "spaces", "work", id+".review-1.md"))
+		if err != nil {
+			t.Fatal(err)
+		}
+		wantIn(t, string(kept), "Findings.")
 	})
 
 	t.Run("a retry uses its own report file, not a refused attempt's", func(t *testing.T) {
