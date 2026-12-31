@@ -246,6 +246,14 @@ func fakeTerminal(state, address string) map[string]any {
 			// A wrapper script that ran exec pi "$@".
 			words = []string{"pi", fmt.Sprint(launched[len(launched)-1])}
 		}
+		if exists(filepath.Join(state, "title_rewrite")) && len(words) > 0 {
+			// After the first read the agent shows only its own name, as Pi does.
+			seen := filepath.Join(state, "title-seen-"+address)
+			if exists(seen) {
+				words = words[:1]
+			}
+			_ = os.WriteFile(seen, nil, 0o644)
+		}
 		if len(words) > 0 {
 			reply["pid"] = 1
 			reply["foreground"] = map[string]any{"pid": 2, "name": filepath.Base(words[0]), "argv": words}

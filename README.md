@@ -85,7 +85,11 @@ mode: separate
 ---
 ```
 
-Save this as `plan-build.md` and select it with `shp add "Title" --workflow plan-build`.
+Save this as `plan-build.md` and select it with
+`shp add "Title" --workflow plan-build --brief brief.md`, where the brief says
+what to build; the planner works from it. `shp add` prints the new id and
+leaves the task in `todo`: run `shp start <id>` to launch the first step now,
+or add `--status queued` and the next `shp tick` starts it when a slot is free.
 For a single worker, save a second file, `plan-build-one.md`:
 
 ```
@@ -95,7 +99,8 @@ mode: single
 ---
 ```
 
-Select it with `shp add "Title" --workflow plan-build-one`. Neither workflow
+Select it the same way, `shp add "Title" --workflow plan-build-one --brief
+brief.md`, then `shp start <id>`. Neither workflow
 selector can be combined with `--role`. A workflow is copied into the task
 when it is added, so editing the file later does not change running tasks.
 

@@ -8,6 +8,7 @@ import (
 	"path/filepath"
 	"slices"
 	"strings"
+	"syscall"
 	"testing"
 	"time"
 )
@@ -742,7 +743,7 @@ func TestRoleDirectoryPreventsTaskCreation(t *testing.T) {
 	if err := os.MkdirAll(filepath.Join(f.store, "roles", "solo.md"), 0o755); err != nil {
 		t.Fatal(err)
 	}
-	wantIn(t, f.refused("add", "Bad role", "--role", "solo"), "is a directory")
+	wantIn(t, f.refused("add", "Bad role", "--role", "solo"), "is not a regular file")
 	if exists(f.taskPath("WORK-1")) {
 		t.Error("invalid role still created a task")
 	}
@@ -3284,4 +3285,67 @@ func TestUnsettledLaunchArgvIsPrunedOnRestart(t *testing.T) {
 	if got := snapshots(); len(got) != 0 {
 		t.Fatalf("done kept argv: %v", got)
 	}
+}
+
+func TestTerminalScriptPathsAreNeverTypedInto(t *testing.T) {
+	f := newFixture(t)
+	f.makeSpace("work")
+	for _, agent := range []string{`["python3","/dev/stdin"]`, `["python3","-u","/dev/tty"]`, `["node","/proc/self/fd/0"]`} {
+		wantIn(t, f.refused("add", "Stdin", "--space", "work", "--agent", agent), "stdin")
+	}
+	argv := []any{"python3", "/dev/stdin"}
+	id := f.addTask("Waiting", "--agent", `["python3","agent.py"]`)
+	f.ok("start", id)
+	f.worker(id)
+	f.ok("ask", id, "Which?")
+	f.setLaunchArgv(id, argv)
+	f.fact("get.json", map[string]any{"state": "live", "pid": 1, "foreground": map[string]any{"pid": 2, "name": "python3", "argv": argv}})
+	wantIn(t, f.refused("say", id, "print(1)"), "from the terminal")
+	if len(f.sent("t9")) != 0 || f.header(id)["status"] != "needs" {
+		t.Error("an answer was typed into python reading the terminal")
+	}
+}
+
+func TestFIFOGuideIsRefusedPromptly(t *testing.T) {
+	for _, path := range []string{"roles/worker.md", "workflows/pipe.md"} {
+		f := newFixture(t)
+		f.makeSpace("work")
+		fifo := filepath.Join(f.store, path)
+		if err := os.MkdirAll(filepath.Dir(fifo), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := syscall.Mkfifo(fifo, 0o644); err != nil {
+			t.Fatal(err)
+		}
+		args := []string{"add", "Piped", "--space", "work"}
+		if strings.HasPrefix(path, "workflows/") {
+			args = append(args, "--workflow", "pipe")
+		}
+		wantIn(t, f.refused(args...), "is not a regular file")
+		if exists(f.taskPath("WORK-1")) || f.spaceHeader("work")["next"] != float64(1) && f.spaceHeader("work")["next"] != nil {
+			t.Errorf("%s: a FIFO guide consumed a task id: %v", path, f.spaceHeader("work")["next"])
+		}
+	}
+}
+
+func TestWrappedReviewerKeepsItsIdentityWhileWorking(t *testing.T) {
+	f := newFixture(t)
+	f.makeSpace("work")
+	f.writeConfig("---\nworker: [\"pi\"]\nreviewer: [\"pi-wrapper\"]\n---\n")
+	id := f.addTask("Wrapped reviewer")
+	f.ok("start", id)
+	worktree := f.worktree(id)
+	if err := os.WriteFile(filepath.Join(worktree, "x.txt"), []byte("x\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	f.gitAt(worktree, "add", ".")
+	f.gitAt(worktree, "-c", "user.name=Test", "-c", "user.email=[EMAIL]", "commit", "-qm", "x")
+	if err := os.WriteFile(filepath.Join(f.state, "review.md"), []byte("---\nblocker: 0\nmajor: 0\nminor: 0\n---\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	f.fact("wrapper_execs_pi", true)
+	f.fact("title_rewrite", true)
+	f.fact("review_late", true)
+	f.ok("review", id)
+	wantField(t, f.header(id), "review", float64(1))
 }

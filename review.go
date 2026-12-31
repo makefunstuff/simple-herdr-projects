@@ -269,7 +269,10 @@ func reviewerWait(terminal, report string, reviewer agent, delivered delivery) e
 	if err != nil {
 		return err
 	}
-	if reply["state"] != "live" || !reviewer.runsIn(reply) {
+	// The process and program seen at delivery, as later reads must show.
+	pinned := reviewer
+	pinned.pid, pinned.program = delivered.pid, delivered.program
+	if reply["state"] != "live" || !pinned.runsIn(reply) {
 		if isFile(report) { // written just before the reviewer ended
 			return nil
 		}

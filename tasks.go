@@ -916,6 +916,13 @@ func unwrapEnv(argv []string) ([]string, error) {
 	return nil, refuse("env has no command")
 }
 
+// readsTerminal reports whether an interpreter's script argument is its
+// standard input or a terminal: "-", or a device or process file such as
+// /dev/stdin, /dev/tty or /proc/self/fd/0.
+func readsTerminal(word string) bool {
+	return word == "-" || strings.HasPrefix(word, "/dev/") || strings.HasPrefix(word, "/proc/")
+}
+
 // typeSafe allows typing into an interpreter only when its argv plainly
 // names what it runs: the script (python's -m module, or the script after
 // deno or bun run) comes right after the interpreter. An option there could
@@ -948,6 +955,9 @@ func typeSafe(argv []string) error {
 		}
 	case exe == "deno":
 		rest = nil // deno runs a script only with run
+	}
+	if len(rest) > 0 && readsTerminal(rest[0]) {
+		return refuse("shp does not type into %s reading its program from the terminal", exe)
 	}
 	if len(rest) == 0 || strings.HasPrefix(rest[0], "-") || exe == "bun" && !strings.ContainsAny(rest[0], "./") {
 		return refuse("shp types into %s only when its script comes first; move interpreter options into the environment (NODE_OPTIONS, PYTHON*)", exe)

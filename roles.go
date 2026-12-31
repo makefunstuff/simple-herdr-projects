@@ -60,7 +60,9 @@ type roleDef struct {
 
 // loadRole resolves a role by name. explicit means the person named it, so a
 // missing custom role is an error rather than a silent fallback.
-func roleFile(path string) (bool, error) {
+// guideFile reports whether a role guide or workflow file exists. Only a
+// regular file will do: reading a FIFO would block under the store lock.
+func guideFile(path string) (bool, error) {
 	info, err := os.Stat(path)
 	if errors.Is(err, fs.ErrNotExist) {
 		return false, nil
@@ -68,8 +70,8 @@ func roleFile(path string) (bool, error) {
 	if err != nil {
 		return false, wrap(path, err)
 	}
-	if info.IsDir() {
-		return false, refuse("%s: is a directory, not a role guide", tilde(path))
+	if !info.Mode().IsRegular() {
+		return false, refuse("%s: is not a regular file", tilde(path))
 	}
 	return true, nil
 }
@@ -79,7 +81,7 @@ func loadRole(name string, explicit bool) (roleDef, error) {
 		return roleDef{}, err
 	}
 	path := rolePath(name)
-	exists, err := roleFile(path)
+	exists, err := guideFile(path)
 	if err != nil {
 		return roleDef{}, err
 	}
@@ -115,7 +117,7 @@ func loadRole(name string, explicit bool) (roleDef, error) {
 	}
 	// hc metadata describes its own launcher, not shp's argv.
 	hcPath := filepath.Join(homeDir(), ".config", "herdr-core", "templates", name+".md")
-	exists, err = roleFile(hcPath)
+	exists, err = guideFile(hcPath)
 	if err != nil {
 		return roleDef{}, err
 	}
@@ -228,7 +230,7 @@ func checkArgv(name string, argv []string) error {
 		return refuse("role %s: agent %q is an interactive shell, not an agent", name, exe)
 	case scriptRuntime(exe):
 		for _, word := range eff[1:] {
-			if word == "-" {
+			if readsTerminal(word) {
 				return refuse("role %s: agent %s reads its program from stdin", name, exe)
 			}
 			if !strings.HasPrefix(word, "-") {
@@ -280,7 +282,11 @@ func loadWorkflow(name string) (workflow, error) {
 		return workflow{}, err
 	}
 	path := workflowPath(name)
-	if !isFile(path) {
+	exists, err := guideFile(path)
+	if err != nil {
+		return workflow{}, err
+	}
+	if !exists {
 		return workflow{}, refuse("no such workflow %q: create %s with a steps header, or pass --role instead", name, tilde(path))
 	}
 	text, err := readText(path)
