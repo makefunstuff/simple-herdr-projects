@@ -591,7 +591,7 @@ func TestReview(t *testing.T) {
 		f.fact("move_head", true)
 		stderr := f.refused("review", id)
 		wantIn(t, stderr, "no header of blocker, major and minor counts")
-		if strings.Contains(stderr, "repair it and shp reviewed") {
+		if strings.Contains(stderr, "shp reviewed") {
 			t.Errorf("moved HEAD offered a manual import: %s", stderr)
 		}
 	})
@@ -696,7 +696,7 @@ func TestReview(t *testing.T) {
 		f.fact("review_never", true)
 		f.fact("ls.json", map[string]any{"terminals": []any{map[string]any{
 			"address": "t10", "state": "live", "status": map[string]any{"state": "idle"}, "turn": 1,
-			"first_message": map[string]any{"sent": true},
+			"first_message": map[string]any{"sent": true, "turn": 1},
 		}}})
 		first := f.startBackground("review", id)
 		deadline := time.Now().Add(5 * time.Second)
@@ -705,6 +705,20 @@ func TestReview(t *testing.T) {
 		}
 		if !exists(filepath.Join(f.state, "report_path")) {
 			t.Fatal("first review never opened a reviewer")
+		}
+		// Hold the known delivery turn through three waits: no streak may end it.
+		deadline = time.Now().Add(5 * time.Second)
+		for time.Now().Before(deadline) {
+			waits := 0
+			for _, call := range f.calls("hc.log") {
+				if len(call) > 0 && call[0] == "wait" {
+					waits++
+				}
+			}
+			if waits >= 3 {
+				break
+			}
+			time.Sleep(50 * time.Millisecond)
 		}
 		f.fact("ls.json", map[string]any{"terminals": []any{map[string]any{
 			"address": "t10", "state": "live", "status": map[string]any{"state": "working"}, "turn": 1,

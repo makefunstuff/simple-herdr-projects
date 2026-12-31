@@ -202,13 +202,7 @@ func awaitReport(terminal, report string, baseline float64, known bool) (string,
 				}
 				settle = state == "" || state == "idle"
 				if ended {
-					if counts, text, err := reportCounts(report); err == nil {
-						if counts[0]+counts[1]+counts[2] > 0 && !hasFindings(report, text) {
-							return "", refuse("the reviewer in %s ended with counts but no findings in %s; no round recorded", terminal, report)
-						}
-						return text, nil
-					}
-					return "", refuse("%s has no header of blocker, major and minor counts; no round recorded (add one, then shp reviewed --report it)", tilde(report))
+					return finalSnapshot(report, terminal)
 				}
 				time.Sleep(time.Second)
 				continue
@@ -218,7 +212,7 @@ func awaitReport(terminal, report string, baseline float64, known bool) (string,
 			}
 			partial++
 			if partial > 3 { // unchanged malformed content
-				return "", refuse("%s has no header of blocker, major and minor counts; no round recorded (add one, then shp reviewed --report it)", tilde(report))
+				return "", refuse("%s has no header of blocker, major and minor counts; no round recorded", tilde(report))
 			}
 			ended, state, _, err := reviewerWait(terminal, "5", baseline, known)
 			if err != nil {
@@ -228,13 +222,7 @@ func awaitReport(terminal, report string, baseline float64, known bool) (string,
 				partial = 0 // still writing: do not cut it off
 			}
 			if ended {
-				if counts, text, err := reportCounts(report); err == nil {
-					if counts[0]+counts[1]+counts[2] > 0 && !hasFindings(report, text) {
-						return "", refuse("the reviewer in %s ended with counts but no findings in %s; no round recorded", terminal, report)
-					}
-					return text, nil
-				}
-				return "", refuse("%s has no header of blocker, major and minor counts; no round recorded (add one, then shp reviewed --report it)", tilde(report))
+				return finalSnapshot(report, terminal)
 			}
 			time.Sleep(time.Second) // a fast wait must not burn the retries
 			continue
@@ -243,13 +231,7 @@ func awaitReport(terminal, report string, baseline float64, known bool) (string,
 		ended, state, turn, err := reviewerWait(terminal, "60", baseline, known)
 		if isFile(report) { // written just before the reviewer ended
 			if ended {
-				if counts, text, err := reportCounts(report); err == nil {
-					if counts[0]+counts[1]+counts[2] > 0 && !hasFindings(report, text) {
-						return "", refuse("the reviewer in %s ended with counts but no findings in %s; no round recorded", terminal, report)
-					}
-					return text, nil
-				}
-				return "", refuse("%s has no header of blocker, major and minor counts; no round recorded (add one, then shp reviewed --report it)", tilde(report))
+				return finalSnapshot(report, terminal)
 			}
 			continue
 		}
@@ -259,7 +241,7 @@ func awaitReport(terminal, report string, baseline float64, known bool) (string,
 		if err != nil {
 			return "", err
 		}
-		if state == "idle" && turn > 0 {
+		if !known && state == "idle" && turn > 0 {
 			idleStreak++
 			if idleStreak >= 3 { // sustained idle past delivery: it is done
 				return "", refuse("the reviewer in %s ended without writing %s; no round recorded", terminal, report)
@@ -271,6 +253,23 @@ func awaitReport(terminal, report string, baseline float64, known bool) (string,
 			time.Sleep(5 * time.Second) // an idle reviewer ends a wait at once
 		}
 	}
+}
+
+// finalSnapshot validates the report as it stands when the reviewer has
+// ended, returning exactly the text that passed.
+func finalSnapshot(report, terminal string) (string, error) {
+	text, err := readText(report)
+	if err != nil {
+		return "", err
+	}
+	counts, _, err := reportCountsText(report, text)
+	if err != nil {
+		return "", refuse("%s has no header of blocker, major and minor counts; no round recorded", tilde(report))
+	}
+	if counts[0]+counts[1]+counts[2] > 0 && !hasFindings(report, text) {
+		return "", refuse("the reviewer in %s ended with counts but no findings in %s; no round recorded", terminal, report)
+	}
+	return text, nil
 }
 
 // reviewerWait waits once on a reviewer, reporting whether it has ended and
