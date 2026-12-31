@@ -373,6 +373,26 @@ func TestTickClosesDoneSpaces(t *testing.T) {
 		}
 	})
 
+	t.Run("a tick defers while a shell in a retained space has a job running", func(t *testing.T) {
+		f := newFixture(t)
+		f.makeSpace("work")
+		id, worktree := f.working("Search box")
+		f.setStatus(id, "done")
+		f.setWorkspace(id, "sp-live")
+		space := herdrSpaceAt("sp-live", worktree, "Terminal")
+		space["tabs"].([]any)[0].(map[string]any)["terminals"] = []any{map[string]any{"terminal": "t-Terminal"}}
+		f.openSpaces(herdrSpaceAt("sp-repo", f.repo), space)
+		f.fact("ls.json", map[string]any{"terminals": []any{map[string]any{
+			"address": "t-Terminal", "state": "live", "pid": 1,
+			"foreground": map[string]any{"pid": 2, "name": "git"},
+			"labels":     map[string]any{"herdr.task": id},
+		}}})
+		f.ok("tick")
+		if hasCall(f.calls("hc.log"), "kill", "t-Terminal") || len(closedIDs(f)) != 0 {
+			t.Errorf("tick interrupted a busy shell: kills %v closes %v", f.calls("hc.log"), closedIDs(f))
+		}
+	})
+
 	t.Run("leaves a done task's space with a live terminal and an open task's space", func(t *testing.T) {
 		f := newFixture(t)
 		f.makeSpace("work")

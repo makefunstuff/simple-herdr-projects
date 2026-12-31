@@ -94,13 +94,13 @@ func reviewCmd(raw []string) error {
 		return err
 	}
 	report := filepath.Join(dir, fmt.Sprintf("shp-review-%s-%d.md", id, round))
-	recorded := false
+	recorded, headMoved := false, false
 	defer func() { // only a recorded or empty attempt is cleaned up
 		if recorded || !isFile(report) {
 			os.RemoveAll(dir)
 			return
 		}
-		if _, _, err := reportCounts(report); err != nil {
+		if _, _, err := reportCounts(report); err != nil && !headMoved {
 			fmt.Fprintf(os.Stderr, "shp: kept %s, reviewed commit %s; repair it and shp reviewed --report it\n", report, head)
 		} else {
 			// A parseable report failed for another reason (e.g. HEAD
@@ -121,6 +121,10 @@ func reviewCmd(raw []string) error {
 			return err
 		} else if open != nil {
 			payload["space"] = workspace
+		} else if repo, err := repoSpace(t.space, expand(spaceHead.text("folder"))); err != nil {
+			return err
+		} else {
+			payload["space"] = repo // closed by hand: the local repo space, never the selected one
 		}
 	}
 	reply, err := herdrApp("tab.new", payload)
@@ -149,6 +153,7 @@ func reviewCmd(raw []string) error {
 		return err
 	}
 	if now != head {
+		headMoved = true
 		return refuse("%s moved from %.7s to %.7s during round %d; no round recorded, review again", id, head, now, round)
 	}
 	if err := recordRound(t, round, head, report); err != nil {
@@ -179,7 +184,11 @@ func awaitReport(terminal, report string) error {
 					if info, err := os.Stat(report); err == nil && info.Size() == lastSize && info.ModTime().Equal(lastMod) {
 						stable++
 						if stable >= 2 {
-							return nil
+							// Positive counts with no findings yet are a
+							// header mid-write, not a finished report.
+							if counts, text, err := reportCounts(report); err == nil && (counts[0]+counts[1]+counts[2] == 0 || hasFindings(report, text)) {
+								return nil
+							}
 						}
 					} else if err == nil {
 						lastSize, lastMod, stable = info.Size(), info.ModTime(), 0
@@ -261,6 +270,11 @@ func reviewerWait(terminal string) (bool, bool, error) { // ended, hasStatus
 	waited, err := hcJSON("wait", terminal, "--timeout", "60")
 	if err != nil {
 		return false, false, err
+	}
+	// A definitive exit ends it even if the terminal is already gone:
+	// do not query it again before validating any report already written.
+	if endedWait, _ := waited["ended"].(bool); endedWait && waited["reason"] == "exit" {
+		return true, false, nil
 	}
 	reply, err = hcJSON("get", terminal)
 	if err != nil {
@@ -373,6 +387,12 @@ func recordRound(t task, round int, head, report string) error {
 	fmt.Printf("%s: round %d: %d blocker, %d major, %d minor; %d to fix (%s)\n",
 		t.id, round, counts[0], counts[1], counts[2], blocking, tilde(kept))
 	return nil
+}
+
+// hasFindings reports whether a parseable report has a body after its header.
+func hasFindings(report, text string) bool {
+	_, body, err := parseText(report, text)
+	return err == nil && strings.TrimSpace(body) != ""
 }
 
 // reportCounts reads a report's blocker, major and minor counts and its text.

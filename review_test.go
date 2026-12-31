@@ -395,11 +395,13 @@ func TestReview(t *testing.T) {
 		f.makeSpace("work")
 		id, _ := f.working("Search box")
 		f.report(0, 0, 0)
-		f.fact("spaces.json", map[string]any{"spaces": []any{}})
+		f.fact("spaces.json", map[string]any{"spaces": []any{map[string]any{"id": "sp-remote", "folder": f.root, "machine": "machine-a"}}})
 		f.ok("review", id)
 		for _, call := range f.calls("app.log") {
-			if len(call) == 3 && call[1] == "tab.new" && strings.Contains(call[2], `"name":"Review"`) && strings.Contains(call[2], `"space"`) {
-				t.Errorf("review used a closed space: %s", call[2])
+			if len(call) == 3 && call[1] == "tab.new" && strings.Contains(call[2], `"name":"Review"`) {
+				var payload map[string]any
+				_ = json.Unmarshal([]byte(call[2]), &payload)
+				wantField(t, payload, "space", "sp-repo")
 			}
 		}
 	})
@@ -524,6 +526,7 @@ func TestReview(t *testing.T) {
 		id, _ := f.working("Search box")
 		f.report(1, 0, 0)
 		f.fact("review_header_then_body", true)
+		f.fact("review_header_slow", true)
 		f.fact("get.json", map[string]any{"state": "live", "first_message": map[string]any{"sent": true}})
 		f.ok("review", id)
 		kept, err := os.ReadFile(filepath.Join(f.store, "spaces", "work", id+".review-1.md"))
@@ -531,6 +534,34 @@ func TestReview(t *testing.T) {
 			t.Fatal(err)
 		}
 		wantIn(t, string(kept), "Findings.")
+	})
+
+	t.Run("a moved HEAD with a malformed report gets no import advice", func(t *testing.T) {
+		f := newFixture(t)
+		f.makeSpace("work")
+		id, _ := f.working("Search box")
+		if err := os.WriteFile(filepath.Join(f.state, "review.md"), []byte("Looks fine.\n"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		f.fact("move_head", true)
+		stderr := f.refused("review", id)
+		wantIn(t, stderr, "during round 1; no round recorded")
+		if strings.Contains(stderr, "shp reviewed") {
+			t.Errorf("moved HEAD offered a manual import: %s", stderr)
+		}
+	})
+
+	t.Run("an exit with a report survives the terminal disappearing", func(t *testing.T) {
+		f := newFixture(t)
+		f.makeSpace("work")
+		id, _ := f.working("Search box")
+		f.report(0, 0, 0)
+		f.fact("review_late", true)
+		f.fact("wait_exit_report", true)
+		f.fact("get_fails_after_wait", true)
+		f.fact("get.json", map[string]any{"state": "live", "status": map[string]any{"state": "working"}, "first_message": map[string]any{"sent": true}})
+		f.ok("review", id)
+		wantField(t, f.header(id), "review", 1)
 	})
 
 	t.Run("a report written on an exit wait is recorded, not lost to a replacement", func(t *testing.T) {

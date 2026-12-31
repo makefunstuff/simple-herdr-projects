@@ -194,9 +194,10 @@ func closeDoneSpaces(tasks []task) []string {
 			if hasTerminal(s) {
 				// A space.close that kept the space leaves only the
 				// task's own terminals: kill those, then close again.
-				// Anything unverified keeps the space open.
+				// Anything unverified, or a shell with a job running
+				// (an accept in progress), keeps the space open.
 				alive, err := liveTerminals("herdr.task=" + t.id)
-				if err != nil || !allTaskTerminals(s, alive) {
+				if err != nil || !allTaskTerminals(s, alive) || busyShell(alive) {
 					continue
 				}
 				kill(alive)
@@ -210,6 +211,21 @@ func closeDoneSpaces(tasks []task) []string {
 		}
 	}
 	return closed
+}
+
+// busyShell reports whether any terminal has a foreground job other than
+// its shell itself.
+func busyShell(addresses []string) bool {
+	for _, address := range addresses {
+		reply, err := hcJSON("get", address)
+		if err != nil {
+			return true
+		}
+		if front, _ := reply["foreground"].(map[string]any); front != nil && front["pid"] != nil && front["pid"] != reply["pid"] && front["name"] != "" {
+			return true
+		}
+	}
+	return false
 }
 
 // allTaskTerminals reports whether every terminal shown in the space is

@@ -89,6 +89,9 @@ func fact(state, name string) any {
 func fakeHC(state string, args []string) int {
 	switch args[0] {
 	case "get":
+		if exists(filepath.Join(state, "get_fails_after_wait")) && exists(filepath.Join(state, "wait_done")) {
+			return 1
+		}
 		reply := fact(state, "get.json")
 		if reply == nil {
 			reply = fakeTerminal(state, args[len(args)-1])
@@ -102,6 +105,7 @@ func fakeHC(state string, args []string) int {
 	case "read":
 		fmt.Println("screen")
 	case "wait":
+		_ = os.WriteFile(filepath.Join(state, "wait_done"), nil, 0o644)
 		writeReport(state)
 		if exists(filepath.Join(state, "wait_exit")) || exists(filepath.Join(state, "wait_exit_report")) {
 			printJSON(map[string]any{"ended": true, "reason": "exit", "turn": 1, "children": []any{}})
