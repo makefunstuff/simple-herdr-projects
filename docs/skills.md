@@ -36,7 +36,7 @@ Targets:
 | Pi | `~/.agents/skills/<name>/SKILL.md` | `~/.pi/agent/prompts/<name>.md` forwarding `/name` + `$ARGUMENTS` to the shared skill |
 | Mistral Vibe | `~/.agents/skills/<name>/SKILL.md` | — |
 
-Re-running is safe. A destination that exists and differs from the repo copy is always kept and reported as a conflict. To update or remove a conflicting file, compare it (`diff <installed> <repo copy>`), move it into a fresh backup directory so no earlier backup is overwritten (`backup=$(mktemp -d) && mv <installed> "$backup"/ && test ! -e <installed>`), then re-run the installer. The installer refuses to write through a symlinked path or treat a directory as a file, and removes empty skill folders only after removing a verified shipped file. Removal deletes every byte-identical copy at the twelve listed paths (even a manual copy); preview it with `sh scripts/install-skills.sh --remove --check`. It never touches `~/.herdr/simple`, `config.md`, settings or other skills.
+Re-running is safe. A destination that exists and differs from the repo copy is always kept and reported as a conflict. To update or remove a conflicting file, compare it (`diff <installed> <repo copy>`), move it into a fresh persistent backup directory so no earlier backup is overwritten and temp cleanup cannot remove it (`backup=$(mktemp -d "$HOME/shp-skills-backup.XXXXXXXX") && mv <installed> "$backup"/ && test ! -e <installed> && echo "$backup"`), then re-run the installer. The installer refuses to write through a symlinked path or treat a directory as a file, and removes empty skill folders only after removing a verified shipped file. Removal deletes every byte-identical copy at the twelve listed paths (even a manual copy); preview it with `sh scripts/install-skills.sh --remove --check`. It never touches `~/.herdr/simple`, `config.md`, settings or other skills.
 
 Manual removal: prefer `--remove`; it touches only the twelve installed files and empty folders.
 
@@ -72,6 +72,8 @@ Then, in fresh agents for the space:
 ```
 
 Run `/implementer-mode WORK-3` only in the task's Chat tab as its sole live `herdr.task=WORK-3` worker terminal (launched by `shp start`), or after the person arranges a verified handoff. In an ordinary fresh session the skill stops and asks for that handoff before changing state; the task must be `working` and not marked `PAUSED:` or `STOPPED:`.
+
+In Codex CLI the same example is `$shp-project-init`, `$coordinator-mode work`, `$reviewer-mode WORK-3` and `$implementer-mode WORK-3` (in that labelled worker Chat tab), or pick them from `/skills`; see the [Codex skills guide](https://learn.chatgpt.com/docs/build-skills).
 
 ## Generic fallback
 

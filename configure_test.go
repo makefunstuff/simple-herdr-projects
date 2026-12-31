@@ -160,6 +160,24 @@ func TestSpaceConfigure(t *testing.T) {
 		}
 	})
 
+	t.Run("stored coordinator keeps legacy string-list values including empty arguments", func(t *testing.T) {
+		f := newFixture(t)
+		f.makeSpace("work")
+		path := filepath.Join(f.store, "spaces", "work.md")
+		text := strings.Replace(string(mustRead(t, path)), "herdr_space:", `coordinator: ["wrapper", "", "model"]`+"\nherdr_space:", 1)
+		if err := os.WriteFile(path, []byte(text), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		f.ok("space", "configure", "work", "--worker", `["claude", "--model", "opus"]`, "--expect-folder", f.repo)
+		h := f.spaceHeader("work")
+		wantField(t, h, "coordinator", []any{"wrapper", "", "model"})
+		wantField(t, h, "worker", []any{"claude", "--model", "opus"})
+		f.ok("space", "configure", "work", "--clear-coordinator", "--expect-folder", f.repo)
+		if _, ok := f.spaceHeader("work")["coordinator"]; ok {
+			t.Errorf("coordinator was not cleared")
+		}
+	})
+
 	t.Run("malformed stored overrides fail before launch, resume or review", func(t *testing.T) {
 		f := newFixture(t)
 		f.writeConfig("---\nworker: [\"pi\"]\nreviewer: [\"pi\"]\ncoordinator: [\"pi\"]\n---\n")

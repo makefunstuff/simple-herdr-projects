@@ -345,8 +345,24 @@ func expectFolder(name string, head header, flag string) error {
 	return nil
 }
 
-// validArgvList reports whether value is a non-empty JSON list of non-empty
-// strings that can be exec arguments.
+// validStoredArgv checks a stored argv list: the first word must be a
+// non-empty program, later words may be empty positional arguments, and none
+// may contain a line break or NUL.
+func validStoredArgv(value any) bool {
+	words, ok := value.([]any)
+	if !ok || len(words) == 0 {
+		return false
+	}
+	for i, item := range words {
+		word, ok := item.(string)
+		if !ok || strings.ContainsAny(word, "\n\r\x00") || (i == 0 && word == "") {
+			return false
+		}
+	}
+	return true
+}
+
+// validArgvList is the strict check for a new argv flag value.
 func validArgvList(value any) bool {
 	words, ok := value.([]any)
 	if !ok || len(words) == 0 {
@@ -362,16 +378,7 @@ func validArgvList(value any) bool {
 }
 
 // isArgvOrNil keeps missing stored overrides compatible while refusing bad ones.
-func isArgvOrNil(value any) bool { return value == nil || validArgvList(value) }
-
-// isCoordinatorArgv also accepts an empty list: older files used it to mean
-// the global coordinator, and it still reads as that fallback.
-func isCoordinatorArgv(value any) bool {
-	if words, ok := value.([]any); ok && len(words) == 0 {
-		return true
-	}
-	return isArgvOrNil(value)
-}
+func isArgvOrNil(value any) bool { return value == nil || validStoredArgv(value) }
 
 // argvFlag reads an argv JSON list, kept as the header stores it.
 func argvFlag(text string) ([]any, error) {

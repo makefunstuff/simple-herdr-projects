@@ -444,7 +444,7 @@ var spaceRules = []rule{
 	{"checks", isArgvList, "argv lists"},
 	{"next", isIntOrNil, "a number"},
 	{"herdr_space", isStringOrNil, "an id"},
-	{"coordinator", isCoordinatorArgv, "an argv list"},
+	{"coordinator", isStringsOrNil, "an argv list"},
 	{"worker", isArgvOrNil, "an argv list"},
 	{"reviewer", isArgvOrNil, "an argv list"},
 }
