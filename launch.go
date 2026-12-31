@@ -312,6 +312,10 @@ func start(id string, queued bool) (task, error) {
 		return task{}, err
 	}
 
+	// The old launch's argv goes only once nothing can roll back to it.
+	if old := t.head.text("launch_id"); old != "" && old != plan.launchID {
+		removeLaunchArgv(id, old)
+	}
 	t, err = loadTask(id)
 	if err != nil {
 		return task{}, err
@@ -660,9 +664,6 @@ func launch(spaceHead header, t task, plan workerLaunch) (string, string, error)
 	if workspace != "" {
 		openTaskTabs(t, workspace)
 	}
-	if old := t.head.text("launch_id"); old != "" && old != plan.launchID {
-		removeLaunchArgv(t.id, old)
-	}
 	return workspace, terminal, nil
 }
 
@@ -844,7 +845,8 @@ func release(before task, previous, workspace, terminal, launchID string) error 
 			}
 		}
 	}
-	if t.head.text("status") == "working" {
+	// This launch set working, or needs again for a question it kept open.
+	if status := t.head.text("status"); status == "working" || status == "needs" && previous != "needs" {
 		t.head.set("status", previous)
 	}
 	if err := writeText(t.path, render(t.head, t.body)); err != nil {

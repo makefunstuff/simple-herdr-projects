@@ -177,6 +177,9 @@ func fakeHC(state string, args []string) int {
 		if exists(filepath.Join(state, "track_kills")) {
 			_ = os.WriteFile(filepath.Join(state, "killed-"+args[1]), nil, 0o644)
 		}
+		if exists(filepath.Join(state, "report_on_kill")) {
+			writeReport(state) // the reviewer publishes as it is stopped
+		}
 		fmt.Println("{}")
 	case "send":
 		if exists(filepath.Join(state, "send_fails")) {
@@ -229,6 +232,10 @@ func fakeTerminal(state, address string) map[string]any {
 		reply["argv"] = launched
 		words, _ := asStrings(argv)
 		words = fakeEffectiveArgv(words)
+		if exists(filepath.Join(state, "wrapper_execs_pi")) && len(launched) > len(argv) {
+			// A wrapper script that ran exec pi "$@".
+			words = []string{"pi", fmt.Sprint(launched[len(launched)-1])}
+		}
 		if len(words) > 0 {
 			reply["pid"] = 1
 			reply["foreground"] = map[string]any{"pid": 2, "name": filepath.Base(words[0]), "argv": words}

@@ -17,14 +17,13 @@ var levels = []string{"blocker", "major", "minor"}
 
 // reviewPrompt is the first message a reviewer gets.
 func reviewPrompt(t task, spaceHead header, head, report, reviewer string, finalHandoff bool) string {
-	checks := "none"
+	checks := "No checks configured.\n"
 	if list := spaceHead.list("checks"); len(list) > 0 {
-		names := make([]string, len(list))
-		for i, argv := range list {
+		checks = "Checks, one shell command line each, run as written:\n"
+		for _, argv := range list {
 			words, _ := asStrings(argv)
-			names[i] = shellLine(words)
+			checks += shellLine(words) + "\n"
 		}
-		checks = strings.Join(names, "\n")
 	}
 	var handoff string
 	if finalHandoff {
@@ -33,7 +32,7 @@ func reviewPrompt(t task, spaceHead header, head, report, reviewer string, final
 	return fmt.Sprintf(
 		"You review task %s, %q. Read only: never edit files except the requested report and its temporary file; never commit or push.\n"+
 			"%s\n"+
-			"The task file is %s. Review commit %s in %s: git diff %s\nChecks, one shell command line each, run as written:\n%s\n%s"+
+			"The task file is %s. Review commit %s in %s: git diff %s\n%s%s"+
 			"Write the whole report to %[10]s.tmp, then rename it to %[10]s in one step (mv): shp takes the report the moment that name appears. First a header of counts,\n"+
 			"---\nblocker: <n>\nmajor: <n>\nminor: <n>\n---\n"+
 			"then each finding with its level, file, line and what to do. The counts must match the listed findings. Then stop.",
@@ -202,11 +201,9 @@ func reviewRole(t task) (roleDef, error) {
 func awaitReport(terminal, report string, reviewer agent, delivered delivery) error {
 	for !isFile(report) {
 		started := time.Now()
-		err := reviewerWait(terminal, report, reviewer, delivered)
-		if isFile(report) { // written just before the reviewer ended
-			return nil
-		}
-		if err != nil {
+		// A report written as the reviewer ended is reviewerWait's to accept;
+		// any failure it reports stands, even if a file appears meanwhile.
+		if err := reviewerWait(terminal, report, reviewer, delivered); err != nil {
 			return err
 		}
 		if time.Since(started) < 5*time.Second {

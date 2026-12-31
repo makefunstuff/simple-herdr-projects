@@ -2881,3 +2881,138 @@ func TestWorkerNeverRecordsItsOwnVerdict(t *testing.T) {
 		t.Errorf("the worker was told to record a report itself: %s", got)
 	}
 }
+
+func TestWrapperThatExecsTheAgent(t *testing.T) {
+	f := newFixture(t)
+	f.makeSpace("work")
+	f.writeConfig("---\nworker: [\"pi-wrapper\"]\n---\n")
+	f.fact("wrapper_execs_pi", true)
+	id := f.addTask("Wrapped")
+	f.ok("start", id)
+	f.ok("ask", id, "Which?")
+	f.fact("ls.json", map[string]any{"terminals": []any{map[string]any{"address": "t9", "state": "live",
+		"labels": map[string]any{"herdr.role": "worker", "herdr.task": id}}}})
+	f.ok("say", id, "This")
+	if !hasCall(f.calls("hc.log"), "send", "--", "t9", "This") {
+		t.Error("the answer did not reach the wrapped agent")
+	}
+	// Another prompt in front, or another process, is not the agent.
+	f.fact("get.json", map[string]any{"state": "live", "pid": 1, "argv": []any{"pi-wrapper", "other prompt"},
+		"foreground": map[string]any{"pid": 2, "name": "pi", "argv": []any{"pi", "other prompt"}}})
+	f.ok("ask", id, "Again?")
+	wantIn(t, f.refused("say", id, "That"), "no confirmed agent")
+}
+
+func TestRetryNeverTypesIntoANewProcess(t *testing.T) {
+	f, id, handoff := startPlanned(t)
+	before := f.header(id)
+	first := map[string]any{"state": "live", "pid": 1, "foreground": map[string]any{"pid": 2, "name": "pi"},
+		"first_message": map[string]any{"sent": false}}
+	other := map[string]any{"state": "live", "pid": 1, "foreground": map[string]any{"pid": 3, "name": "pi"},
+		"first_message": map[string]any{"sent": false}}
+	f.fact("get_sequence.json", []any{first, other})
+	f.refused(handoff...)
+	if len(f.sent("t11")) != 0 {
+		t.Errorf("the prompt was typed into another process: %v", f.sent("t11"))
+	}
+	for _, key := range []string{"stage", "launch_id"} {
+		wantField(t, f.header(id), key, before[key])
+	}
+}
+
+func TestMalformedFinalAckNeverRetypes(t *testing.T) {
+	for _, final := range []any{map[string]any{}, map[string]any{"sent": "yes"}} {
+		f := newFixture(t)
+		f.makeSpace("work")
+		id := f.addTask("Malformed final")
+		failed := map[string]any{"state": "live", "pid": 1, "foreground": map[string]any{"pid": 2, "name": "pi"},
+			"first_message": map[string]any{"sent": false}}
+		last := map[string]any{"state": "live", "pid": 1, "foreground": map[string]any{"pid": 2, "name": "pi"},
+			"first_message": final}
+		f.fact("get_sequence.json", []any{failed, failed, failed, failed, last})
+		wantIn(t, f.refused("start", id), "malformed")
+		if len(f.sent("t9")) != 0 {
+			t.Errorf("%v: the prompt was retyped", final)
+		}
+	}
+}
+
+func TestInterruptedRestartKeepsTheQuestion(t *testing.T) {
+	f := newFixture(t)
+	f.makeSpace("work")
+	id := f.addTask("Interrupted restart")
+	f.ok("start", id)
+	f.worker(id)
+	f.ok("ask", id, "Which?")
+	oldLaunch := fmt.Sprint(f.header(id)["launch_id"])
+	f.fact("ls.json", map[string]any{"terminals": []any{}})
+	f.setStatus(id, "todo")
+	f.fact("app_slow", true)
+	restarting := f.startBackground("start", id)
+	time.Sleep(500 * time.Millisecond)
+	if err := restarting.cmd.Process.Signal(os.Interrupt); err != nil {
+		t.Fatal(err)
+	}
+	f.waitBackground(restarting)
+	f.unset("app_slow")
+	got := f.header(id)
+	if got["status"] != "todo" || got["launch_id"] != oldLaunch {
+		t.Fatalf("interrupted restart left %v", got)
+	}
+	if !exists(filepath.Join(f.store, "."+id+".launch-"+oldLaunch+".argv.json")) {
+		t.Fatal("the old launch's argv went with the interrupted restart")
+	}
+	f.ok("start", id)
+	f.worker(id)
+	f.ok("say", id, "This")
+}
+
+func TestLateReportAfterFailedDeliveryRecordsNoRound(t *testing.T) {
+	f := newFixture(t)
+	f.makeSpace("work")
+	id := f.addTask("Late report")
+	f.ok("start", id)
+	worktree := f.worktree(id)
+	if err := os.WriteFile(filepath.Join(worktree, "x.txt"), []byte("x\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	f.gitAt(worktree, "add", ".")
+	f.gitAt(worktree, "-c", "user.name=Test", "-c", "user.email=[EMAIL]", "commit", "-qm", "x")
+	if err := os.WriteFile(filepath.Join(f.state, "review.md"), []byte("---\nblocker: 0\nmajor: 0\nminor: 0\n---\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	f.fact("review_late", true)
+	f.fact("reviewer_ack_lost", true)
+	f.fact("report_on_kill", true)
+	f.refused("review", id)
+	if got := f.header(id); got["review"] != nil {
+		t.Fatalf("a report published during cleanup recorded a round: %v", got)
+	}
+}
+
+func TestReviewPromptWithoutChecks(t *testing.T) {
+	f := newFixture(t)
+	f.makeSpace("work")
+	id := f.addTask("No checks")
+	f.ok("start", id)
+	worktree := f.worktree(id)
+	if err := os.WriteFile(filepath.Join(worktree, "x.txt"), []byte("x\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	f.gitAt(worktree, "add", ".")
+	f.gitAt(worktree, "-c", "user.name=Test", "-c", "user.email=[EMAIL]", "commit", "-qm", "x")
+	if err := os.WriteFile(filepath.Join(f.state, "review.md"), []byte("---\nblocker: 0\nmajor: 0\nminor: 0\n---\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	f.ok("review", id)
+	for _, call := range f.calls("app.log") {
+		if len(call) == 3 && strings.Contains(call[2], `"name":"Review"`) {
+			var payload struct{ Task string }
+			_ = json.Unmarshal([]byte(call[2]), &payload)
+			wantIn(t, payload.Task, "git diff main...HEAD\nNo checks configured.\n")
+			if strings.Contains(payload.Task, "run as written") {
+				t.Error("an empty check list still asks to run commands")
+			}
+		}
+	}
+}

@@ -727,14 +727,13 @@ func awaitMessage(terminal, id string, who agent, text string, attempts int, lau
 		}
 		sent := false
 		if present {
-			ack, ok := ackVal.(map[string]any)
-			value, isBool := ack["sent"].(bool)
-			if !ok || !isBool {
+			value, why, ok := readAck(ackVal)
+			if !ok {
 				return delivery{}, refuse("%s: malformed first-message acknowledgement from %s", id, terminal)
 			}
 			sent, failed = value, !value
-			if r, _ := ack["reason"].(string); r != "" {
-				lastReason = r
+			if why != "" {
+				lastReason = why
 			}
 		}
 		if reply["state"] != "live" {
@@ -742,6 +741,10 @@ func awaitMessage(terminal, id string, who agent, text string, attempts int, lau
 				return delivery{}, refuse("%s: the agent exited after its first message was not sent", id)
 			}
 			return delivery{}, quietExit{refuse("%s: the agent exited right after launch", id)}
+		}
+		// The first process seen as the agent is the one to deliver to.
+		if who.pid == 0 && who.runsIn(reply) {
+			who.pid = foregroundPID(reply)
 		}
 		switch {
 		case sent:
@@ -783,8 +786,14 @@ func awaitMessage(terminal, id string, who agent, text string, attempts int, lau
 	if err != nil {
 		return delivery{}, err
 	}
-	if ack, _ := last["first_message"].(map[string]any); ack["sent"] == true && who.runsIn(last) {
-		return delivery{pid: foregroundPID(last)}, nil
+	if ackVal, present := last["first_message"]; present {
+		sent, _, ok := readAck(ackVal)
+		if !ok {
+			return delivery{}, refuse("%s: malformed first-message acknowledgement from %s", id, terminal)
+		}
+		if sent && who.runsIn(last) {
+			return delivery{pid: foregroundPID(last)}, nil
+		}
 	}
 	if last["state"] == "live" && who.runsIn(last) && text != "" {
 		if err := typeSafe(who.argv); err != nil {
@@ -811,6 +820,14 @@ func awaitMessage(terminal, id string, who agent, text string, attempts int, lau
 		why = " (" + lastReason + ")"
 	}
 	return delivery{}, refuse("%s: the agent's first message was not sent%s", id, why)
+}
+
+// readAck reads hc's first_message record: whether it was sent, and why not.
+func readAck(value any) (sent bool, why string, ok bool) {
+	ack, isMap := value.(map[string]any)
+	sent, isBool := ack["sent"].(bool)
+	why, _ = ack["reason"].(string)
+	return sent, why, isMap && isBool
 }
 
 func shellProgram(name string) bool {
@@ -987,7 +1004,7 @@ func (a agent) runsIn(reply map[string]any) bool {
 	viaInterpreter := program != name && scriptRuntime(program) && ok && len(actual) >= 2 &&
 		filepath.Base(actual[0]) == program && sameScript(eff[0], actual[1], a.folder)
 	if program != name && !viaInterpreter {
-		return false
+		return a.wrapped(reply, program, actual)
 	}
 	if !ok || len(actual) == 0 {
 		if resumedSession != "" {
@@ -1045,6 +1062,24 @@ func (a agent) runsIn(reply map[string]any) bool {
 	default:
 		return false
 	}
+}
+
+// wrapped accepts a launcher that exec'd the real agent, so the foreground
+// has another name: the terminal's own launch record must show the
+// configured argv followed by this prompt, and the foreground must still
+// carry that prompt or be the process already pinned.
+func (a agent) wrapped(reply map[string]any, program string, actual []string) bool {
+	if shellProgram(program) || scriptRuntime(program) || a.promptHash == "" || a.resumedSession != "" {
+		return false
+	}
+	record, _ := asStrings(reply["argv"])
+	for i := 0; i+len(a.argv) < len(record); i++ {
+		if slices.Equal(record[i:i+len(a.argv)], a.argv) && textHash(record[i+len(a.argv)]) == a.promptHash {
+			carries := len(actual) > 0 && textHash(actual[len(actual)-1]) == a.promptHash
+			return carries || a.pid > 0
+		}
+	}
+	return false
 }
 
 // sameScript reports whether an interpreter's script argument is the
