@@ -93,7 +93,7 @@ when it is added, so editing the file later does not change running tasks.
 
 `mode: single` gives one worker every step's instructions in order; that worker
 performs all the steps, reports each stage in order with
-`shp status <id> --stage <step>`, and runs `shp review <id>` to launch a
+`shp status <id> --stage <step> --launch <launch-id>`, and runs `shp review <id>` to launch a
 separate reviewer before `shp ready`. `mode: separate` launches a distinct agent
 per step, using each role's `agent` or the config defaults, and each step hands off with
 `shp handoff <id> --stage <current-stage> --launch <launch-id> --file <output>`.

@@ -102,7 +102,7 @@ func runReview(id string, again, finalHandoff bool, reviewer roleDef, cfg header
 	if err := needRepo(t.space, spaceHead); err != nil {
 		return err
 	}
-	if t.head.text("workflow") != "" {
+	if t.head.text("workflow") != "" || t.head.text("role") != "" {
 		if err := verifyWorktree(spaceHead, t); err != nil {
 			return err
 		}
@@ -248,7 +248,7 @@ func reviewerWait(terminal, report string, argv []string, promptHash string) err
 	if err != nil {
 		return err
 	}
-	if reply["state"] != "live" || !agentForegroundFor(reply, argv, promptHash, "", "", "") {
+	if reply["state"] != "live" || !agentForegroundFor(reply, argv, promptHash, "", "", "", 0) {
 		if isFile(report) { // written just before the reviewer ended
 			return nil
 		}
@@ -442,7 +442,7 @@ func readyCmd(raw []string) error {
 	if err != nil {
 		return err
 	}
-	if t.head.text("workflow") != "" {
+	if t.head.text("workflow") != "" || t.head.text("role") != "" {
 		_, spaceHead, _, err := loadSpace(t.space)
 		if err != nil {
 			return err

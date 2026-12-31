@@ -10,6 +10,7 @@ import (
 	"path/filepath"
 	"regexp"
 	"slices"
+	"strconv"
 	"strings"
 	"syscall"
 	"time"
@@ -417,18 +418,22 @@ func resume(tab agentTab, session string) error {
 			return err
 		}
 		message = resumeMessage(current)
-		if err := verifyResumedForeground(tab, session); err != nil {
+		pid, err := verifyResumedForeground(tab, session)
+		if err != nil {
 			return err
 		}
 		if _, err := update(tab.taskID, func(cur *task) error {
 			cur.head.set("resumed_session", session)
+			if pid > 0 {
+				cur.head.set("agent_pid", json.Number(strconv.Itoa(pid)))
+			}
 			return nil
 		}); err != nil {
 			return refuse("it is back on %s, but its session could not be recorded: %v", session, err)
 		}
 	}
 	if tab.taskID == "" {
-		if err := verifyResumedForeground(tab, session); err != nil {
+		if _, err := verifyResumedForeground(tab, session); err != nil {
 			return err
 		}
 	}
@@ -438,15 +443,15 @@ func resume(tab agentTab, session string) error {
 	return nil
 }
 
-func verifyResumedForeground(tab agentTab, session string) error {
+func verifyResumedForeground(tab agentTab, session string) (int, error) {
 	reply, err := hcJSON("get", tab.terminal)
 	if err != nil {
-		return err
+		return 0, err
 	}
-	if reply["state"] != "live" || !agentForegroundFor(reply, tab.argv, "", session, "", "") {
-		return refuse("typed the resume of %s, but %s is not running the resumed session; it was not told of the restart", session, tab.terminal)
+	if reply["state"] != "live" || !agentForegroundFor(reply, tab.argv, "", session, "", "", 0) {
+		return 0, refuse("typed the resume of %s, but %s is not running the resumed session; it was not told of the restart", session, tab.terminal)
 	}
-	return nil
+	return foregroundPID(reply), nil
 }
 
 // awaitClaude waits up to a minute for a terminal to report Claude Code.

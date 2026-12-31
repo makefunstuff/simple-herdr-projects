@@ -108,7 +108,7 @@ func TestSingleAndSeparateWorkflows(t *testing.T) {
 		t.Fatal(err)
 	}
 	wantIn(t, f.refused("review", id), "report \"builder\"")
-	f.ok("status", id, "--stage", "builder")
+	f.ok("status", id, "--stage", "builder", "--launch", fmt.Sprint(f.header(id)["launch_id"]))
 	f.ok("review", id)
 	f.ok("status", id, "--step", "STOPPED: keep this open")
 	for _, cmd := range []string{"review", "ready"} {

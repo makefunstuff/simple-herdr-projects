@@ -515,6 +515,7 @@ var taskRules = []rule{
 	{"pending_launch", isStringOrNil, "an id"},
 	{"prompt_sha", isStringOrNil, "a hash"},
 	{"resumed_session", isStringOrNil, "a session id"},
+	{"agent_pid", isIntOrNil, "a pid"},
 	{"reviewed", isStringOrNil, "a flag"},
 	{"workflow_steps", isStringsOrNil, "a list of role names"},
 	{"workflow_mode", isStringOrNil, "single or separate"},

@@ -179,12 +179,6 @@ func fakeTerminal(state, address string) map[string]any {
 		reply["foreground"] = map[string]any{"pid": 1, "name": "bash"}
 		reply["first_message"] = map[string]any{"sent": true}
 	}
-	if address == "t10" && exists(filepath.Join(state, "reviewer_shell")) {
-		reply["state"] = "live"
-		reply["pid"] = 1
-		reply["foreground"] = map[string]any{"pid": 1, "name": "bash"}
-		reply["first_message"] = map[string]any{"sent": true}
-	}
 	if address == "t10" && exists(filepath.Join(state, "reviewer_exited")) {
 		reply["state"] = "finished"
 		reply["first_message"] = map[string]any{"sent": true}

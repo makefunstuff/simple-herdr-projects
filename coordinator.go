@@ -118,6 +118,19 @@ func startCoordinator(name string) error {
 		return nil
 	}
 	if len(legacy) > 0 {
+		spacesList, err := spaces()
+		if err != nil {
+			return err
+		}
+		sharing := 0
+		for _, other := range spacesList {
+			if other.head.text("herdr_space") == workspace {
+				sharing++
+			}
+		}
+		if sharing > 1 {
+			return refuse("space %s: the unlabelled Assistant in %s is ambiguous between %d spaces; close it and run shp space start %s", name, workspace, sharing, name)
+		}
 		fmt.Printf("space %s: its Assistant is already live in %s\n", name, legacy[0])
 		return nil
 	}

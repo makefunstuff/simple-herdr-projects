@@ -174,13 +174,16 @@ func TestStageReporting(t *testing.T) {
 	id := f.addTask("One session", "--workflow", "one")
 	f.ok("start", id)
 	wantField(t, f.header(id), "stage", "planner")
-	wantIn(t, f.refused("status", id, "--stage", "reviewer"), "can report planner or worker")
+	launch := fmt.Sprint(f.header(id)["launch_id"])
+	wantIn(t, f.refused("status", id, "--stage", "reviewer", "--launch", launch), "can report planner or worker")
 	wantIn(t, f.refused("review", id), "report \"worker\"")
-	f.ok("status", id, "--stage", "worker")
+	f.ok("status", id, "--stage", "worker", "--launch", launch)
 	wantField(t, f.header(id), "stage", "worker")
-	wantIn(t, f.refused("status", id, "--stage", "planner"), "report worker")
+	wantIn(t, f.refused("status", id, "--stage", "planner", "--launch", launch), "report worker")
+	wantIn(t, f.refused("status", id, "--stage", "planner", "--launch", "aaaaaa"), "stale stage report")
+	wantIn(t, f.refused("status", id, "--stage", "worker"), "--stage needs --launch")
 	draft := f.addTask("Not started", "--workflow", "one")
-	wantIn(t, f.refused("status", draft, "--stage", "worker"), "only active work")
+	wantIn(t, f.refused("status", draft, "--stage", "worker"), "--stage needs --launch")
 	names, prompts := f.agentLaunches(id)
 	if !slices.Equal(names, []string{"Chat"}) {
 		t.Errorf("agents launched: %v", names)
@@ -188,7 +191,7 @@ func TestStageReporting(t *testing.T) {
 	wantIn(t, prompts[0], "shp status "+id+" --stage <step>")
 
 	f, id, _ = startPlanned(t)
-	wantIn(t, f.refused("status", id, "--stage", "worker"), "shp handoff")
+	wantIn(t, f.refused("status", id, "--stage", "worker", "--launch", fmt.Sprint(f.header(id)["launch_id"])), "shp handoff")
 }
 
 func TestOldWorkerGuideKeepsOnlyItsAdditions(t *testing.T) {
@@ -558,7 +561,7 @@ func TestWorkerPromptSubstitutesEveryValueOnce(t *testing.T) {
 			"Report with: shp status " + id + " --progress <0-100> --step \"<what you are doing>\" --left <e.g. 20m>",
 			"If you need the person, run: shp ask " + id + " \"<your question>\" and wait for the answer here.",
 			"When your work is committed, run: shp review " + id + ".",
-			"A minor-only or clean report leaves blocking at 0. Once blocking is 0, run: shp ready " + id + " --summary",
+			"The report records the blocking count (findings at or above must_fix). Once it is 0, run: shp ready " + id + " --summary",
 		} {
 			wantIn(t, prompt, want)
 		}
@@ -625,7 +628,7 @@ func TestSingleRestartKeepsFirstRoleAgent(t *testing.T) {
 	id := f.addTask("Single restart", "--workflow", "one")
 	f.ok("start", id)
 	first := fmt.Sprint(f.header(id)["launch_id"])
-	f.ok("status", id, "--stage", "worker")
+	f.ok("status", id, "--stage", "worker", "--launch", fmt.Sprint(f.header(id)["launch_id"]))
 	f.fact("ls.json", map[string]any{"terminals": []any{}})
 	f.setStatus(id, "todo")
 	f.ok("start", id)
@@ -1785,7 +1788,7 @@ func TestStageChangeRefusesUnconfirmedLaunch(t *testing.T) {
 	f.fact("ls.json", map[string]any{"terminals": []any{map[string]any{"address": "t9", "state": "live"}}})
 	f.refused("start", id)
 	f.setStatus(id, "working")
-	wantIn(t, f.refused("status", id, "--stage", "worker"), "not confirmed")
+	wantIn(t, f.refused("status", id, "--stage", "worker", "--launch", fmt.Sprint(f.header(id)["launch_id"])), "not confirmed")
 	wantField(t, f.header(id), "stage", "planner")
 }
 

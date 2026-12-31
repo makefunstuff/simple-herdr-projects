@@ -233,7 +233,7 @@ func addCmd(raw []string) error {
 		if _, err := loadRole(chosenRole, true); err != nil {
 			return err
 		}
-		if _, err := loadRole("reviewer", true); err != nil {
+		if _, err := loadRole("reviewer", false); err != nil {
 			return err
 		}
 	}
@@ -516,7 +516,11 @@ func reportCmd(raw []string) error {
 		return err
 	}
 	if hasStage {
-		if err := reportStage(&t, stage, a.optional("launch")); err != nil {
+		launch, hasLaunch := a.value("launch")
+		if !hasLaunch || launch == "" {
+			return refuse("%s: --stage needs --launch LAUNCH from the prompt", a.words[0])
+		}
+		if err := reportStage(&t, stage, launch); err != nil {
 			return err
 		}
 	}
@@ -539,7 +543,7 @@ func reportCmd(raw []string) error {
 // reportStage records the step a single-worker workflow is on. A separate
 // workflow changes stage only by a handoff.
 func reportStage(t *task, stage, launch string) error {
-	if launch != "" && launch != t.head.text("launch_id") {
+	if launch == "" || t.head.text("launch_id") == "" || launch != t.head.text("launch_id") {
 		return refuse("%s: launch %q is not current; a stale stage report was refused", t.id, launch)
 	}
 	if err := launchConfirmed(*t); err != nil {
@@ -644,6 +648,18 @@ const (
 	successorAttempts = 30
 )
 
+func foregroundPID(reply map[string]any) int {
+	front, _ := reply["foreground"].(map[string]any)
+	switch pid := front["pid"].(type) {
+	case float64:
+		return int(pid)
+	case json.Number:
+		n, _ := pid.Int64()
+		return int(n)
+	}
+	return 0
+}
+
 func awaitMessage(terminal, id string, argv []string, text string, attempts int) error {
 	var first map[string]any
 	var lastReason string
@@ -668,7 +684,7 @@ func awaitMessage(terminal, id string, argv []string, text string, attempts int)
 			return refuse("%s: malformed first-message acknowledgement from %s", id, terminal)
 		}
 		if sent {
-			if !agentForegroundFor(reply, argv, textHash(text), "", "", "") {
+			if !agentForegroundFor(reply, argv, textHash(text), "", "", "", 0) {
 				return refuse("%s: the first message went in but the agent is no longer running", id)
 			}
 			return nil
@@ -692,11 +708,11 @@ func awaitMessage(terminal, id string, argv []string, text string, attempts int)
 	// A confirmed non-delivery (sent: false) may be retried once after the
 	// agent shp launched is verified in front. A shell or an unknown
 	// foreground never receives the task.
-	if last != nil && agentForegroundFor(last, argv, textHash(text), "", "", "") && text != "" {
+	if last != nil && agentForegroundFor(last, argv, textHash(text), "", "", "", 0) && text != "" {
 		if stdout, stderr, err := run("hc", "send", "--", terminal, text); err != nil {
 			return refuse("%s: the agent's first message was not sent: %s", id, reason(stderr, stdout))
 		}
-		if reply, err := hcJSON("get", terminal); err == nil && agentForegroundFor(reply, argv, textHash(text), "", "", "") {
+		if reply, err := hcJSON("get", terminal); err == nil && agentForegroundFor(reply, argv, textHash(text), "", "", "", 0) {
 			return nil
 		}
 		return refuse("%s: the agent took the first message but is no longer running", id)
@@ -798,12 +814,21 @@ func scriptEntry(exe string, eff []string) error {
 	}
 	at := 1
 	for at < len(eff) && strings.HasPrefix(eff[at], "-") {
-		switch eff[at] {
-		case "--no-warnings", "--enable-source-maps", "--trace-warnings", "--no-deprecation", "--preserve-symlinks":
-			at++
-		default:
+		if eff[at] == "-m" && strings.HasPrefix(exe, "python") {
+			if at+1 < len(eff) && !strings.HasPrefix(eff[at+1], "-") {
+				return nil
+			}
+			return refuse("interpreter option -m needs a module name")
+		}
+		ok := eff[at] == "--no-warnings" || eff[at] == "--enable-source-maps" || eff[at] == "--trace-warnings" ||
+			eff[at] == "--no-deprecation" || eff[at] == "--preserve-symlinks"
+		if strings.HasPrefix(exe, "python") && (eff[at] == "-u" || eff[at] == "-B" || eff[at] == "-O" || eff[at] == "-OO" || eff[at] == "-I" || eff[at] == "-S" || eff[at] == "-E") {
+			ok = true
+		}
+		if !ok {
 			return refuse("interpreter option %q is not supported; pass the script or module directly", eff[at])
 		}
+		at++
 	}
 	if at >= len(eff) {
 		return refuse("agent %s needs a script or module to run", exe)
@@ -818,10 +843,13 @@ func textHash(text string) string {
 
 // agentForegroundFor accepts a foreground matching argv's executable and
 // prefix, followed only by the known prompt or a resumed session.
-func agentForegroundFor(reply map[string]any, argv []string, promptHash, resumedSession, legacyOpening, legacySession string) bool {
+func agentForegroundFor(reply map[string]any, argv []string, promptHash, resumedSession, legacyOpening, legacySession string, expectedPID int) bool {
 	front, _ := reply["foreground"].(map[string]any)
 	program, _ := front["name"].(string)
 	if reply["state"] != "live" || front["pid"] == nil || front["pid"] == reply["pid"] || program == "" || len(argv) == 0 {
+		return false
+	}
+	if expectedPID > 0 && foregroundPID(reply) != expectedPID {
 		return false
 	}
 	eff, err := unwrapEnv(argv)
@@ -973,7 +1001,8 @@ func sayCmd(raw []string) error {
 			legacySession = session
 		}
 	}
-	if !agentForegroundFor(reply, argv, t.head.text("prompt_sha"), t.head.text("resumed_session"), legacyOpening, legacySession) {
+	expectedPID, _ := t.head.number("agent_pid")
+	if !agentForegroundFor(reply, argv, t.head.text("prompt_sha"), t.head.text("resumed_session"), legacyOpening, legacySession, expectedPID) {
 		return refuse("%s has no confirmed agent running in %s; run shp resume or restart the task before sending an answer", id, terminal)
 	}
 	stdout, stderr, err := run("hc", "send", "--", terminal, text)

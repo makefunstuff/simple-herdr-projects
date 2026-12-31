@@ -462,7 +462,8 @@ options:
   --progress PROGRESS
   --step STEP
   --left LEFT
-  --stage STAGE        the step a single-worker workflow is on
+  --stage STAGE        the step a single-worker workflow is on (needs --launch)
+  --launch LAUNCH      the launch id from the worker prompt
 `
 
 const askHelp = `usage: shp ask [-h] id text
