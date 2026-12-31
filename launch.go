@@ -182,6 +182,10 @@ func deliver(terminal, text, id string) (float64, bool, string, error) {
 		if out, _, err := run("hc", "send", "--", terminal, text); err == nil {
 			var sent map[string]any
 			if json.Unmarshal([]byte(out), &sent) == nil {
+				if started, ok := sent["started"].(bool); ok && !started {
+					turn, _ := sent["turn"].(float64)
+					return turn, false, deliveryState(sent), nil // the prompt never started
+				}
 				if ft, ok := firstMessageTurn(sent); ok {
 					return ft, true, deliveryState(sent), nil
 				}

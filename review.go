@@ -109,16 +109,21 @@ func reviewCmd(raw []string) error {
 	}
 	prompt := reviewPrompt(t, spaceHead, head, report)
 	payload := map[string]any{"name": "Review", "folder": worktree, "argv": cfg.words("reviewer"), "task": prompt, "focus": false}
-	if workspace := t.head.text("workspace"); workspace != "" {
-		if open, err := openSpace(workspace); err != nil {
-			return err
-		} else if open != nil {
-			payload["space"] = workspace
-		} else if repo, err := repoSpace(t.space, expand(spaceHead.text("folder"))); err != nil {
+	workspace := t.head.text("workspace")
+	if workspace == "" {
+		if repo, err := repoSpace(t.space, expand(spaceHead.text("folder"))); err != nil {
 			return err
 		} else {
-			payload["space"] = repo // closed by hand: the local repo space, never the selected one
+			payload["space"] = repo
 		}
+	} else if open, err := openSpace(workspace); err != nil {
+		return err
+	} else if open != nil {
+		payload["space"] = workspace
+	} else if repo, err := repoSpace(t.space, expand(spaceHead.text("folder"))); err != nil {
+		return err
+	} else {
+		payload["space"] = repo // closed by hand: the local repo space, never the selected one
 	}
 	reply, err := herdrApp("tab.new", payload)
 	if err != nil {
@@ -136,6 +141,9 @@ func reviewCmd(raw []string) error {
 	if err != nil {
 		kill([]string{terminal})
 		return err
+	}
+	if self := os.Getenv("HC_TERMINAL_ID"); self != "" {
+		previous = slices.DeleteFunc(previous, func(address string) bool { return address == self })
 	}
 	kill(previous)
 	fmt.Printf("%s: round %d is with the reviewer in %s\n", id, round, terminal)
@@ -181,7 +189,7 @@ func awaitReport(terminal, report string, baseline float64, known bool, delivery
 			timeout = "5"
 		}
 		started := time.Now()
-		ended, state, turn, err := reviewerWait(terminal, timeout, baseline, known, delivery, fresh)
+		ended, state, turn, err := reviewerWait(terminal, timeout, baseline, delivery, fresh)
 		if state != "" && state != delivery {
 			fresh = true
 		}
@@ -195,16 +203,13 @@ func awaitReport(terminal, report string, baseline float64, known bool, delivery
 		// bounded startup grace, then the review is refused.
 		settled := state == "idle" || state == "done" || state == "blocked" || state == "error"
 		startupIdle := !known && state == "idle" && turn == 0 // never started: no refusal
-		if settled && !startupIdle && (state == delivery || !known) && !(known && state == "idle") && turn <= baseline {
+		if settled && !startupIdle && !isFile(report) && (state == delivery || !known) && !(known && state == "idle") && turn <= baseline {
 			if state == lastState {
 				idleStreak++
 			} else {
 				idleStreak, lastState = 1, state
 			}
 			if idleStreak >= 3 {
-				if isFile(report) {
-					return finalSnapshot(report, terminal)
-				}
 				return "", refuse("the reviewer in %s stayed %s without writing %s; no round recorded", terminal, state, report)
 			}
 		} else {
@@ -287,7 +292,7 @@ func finalSnapshot(report, terminal string) (string, error) {
 // definitive result from the wait itself (exit, or a status change) is
 // honored before the next get, so a replacement program or a vanished
 // terminal cannot mask it.
-func reviewerWait(terminal, timeout string, baseline float64, known bool, delivery string, fresh bool) (bool, string, float64, error) {
+func reviewerWait(terminal, timeout string, baseline float64, delivery string, fresh bool) (bool, string, float64, error) {
 	ended := func(reply map[string]any) bool {
 		if reply["state"] != "live" || bareShell(reply) {
 			return true
