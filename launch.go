@@ -134,6 +134,14 @@ func makeWorktree(spaceHead header, t task) error {
 	return err
 }
 
+// firstMessageTurn is the turn a terminal's first message was delivered on,
+// when hc reports it.
+func firstMessageTurn(reply map[string]any) (float64, bool) {
+	first, _ := reply["first_message"].(map[string]any)
+	turn, ok := first["turn"].(float64)
+	return turn, ok
+}
+
 // deliver checks a launch task went in, and retries after reading; it never resends blind.
 func deliver(terminal, text, id string) (float64, error) {
 	var first map[string]any
@@ -144,7 +152,7 @@ func deliver(terminal, text, id string) (float64, error) {
 		}
 		first, _ = reply["first_message"].(map[string]any)
 		if sent, _ := first["sent"].(bool); first == nil || sent {
-			if ft, ok := first["turn"].(float64); ok {
+			if ft, ok := firstMessageTurn(reply); ok {
 				return ft, nil
 			}
 			turn, _ := reply["turn"].(float64)
@@ -164,7 +172,7 @@ func deliver(terminal, text, id string) (float64, error) {
 			return 0, err
 		}
 		turn, _ := reply["turn"].(float64)
-		if ft, ok := reply["first_message"].(map[string]any)["turn"].(float64); ok {
+		if ft, ok := firstMessageTurn(reply); ok {
 			turn = ft
 		}
 		if reply["state"] != "live" || bareShell(reply) {
@@ -172,7 +180,7 @@ func deliver(terminal, text, id string) (float64, error) {
 		}
 		if _, _, err := run("hc", "send", "--", terminal, text); err == nil {
 			if reply, err := hcJSON("get", terminal); err == nil {
-				if ft, ok := reply["first_message"].(map[string]any)["turn"].(float64); ok {
+				if ft, ok := firstMessageTurn(reply); ok {
 					return ft, nil
 				}
 				turn, _ = reply["turn"].(float64)

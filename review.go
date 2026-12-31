@@ -177,14 +177,15 @@ func awaitReport(terminal, report string, baseline float64) (string, error) {
 	var lastMod time.Time
 	stable := 0
 	settle := false // last wait saw no status, or only idle, to settle on
+	idleStreak := 0
 	for {
 		if isFile(report) {
-			if _, validated, err := reportCounts(report); err == nil {
+			if counts, validated, err := reportCounts(report); err == nil {
 				if settle {
 					if info, err := os.Stat(report); err == nil && info.Size() == lastSize && info.ModTime().Equal(lastMod) {
 						stable++
 						if stable >= 2 {
-							if counts, _, err := reportCounts(report); err == nil && (counts[0]+counts[1]+counts[2] == 0 || hasFindings(report, validated)) {
+							if counts[0]+counts[1]+counts[2] == 0 || hasFindings(report, validated) {
 								return validated, nil
 							}
 							if stable >= 4 { // header only, still no body: give up
@@ -236,7 +237,15 @@ func awaitReport(terminal, report string, baseline float64) (string, error) {
 			continue
 		}
 		started := time.Now()
-		ended, _, err := reviewerWait(terminal, "60", baseline)
+		ended, state, err := reviewerWait(terminal, "60", baseline)
+		if state == "idle" {
+			idleStreak++
+			if idleStreak >= 3 { // sustained idle with no report: it is done
+				return "", refuse("the reviewer in %s ended without writing %s; no round recorded", terminal, report)
+			}
+		} else {
+			idleStreak = 0
+		}
 		if isFile(report) { // written just before the reviewer ended
 			if ended {
 				if counts, text, err := reportCounts(report); err == nil && (counts[0]+counts[1]+counts[2] > 0 && !hasFindings(report, text)) {

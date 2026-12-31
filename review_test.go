@@ -56,7 +56,7 @@ func fakeReviewer(state, payload string) int {
 
 // writeReport is the fake reviewer finishing: review.md lands where the report goes.
 func writeReport(state string) {
-	if exists(filepath.Join(state, "review_never")) || ((exists(filepath.Join(state, "wait_exit")) && !exists(filepath.Join(state, "wait_exit_report")) && !exists(filepath.Join(state, "review_header_staged")))) {
+	if exists(filepath.Join(state, "review_never")) || (exists(filepath.Join(state, "wait_exit")) && !exists(filepath.Join(state, "wait_exit_report")) && !exists(filepath.Join(state, "review_header_staged"))) {
 		return
 	}
 	path, err := os.ReadFile(filepath.Join(state, "report_path"))
