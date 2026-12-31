@@ -66,6 +66,9 @@ func runReview(raw []string, bypassGate bool) error {
 		return err
 	}
 	if !bypassGate {
+		if t.head.text("pending_review") == "1" {
+			return refuse("%s is mid-review from a handoff; wait for that round", t.id)
+		}
 		if err := workflowGate(t); err != nil {
 			return err
 		}
@@ -226,10 +229,16 @@ func reviewedCmd(raw []string) error {
 	if err != nil {
 		return err
 	}
-	// A separate workflow's manual report may only recover the same HEAD a
-	// round already reviewed; new commits need an independent review.
-	if wf, err := workflowForTask(t); err == nil && wf.mode == "separate" && t.head.text("reviewed") == "1" && head != t.head.text("reviewed_commit") {
-		return refuse("%s has new commits since round %d; run shp review %s, not a manual report", t.id, func() int { n, _ := t.head.number("review"); return n }(), t.id)
+	// Workflow tasks get verdicts only from the independent reviewer: a
+	// manual report may not replace a completed round, and may not start
+	// one without a review in flight.
+	if t.head.text("workflow") != "" {
+		if t.head.text("reviewed") == "1" {
+			return refuse("%s already has a review verdict; run shp review %s for a new round", t.id, t.id)
+		}
+		if t.head.text("pending_review") != "1" {
+			return refuse("%s has no review in flight; hand off the final step first", t.id)
+		}
 	}
 	done, _ := t.head.number("review")
 	return recordRound(t, done+1, head, expand(report))

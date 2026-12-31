@@ -562,6 +562,12 @@ func launchNext(id string, wf workflow, index int, token string) error {
 		_, _ = update(id, func(cur *task) error {
 			if cur.head.text("stage") == step {
 				cur.head.set("stage", wf.steps[index-1])
+				if index > 1 {
+					cur.head.set("handoff_in", fmt.Sprintf("%s.handoff-%s.md", t.id, wf.steps[index-2]))
+				} else {
+					cur.head.set("handoff_in", nil)
+				}
+				cur.head.set("step", "workflow "+wf.name+": "+wf.steps[index-1])
 				cur.head.set("handoff_claim", nil)
 				cur.head.set("handoff_claim_at", nil)
 			}

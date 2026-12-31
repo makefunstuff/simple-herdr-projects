@@ -50,7 +50,15 @@ func currentTerminal(id string) (string, error) {
 	if err != nil {
 		return "", err
 	}
-	if stage := t.head.text("stage"); stage != "" && t.head.text("workflow") != "" && workflowIsSeparate(t.head.text("workflow")) {
+	separate := false
+	if t.head.text("workflow") != "" {
+		wf, err := workflowForTask(t)
+		if err != nil {
+			return "", err
+		}
+		separate = wf.mode == "separate"
+	}
+	if stage := t.head.text("stage"); stage != "" && separate {
 		reply, err := hcJSON("ls", "--label", "herdr.task="+id)
 		if err != nil {
 			return "", err
