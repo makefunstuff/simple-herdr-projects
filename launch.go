@@ -348,6 +348,7 @@ func launch(spaceHead header, t task) (string, error) {
 		return workspace, err
 	}
 	if reply["state"] != "live" || bareShell(reply) {
+		kill([]string{terminal})
 		return workspace, refuse("%s: the worker exited right after launch", t.id)
 	}
 	if workspace != "" {

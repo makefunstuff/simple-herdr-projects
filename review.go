@@ -2,9 +2,7 @@ package main
 
 import (
 	"encoding/json"
-	"errors"
 	"fmt"
-	"io/fs"
 	"os"
 	"path/filepath"
 	"slices"
@@ -88,10 +86,15 @@ func reviewCmd(raw []string) error {
 	if err != nil {
 		return err
 	}
-	report := filepath.Join(os.TempDir(), fmt.Sprintf("shp-review-%s-%d.md", id, round))
-	if err := os.Remove(report); err != nil && !errors.Is(err, fs.ErrNotExist) {
-		return wrap(report, err)
+	// Each attempt gets its own directory: a reviewer left alive by a
+	// refused attempt may still write its report, and it must never land
+	// in the retry's file.
+	dir, err := os.MkdirTemp("", fmt.Sprintf("shp-review-%s-%d-", id, round))
+	if err != nil {
+		return err
 	}
+	defer os.RemoveAll(dir)
+	report := filepath.Join(dir, fmt.Sprintf("shp-review-%s-%d.md", id, round))
 
 	// The last round's reviewer stays with its report until this one is in.
 	previous, err := liveTerminals("herdr.task="+id, "herdr.role=reviewer")
@@ -158,9 +161,6 @@ func awaitReport(terminal, report string) error {
 				return err
 			}
 			if ended {
-				if _, _, err := reportCounts(report); err == nil { // finished mid-write
-					return nil
-				}
 				return nil // recordRound reports the unparsable report
 			}
 			time.Sleep(time.Second) // a fast wait must not burn the retries
@@ -222,9 +222,9 @@ func reviewerWait(terminal string) (bool, error) {
 	if ended(reply) {
 		return true, nil
 	}
-	// hc wait reports ended only when the turn actually ended; a settled
-	// get above would already have caught it, so this is belt and braces.
-	if endedWait, _ := waited["ended"].(bool); endedWait && ended(reply) {
+	// A definitive exit from the wait ends the reviewer even if the next
+	// get already shows a replacement program in the kept terminal.
+	if endedWait, _ := waited["ended"].(bool); endedWait && waited["reason"] == "exit" {
 		return true, nil
 	}
 	return false, nil

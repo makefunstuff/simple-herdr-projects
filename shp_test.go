@@ -103,7 +103,11 @@ func fakeHC(state string, args []string) int {
 		fmt.Println("screen")
 	case "wait":
 		writeReport(state)
-		printJSON(map[string]any{"ended": false, "reason": "timeout", "turn": 0, "children": []any{}})
+		if exists(filepath.Join(state, "wait_exit")) {
+			printJSON(map[string]any{"ended": true, "reason": "exit", "turn": 1, "children": []any{}})
+		} else {
+			printJSON(map[string]any{"ended": false, "reason": "timeout", "turn": 0, "children": []any{}})
+		}
 	case "ls":
 		wanted := map[string]string{}
 		for i, arg := range args {

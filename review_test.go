@@ -6,13 +6,10 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
-	"regexp"
 	"strings"
 	"testing"
 	"time"
 )
-
-var reportPath = regexp.MustCompile(`\S*shp-review-\S+\.md`)
 
 // fakeReviewer opens a Review tab: it notes where the report goes and writes
 // review.md there at once, or at the first wait when review_late is set.
@@ -22,7 +19,11 @@ func fakeReviewer(state, payload string) int {
 		return 2
 	}
 	task, _ := args["task"].(string)
-	if err := os.WriteFile(filepath.Join(state, "report_path"), []byte(reportPath.FindString(task)), 0o644); err != nil {
+	path := ""
+	if i := strings.Index(task, "Write your report to "); i >= 0 {
+		path = strings.TrimSuffix(strings.Fields(task[i+len("Write your report to "):])[0], ":")
+	}
+	if err := os.WriteFile(filepath.Join(state, "report_path"), []byte(path), 0o644); err != nil {
 		return 1
 	}
 	if exists(filepath.Join(state, "move_head")) {
@@ -47,7 +48,7 @@ func fakeReviewer(state, payload string) int {
 
 // writeReport is the fake reviewer finishing: review.md lands where the report goes.
 func writeReport(state string) {
-	if exists(filepath.Join(state, "review_never")) {
+	if exists(filepath.Join(state, "review_never")) || exists(filepath.Join(state, "wait_exit")) {
 		return
 	}
 	path, err := os.ReadFile(filepath.Join(state, "report_path"))
@@ -61,7 +62,10 @@ func writeReport(state string) {
 		}
 		count++
 		_ = os.WriteFile(filepath.Join(state, "wait_count"), []byte(fmt.Sprint(count)), 0o644)
-		if count < 3 {
+		if count < 4 { // no file at all for three waits
+			return
+		}
+		if count == 4 {
 			_ = os.WriteFile(string(path), []byte("partial\n"), 0o644)
 			return
 		}
@@ -392,6 +396,11 @@ func TestReview(t *testing.T) {
 		f.fact("get.json", map[string]any{"state": "live", "pid": 1, "foreground": map[string]any{"pid": 1, "name": "bash"}, "first_message": map[string]any{"sent": true}})
 		wantIn(t, f.refused("start", id), "exited right after launch")
 		wantField(t, f.header(id), "status", "todo")
+		killed := f.order("hc", "kill", "t9")
+		closed := f.order("herdr-app", "do", "space.close", `{"confirmed":true,"id":"sp-test"}`)
+		if killed < 0 || closed < killed {
+			t.Errorf("kill at %d, close at %d: %v", killed, closed, f.calls("all.log"))
+		}
 	})
 
 	t.Run("startup idle before the first turn is not a finished reviewer", func(t *testing.T) {
@@ -402,10 +411,30 @@ func TestReview(t *testing.T) {
 		f.fact("review_never", true)
 		f.fact("get.json", map[string]any{"state": "live", "status": map[string]any{"state": "idle"}, "turn": 0, "first_message": map[string]any{"sent": true}})
 		first := f.startBackground("review", id)
-		time.Sleep(300 * time.Millisecond)
-		wantIn(t, f.refused("review", id), "already running") // first still waiting, not refused
-		_ = first.cmd.Process.Kill()
-		f.waitBackground(first)
+		deadline := time.Now().Add(5 * time.Second)
+		for !exists(filepath.Join(f.state, "report_path")) && time.Now().Before(deadline) {
+			time.Sleep(50 * time.Millisecond)
+		}
+		if !exists(filepath.Join(f.state, "report_path")) {
+			t.Fatal("first review never opened a reviewer")
+		}
+		wantIn(t, f.refused("review", id), "already running") // first still waiting on idle, not refused
+		if err := os.Remove(filepath.Join(f.state, "review_never")); err != nil {
+			t.Fatal(err)
+		}
+		deadline = time.Now().Add(15 * time.Second)
+		for fmt.Sprint(f.header(id)["review"]) != "1" && time.Now().Before(deadline) {
+			time.Sleep(100 * time.Millisecond)
+		}
+		if fmt.Sprint(f.header(id)["review"]) != "1" {
+			_ = first.cmd.Process.Kill()
+			got := f.waitBackground(first)
+			t.Fatalf("first review did not record a round: %s %s", got.stdout, got.stderr)
+		}
+		got := f.waitBackground(first)
+		if got.code != 0 {
+			t.Fatalf("first review exited %d: %s", got.code, got.stderr)
+		}
 	})
 
 	t.Run("a partial report after several wait cycles still waits", func(t *testing.T) {
@@ -417,6 +446,41 @@ func TestReview(t *testing.T) {
 		f.fact("review_partial_late", true)
 		f.ok("review", id)
 		wantField(t, f.header(id), "review", 1)
+		kept, err := os.ReadFile(filepath.Join(f.store, "spaces", "work", id+".review-1.md"))
+		if err != nil {
+			t.Fatal(err)
+		}
+		wantIn(t, string(kept), "Findings.")
+	})
+
+	t.Run("an exit from hc wait ends the reviewer even if a program replaces it", func(t *testing.T) {
+		f := newFixture(t)
+		f.makeSpace("work")
+		id, _ := f.working("Search box")
+		f.report(0, 0, 0)
+		f.fact("wait_exit", true)
+		f.fact("get.json", map[string]any{"state": "live", "status": map[string]any{"state": "working"}, "first_message": map[string]any{"sent": true}})
+		wantIn(t, f.refused("review", id), "ended without writing")
+	})
+
+	t.Run("a retry uses its own report file, not a refused attempt's", func(t *testing.T) {
+		f := newFixture(t)
+		f.makeSpace("work")
+		id, _ := f.working("Search box")
+		f.report(1, 0, 0)
+		f.fact("review_late", true)
+		f.fact("get.json", map[string]any{"state": "live", "status": map[string]any{"state": "blocked"}, "turn": 1, "first_message": map[string]any{"sent": true}})
+		wantIn(t, f.refused("review", id), "ended without writing")
+		_ = os.Remove(filepath.Join(f.state, "review_late"))
+		firstPath, _ := os.ReadFile(filepath.Join(f.state, "report_path"))
+		f.fact("get.json", map[string]any{"state": "live", "first_message": map[string]any{"sent": true}})
+		f.report(0, 0, 0)
+		f.ok("review", id)
+		secondPath, _ := os.ReadFile(filepath.Join(f.state, "report_path"))
+		if string(firstPath) == string(secondPath) {
+			t.Errorf("both attempts used %s", firstPath)
+		}
+		wantField(t, f.header(id), "blocking", 0)
 	})
 
 	t.Run("a failed label kills the reviewer", func(t *testing.T) {
