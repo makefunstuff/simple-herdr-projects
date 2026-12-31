@@ -233,6 +233,11 @@ func start(id string, queued bool) (task, error) {
 	if err != nil {
 		return task{}, err
 	}
+	if live == "" && t.head.text("workflow") != "" && workflowIsSeparate(t.head.text("workflow")) {
+		if current, err := currentTerminal(id); err == nil && current != "" {
+			return task{}, refuse("%s already has a live stage agent (%s); say to it, or kill it first", id, current)
+		}
+	}
 	if live != "" {
 		return task{}, refuse("%s already has a live worker (%s); say to it, or kill it first", id, live)
 	}
@@ -422,7 +427,9 @@ func launch(spaceHead header, t task) (string, error) {
 		if wf, err := loadWorkflow(wfName); err == nil {
 			_, _ = update(t.id, func(cur *task) error {
 				cur.head.set("role", wf.steps[0])
-				cur.head.set("stage", wf.steps[0])
+				if cur.head.text("stage") == "" {
+					cur.head.set("stage", wf.steps[0])
+				}
 				return nil
 			})
 		}
@@ -465,6 +472,19 @@ func launchPrompt(t task, taskArgv []string) (string, []string, error) {
 		return workerContract(t) + "\nFollow these steps in order:\n" + strings.Join(parts, "\n---\n"), []string{"herdr.role=worker"}, nil
 	}
 	first := wf.steps[0]
+	if saved := t.head.text("stage"); saved != "" && saved != first {
+		for _, step := range wf.steps {
+			if step == saved {
+				var previous string
+				if name := t.head.text("handoff"); name != "" {
+					if data, err := os.ReadFile(filepath.Join(filepath.Dir(t.path), name)); err == nil {
+						previous = string(data)
+					}
+				}
+				return stepPrompt(t, saved, previous), []string{"herdr.role=" + saved, "herdr.stage=" + saved}, nil
+			}
+		}
+	}
 	return stepPrompt(t, first, ""), []string{"herdr.role=" + first, "herdr.stage=" + first}, nil
 }
 

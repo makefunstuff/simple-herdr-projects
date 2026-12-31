@@ -441,6 +441,7 @@ var taskRules = []rule{
 	{"handoff", isStringOrNil, "a handoff file"},
 	{"pending_review", isStringOrNil, "a flag"},
 	{"handoff_claim", isStringOrNil, "a stage"},
+	{"reviewed", isStringOrNil, "a flag"},
 }
 
 var spaceRules = []rule{

@@ -160,7 +160,15 @@ func agentTabs() (tabs []agentTab, failed bool, err error) {
 		if !resumeStatuses[status] {
 			continue
 		}
-		alive, err := liveTerminals("herdr.role=worker", "herdr.task="+t.id)
+		labels := []string{"herdr.role=worker", "herdr.task=" + t.id}
+		opening := "You are the worker for task " + t.id + " "
+		if t.head.text("workflow") != "" && workflowIsSeparate(t.head.text("workflow")) && t.head.text("stage") != "" {
+			labels = []string{"herdr.stage=" + t.head.text("stage"), "herdr.task=" + t.id}
+			if t.head.text("stage") != "worker" {
+				opening = "You are the " + t.head.text("stage") + " for task " + t.id + " "
+			}
+		}
+		alive, err := liveTerminals(labels...)
 		if err != nil {
 			return nil, false, err
 		}
@@ -171,7 +179,11 @@ func agentTabs() (tabs []agentTab, failed bool, err error) {
 		}
 		argv := t.head.words("agent")
 		if len(argv) == 0 {
-			argv = cfg.words("worker")
+			if r, err := loadRole(t.head.text("stage"), false); err == nil && len(r.agent) > 0 {
+				argv = r.agent
+			} else {
+				argv = cfg.words("worker")
+			}
 		}
 		message := fmt.Sprintf("%s Check task %s with shp show %s and re-run what was in flight.", restarted, t.id, t.id)
 		if status != "working" || paused(t.head.text("step")) {
@@ -183,7 +195,7 @@ func agentTabs() (tabs []agentTab, failed bool, err error) {
 				terminal: terminal,
 				folder:   expand(t.head.text("worktree")),
 				argv:     argv,
-				opening:  "You are the worker for task " + t.id + " ", // the worker guide's first words
+				opening:  opening, // the current stage guide's first words
 				message:  message,
 			})
 		}

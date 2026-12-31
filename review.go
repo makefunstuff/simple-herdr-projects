@@ -42,7 +42,9 @@ func reviewPrompt(t task, spaceHead header, head, report string) string {
 		spaceHead.text("base"), checks, report)
 }
 
-func reviewCmd(raw []string) error {
+func reviewCmd(raw []string) error { return runReview(raw, false) }
+
+func runReview(raw []string, bypassGate bool) error {
 	a, err := parseArgs(raw, nil, []string{"again"})
 	if err != nil {
 		return err
@@ -58,8 +60,10 @@ func reviewCmd(raw []string) error {
 	if err := reviewable(t); err != nil {
 		return err
 	}
-	if err := workflowGate(t); err != nil {
-		return err
+	if !bypassGate {
+		if err := workflowGate(t); err != nil {
+			return err
+		}
 	}
 	cfg, err := config()
 	if err != nil {
@@ -179,7 +183,7 @@ func workflowGate(t task) error {
 	if wf.mode != "separate" {
 		return nil
 	}
-	if t.head.text("stage") == "reviewer" || t.head.text("pending_review") == "1" {
+	if t.head.text("stage") == wf.steps[len(wf.steps)-1] && t.head.text("reviewed") == "1" {
 		return nil
 	}
 	return refuse("%s is at stage %q of workflow %s; finish the steps with shp handoff before review", t.id, t.head.text("stage"), wf.name)

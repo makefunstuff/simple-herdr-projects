@@ -126,6 +126,9 @@ func TestSingleAndSeparateWorkflows(t *testing.T) {
 	}
 	plan := filepath.Join(f.state, "plan.md")
 	os.WriteFile(plan, []byte("the plan\n"), 0o644)
+	if got := f.refused("handoff", id2, "--stage", "builder", "--file", plan); !strings.Contains(got, "stale") {
+		t.Errorf("wrong-stage handoff: %s", got)
+	}
 	f.ok("handoff", id2, "--stage", "planner", "--file", plan)
 	if got := f.header(id2); got["stage"] != "builder" {
 		t.Fatalf("stage after handoff: %v", got)

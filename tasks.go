@@ -331,7 +331,7 @@ func agentFlag(a *args) ([]any, error) {
 	}
 	for _, w := range words {
 		word, ok := w.(string)
-		if !ok || strings.TrimSpace(word) == "" {
+		if !ok || strings.TrimSpace(word) == "" || strings.ContainsAny(word, "\x00\r\n") {
 			return nil, refuse(`--agent is JSON like ["claude"]`)
 		}
 	}

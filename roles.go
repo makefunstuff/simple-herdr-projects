@@ -204,8 +204,11 @@ func loadWorkflow(name string) (workflow, error) {
 		if step == "reviewer" && (i != len(steps)-1 || len(steps) == 1) {
 			return workflow{}, refuse("%s: reviewer is only a final independent review after a working step", tilde(path))
 		}
-		if (step == "assistant" || step == "coordinator") && mode != "single" {
+		if step == "assistant" || step == "coordinator" {
 			return workflow{}, refuse("%s: assistant is a space role, not a task step", tilde(path))
+		}
+		if step == "reviewer" && mode == "single" {
+			return workflow{}, refuse("%s: reviewer is the independent final review, not a single-worker step", tilde(path))
 		}
 		if _, err := loadRole(step, true); err != nil {
 			return workflow{}, refuse("%s: %v", tilde(path), err)
@@ -308,8 +311,18 @@ func handoffCmd(raw []string) error {
 	if paused(t.head.text("step")) {
 		return refuse("%s is paused; unpause it before handing off", t.id)
 	}
+	if wantStage == "reviewer" {
+		return refuse("%s: reviewer is not a handoff step; the implementer hands off, then shp reviews", t.id)
+	}
 	if wantStage != t.head.text("stage") {
 		return refuse("%s is at stage %q, not %q; a stale handoff was refused", t.id, t.head.text("stage"), wantStage)
+	}
+	if t.head.text("handoff_claim") != "" && t.head.text("handoff") == "" {
+		// An interrupted claim with no saved output: clear it and proceed.
+		t.head.set("handoff_claim", nil)
+		if err := writeText(t.path, render(t.head, t.body)); err != nil {
+			return err
+		}
 	}
 	wfName := t.head.text("workflow")
 	if wfName == "" {
@@ -332,19 +345,13 @@ func handoffCmd(raw []string) error {
 	if index < 0 {
 		return refuse("%s is at stage %q, not a step of workflow %s", t.id, stage, wfName)
 	}
-	if t.head.text("handoff_claim") != "" {
-		return refuse("%s already has a handoff in flight for %s; wait for it to finish", t.id, t.head.text("handoff_claim"))
-	}
-	t.head.set("handoff_claim", stage)
-	if err := writeText(t.path, render(t.head, t.body)); err != nil {
-		return err
-	}
 	if t.head.text("handoff") == "" {
 		kept := filepath.Join(filepath.Dir(t.path), fmt.Sprintf("%s.handoff-%s.md", t.id, stage))
 		if err := writeText(kept, string(data)); err != nil {
 			return err
 		}
 		t.head.set("handoff", filepath.Base(kept))
+		t.head.set("handoff_claim", stage)
 		if err := writeText(t.path, render(t.head, t.body)); err != nil {
 			return err
 		}
@@ -376,6 +383,16 @@ func handoffCmd(raw []string) error {
 // workflow is finished. The final step's reviewer, if named, goes through
 // the same review command as any other review.
 func advance(id string, wf workflow, index int) error {
+	cur, err := loadTask(id)
+	if err != nil {
+		return err
+	}
+	if cur.head.text("status") != "working" || paused(cur.head.text("step")) {
+		return refuse("%s is %s or paused; the handoff was not advanced", id, cur.head.text("status"))
+	}
+	if cur.head.text("handoff_claim") != wf.steps[index] {
+		return refuse("%s: handoff claim for %q is no longer held; the advance was refused", id, wf.steps[index])
+	}
 	if index+1 >= len(wf.steps) || wf.steps[index+1] == "reviewer" {
 		if _, err := update(id, func(cur *task) error {
 			cur.head.set("pending_review", "1")
@@ -383,7 +400,7 @@ func advance(id string, wf workflow, index int) error {
 		}); err != nil {
 			return err
 		}
-		if err := reviewCmd([]string{id}); err != nil {
+		if err := runReview([]string{id}, true); err != nil {
 			_, _ = update(id, func(cur *task) error {
 				cur.head.set("pending_review", nil)
 				cur.head.set("handoff_claim", nil)
@@ -391,8 +408,10 @@ func advance(id string, wf workflow, index int) error {
 			})
 			return err
 		}
+		// Keep the implementer as stage owner so say/handoff reach it for
+		// fixes; reviewed marks that a round exists for the gate.
 		_, _ = update(id, func(cur *task) error {
-			cur.head.set("stage", "reviewer")
+			cur.head.set("reviewed", "1")
 			cur.head.set("handoff", nil)
 			cur.head.set("pending_review", nil)
 			cur.head.set("handoff_claim", nil)
@@ -412,6 +431,9 @@ func launchNext(id string, wf workflow, index int) error {
 	_, spaceHead, _, err := loadSpace(t.space)
 	if err != nil {
 		return err
+	}
+	if t.head.text("status") != "working" || paused(t.head.text("step")) {
+		return refuse("%s is %s or paused; the next step was not launched", id, t.head.text("status"))
 	}
 	step := wf.steps[index]
 	r, err := loadRole(step, true)
@@ -443,20 +465,29 @@ func launchNext(id string, wf workflow, index int) error {
 	if err != nil {
 		return err
 	}
-	if _, err := hc("label", terminal, "herdr.task="+t.id, "herdr.role="+step, "herdr.stage="+step); err != nil {
+	fail := func(err error) error {
+		kill([]string{terminal}) // a half-launched step must not keep writing
 		return err
+	}
+	if _, err := hc("label", terminal, "herdr.task="+t.id, "herdr.role="+step, "herdr.stage="+step); err != nil {
+		return fail(err)
 	}
 	if err := deliver(terminal, prompt, t.id); err != nil {
-		return err
+		return fail(err)
 	}
-	_, err = update(id, func(cur *task) error {
+	if reply, err := hcJSON("get", terminal); err != nil || reply["state"] != "live" {
+		return fail(refuse("%s: the %s step exited right after launch", t.id, step))
+	}
+	if _, err = update(id, func(cur *task) error {
 		cur.head.set("stage", step)
 		cur.head.set("handoff", nil)
 		cur.head.set("handoff_claim", nil)
 		cur.head.set("step", "workflow "+wf.name+": "+step)
 		return nil
-	})
-	return err
+	}); err != nil {
+		return fail(err)
+	}
+	return nil
 }
 
 func openStepTab(t task, spaceHead header, step string, argv []string, prompt, workspace string) (string, error) {
