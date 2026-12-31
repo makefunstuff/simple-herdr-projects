@@ -11,8 +11,8 @@ import (
 	"time"
 )
 
-// fakeReviewer opens a Review tab: it notes where the report goes and writes
-// review.md there at once, or at the first wait when review_late is set.
+// fakeReviewer opens a Review tab and records where its report goes. Launch
+// only creates an explicitly staged partial file; complete reports land on waits.
 func fakeReviewer(state, payload string) int {
 	var args map[string]any
 	if err := json.Unmarshal([]byte(payload), &args); err != nil {
@@ -41,98 +41,56 @@ func fakeReviewer(state, payload string) int {
 	if exists(filepath.Join(state, "review_hold")) {
 		time.Sleep(2 * time.Second)
 	}
-	if exists(filepath.Join(state, "review_header_staged")) {
-		if p, _ := os.ReadFile(filepath.Join(state, "report_path")); len(p) > 0 {
-			_ = os.WriteFile(string(p), []byte("---\nblocker: 1\n"), 0o644)
+	var launch string
+	switch {
+	case exists(filepath.Join(state, "review_header_staged")):
+		launch = "---\nblocker: 1\n"
+	case exists(filepath.Join(state, "review_header_then_body")):
+		launch = "---\nblocker: 1\nmajor: 0\nminor: 0\n---\n"
+	case exists(filepath.Join(state, "review_partial")) && !exists(filepath.Join(state, "review_partial_late")):
+		launch = "partial\n"
+	}
+	if launch != "" {
+		if err := os.WriteFile(path, []byte(launch), 0o644); err != nil {
+			return 1
 		}
-	} else if exists(filepath.Join(state, "review_header_then_body")) {
-		if p, _ := os.ReadFile(filepath.Join(state, "report_path")); len(p) > 0 {
-			_ = os.WriteFile(string(p), []byte("---\nblocker: 1\nmajor: 0\nminor: 0\n---\n"), 0o644)
-		}
-	} else if exists(filepath.Join(state, "review_partial")) && !exists(filepath.Join(state, "review_partial_late")) {
-		if p, _ := os.ReadFile(filepath.Join(state, "report_path")); len(p) > 0 {
-			_ = os.WriteFile(string(p), []byte("partial\n"), 0o644)
-		}
-	} else if !exists(filepath.Join(state, "review_late")) && !exists(filepath.Join(state, "review_partial_late")) {
-		writeReport(state)
 	}
 	printJSON(map[string]any{"space": args["space"], "tab": "tb-review", "terminal": "t10"})
 	return 0
 }
 
-// writeReport is the fake reviewer finishing: review.md lands where the report goes.
-func writeReport(state string) {
+// writeReport advances the fake reviewer by one wait and publishes the next
+// staged report content. Each wait increments the counter exactly once.
+func writeReport(state string) int {
 	if exists(filepath.Join(state, "review_never")) || (exists(filepath.Join(state, "wait_exit")) && !exists(filepath.Join(state, "wait_exit_report")) && !exists(filepath.Join(state, "review_header_staged"))) {
-		return
+		return 0
 	}
 	path, err := os.ReadFile(filepath.Join(state, "report_path"))
-	if err != nil || len(path) == 0 || ((!exists(filepath.Join(state, "review_partial")) && !exists(filepath.Join(state, "review_header_then_body")) && !exists(filepath.Join(state, "review_header_staged"))) && exists(string(path))) {
-		return
+	if err != nil || len(path) == 0 {
+		return 0
 	}
-	if exists(filepath.Join(state, "review_partial_working")) {
-		count := 0
-		if data, err := os.ReadFile(filepath.Join(state, "wait_count")); err == nil {
-			fmt.Sscanf(string(data), "%d", &count)
-		}
-		count++
-		_ = os.WriteFile(filepath.Join(state, "wait_count"), []byte(fmt.Sprint(count)), 0o644)
-		if count < 5 {
-			return // unchanged partial while the reviewer is still working
-		}
-		if data, err := os.ReadFile(string(path)); err == nil && strings.Contains(string(data), "Findings.") {
-			return
-		}
+	count := 0
+	if data, err := os.ReadFile(filepath.Join(state, "wait_count")); err == nil {
+		fmt.Sscanf(string(data), "%d", &count)
 	}
-	if exists(filepath.Join(state, "review_header_staged")) {
-		count := 0
-		if data, err := os.ReadFile(filepath.Join(state, "wait_count")); err == nil {
-			fmt.Sscanf(string(data), "%d", &count)
-		}
-		count++
-		_ = os.WriteFile(filepath.Join(state, "wait_count"), []byte(fmt.Sprint(count)), 0o644)
-		if count == 1 {
-			_ = os.WriteFile(string(path), []byte("---\nblocker: 1\nmajor: 0\nminor: 0\n---\n"), 0o644)
-			return
-		}
-		if data, err := os.ReadFile(string(path)); err == nil && strings.Contains(string(data), "Findings.") {
-			return
-		}
+	count++
+	if err := os.WriteFile(filepath.Join(state, "wait_count"), []byte(fmt.Sprint(count)), 0o644); err != nil {
+		return 1
 	}
-	if exists(filepath.Join(state, "review_header_then_body")) {
-		count := 0
-		if data, err := os.ReadFile(filepath.Join(state, "wait_count")); err == nil {
-			fmt.Sscanf(string(data), "%d", &count)
+	write := func(text string) int {
+		if err := os.WriteFile(string(path), []byte(text), 0o644); err != nil {
+			return 1
 		}
-		count++
-		_ = os.WriteFile(filepath.Join(state, "wait_count"), []byte(fmt.Sprint(count)), 0o644)
-		threshold := 2
-		if exists(filepath.Join(state, "review_header_slow")) {
-			threshold = 4
-		}
-		if count < threshold { // header only until the threshold wait
-			return
-		}
-		if data, err := os.ReadFile(string(path)); err == nil && strings.Contains(string(data), "Findings.") {
-			return // already complete: do not touch its mtime
-		}
+		return 0
 	}
-	if exists(filepath.Join(state, "review_partial_late")) {
-		count := 0
-		if data, err := os.ReadFile(filepath.Join(state, "wait_count")); err == nil {
-			fmt.Sscanf(string(data), "%d", &count)
+	complete := func() int {
+		report, err := os.ReadFile(filepath.Join(state, "review.md"))
+		if err != nil {
+			return 0
 		}
-		count++
-		_ = os.WriteFile(filepath.Join(state, "wait_count"), []byte(fmt.Sprint(count)), 0o644)
-		if count < 4 { // no file at all for three waits
-			return
+		if code := write(string(report)); code != 0 {
+			return code
 		}
-		if count == 4 {
-			_ = os.WriteFile(string(path), []byte("partial\n"), 0o644)
-			return
-		}
-	}
-	if report, err := os.ReadFile(filepath.Join(state, "review.md")); err == nil {
-		_ = os.WriteFile(string(path), report, 0o644)
 		// A scripted working reviewer finishes when its report lands.
 		if listed, _ := fact(state, "ls.json").(map[string]any); listed != nil {
 			if all, _ := listed["terminals"].([]any); all != nil {
@@ -143,12 +101,58 @@ func writeReport(state string) {
 							terminal["status"] = map[string]any{"state": "done"}
 							terminal["turn"] = turn + 1
 							data, _ := json.Marshal(map[string]any{"terminals": all})
-							_ = os.WriteFile(filepath.Join(state, "ls.json"), data, 0o644)
+							if err := os.WriteFile(filepath.Join(state, "ls.json"), data, 0o644); err != nil {
+								return 1
+							}
 						}
 					}
 				}
 			}
 		}
+		return 0
+	}
+	hasBody := func() bool {
+		data, err := os.ReadFile(string(path))
+		return err == nil && strings.Contains(string(data), "Findings.")
+	}
+	switch {
+	case exists(filepath.Join(state, "review_partial_late")):
+		if count < 4 {
+			return 0
+		}
+		if count == 4 {
+			return write("partial\n")
+		}
+		return complete()
+	case exists(filepath.Join(state, "review_partial_working")):
+		if count < 5 || hasBody() {
+			return 0
+		}
+		return complete()
+	case exists(filepath.Join(state, "review_header_staged")):
+		if count == 1 {
+			return write("---\nblocker: 1\nmajor: 0\nminor: 0\n---\n")
+		}
+		if hasBody() {
+			return 0
+		}
+		return complete()
+	case exists(filepath.Join(state, "review_partial")):
+		return complete()
+	case exists(filepath.Join(state, "review_header_then_body")):
+		threshold := 2
+		if exists(filepath.Join(state, "review_header_slow")) {
+			threshold = 4
+		}
+		if count < threshold || hasBody() {
+			return 0
+		}
+		return complete()
+	default:
+		if exists(string(path)) {
+			return 0
+		}
+		return complete()
 	}
 }
 
