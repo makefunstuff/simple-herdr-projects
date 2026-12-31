@@ -164,7 +164,7 @@ func checkArgv(name string, argv []string) error {
 			return refuse("role %s: agent has an empty or unsafe word", name)
 		}
 	}
-	return nil
+	return agentEntry(name, argv)
 }
 
 // roleAgent is the argv for a role: its file's agent, else the config entry

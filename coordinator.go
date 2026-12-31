@@ -109,12 +109,16 @@ func startCoordinator(name string) error {
 			return err
 		}
 	}
-	alive, err := liveTerminals("herdr.role=coordinator", "herdr.space="+workspace)
+	labelled, legacy, err := coordinatorTerminals(workspace, name)
 	if err != nil {
 		return err
 	}
-	if len(alive) > 0 {
-		fmt.Printf("space %s: its Assistant is already live in %s\n", name, alive[0])
+	if len(labelled) > 0 {
+		fmt.Printf("space %s: its Assistant is already live in %s\n", name, labelled[0])
+		return nil
+	}
+	if len(legacy) > 0 {
+		fmt.Printf("space %s: its Assistant is already live in %s\n", name, legacy[0])
 		return nil
 	}
 	if err := writeArgvFile(assistantArgvPath(name), argv); err != nil {
@@ -135,7 +139,7 @@ func startCoordinator(name string) error {
 	if terminal == "" {
 		return refuse("herdr-app made no Assistant terminal for space %s", name)
 	}
-	if _, err := hc("label", terminal, "herdr.role=coordinator"); err != nil {
+	if _, err := hc("label", terminal, "herdr.role=coordinator", "herdr.space_name="+name); err != nil {
 		return failedAssistant(terminal, name, err)
 	}
 	if err := deliver(terminal, name, argv, prompt); err != nil {
@@ -144,6 +148,35 @@ func startCoordinator(name string) error {
 
 	fmt.Printf("space %s: its Assistant is in %s\n", name, terminal)
 	return nil
+}
+
+// coordinatorTerminals splits a Herdr space's live Assistants into those
+// labelled for this shp space and legacy unlabelled ones.
+func coordinatorTerminals(workspace, space string) (labelled, legacy []string, err error) {
+	reply, err := hcJSON("ls", "--label", "herdr.role=coordinator", "--label", "herdr.space="+workspace)
+	if err != nil {
+		return nil, nil, err
+	}
+	terminals, ok := reply["terminals"].([]any)
+	if !ok {
+		return nil, nil, refuse("hc ls returned no terminal list")
+	}
+	for _, item := range terminals {
+		terminal, _ := item.(map[string]any)
+		address, _ := terminal["address"].(string)
+		if terminal["state"] != "live" || address == "" {
+			continue
+		}
+		labels, _ := terminal["labels"].(map[string]any)
+		name, _ := labels["herdr.space_name"].(string)
+		switch {
+		case name == space:
+			labelled = append(labelled, address)
+		case name == "":
+			legacy = append(legacy, address)
+		}
+	}
+	return labelled, legacy, nil
 }
 
 func failedAssistant(terminal, name string, delivery error) error {

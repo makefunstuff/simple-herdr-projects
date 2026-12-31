@@ -244,7 +244,7 @@ func addCmd(raw []string) error {
 		}
 	}
 	if hasRole || hasWorkflow {
-		if err := validateLaunchChoice(agent, chosenRole, hasRole, wf, hasWorkflow); err != nil {
+		if _, err := config(); err != nil {
 			return err
 		}
 	}
@@ -333,43 +333,6 @@ func validateTaskRole(role, workflow, stage string) error {
 	return nil
 }
 
-// validateLaunchChoice refuses an invalid effective argv before a task is
-// written: the same config, role and override precedence start uses.
-func validateLaunchChoice(agent []any, roleName string, hasRole bool, wf workflow, hasWorkflow bool) error {
-	cfg, err := config()
-	if err != nil {
-		return err
-	}
-	words, _ := asStrings(agent)
-	if hasRole {
-		r, err := loadRole(roleName, true)
-		if err != nil {
-			return err
-		}
-		if err := checkArgv(r.name, roleAgent(r.name, r, words, cfg)); err != nil {
-			return err
-		}
-	}
-	if hasWorkflow {
-		for i, step := range wf.steps {
-			r, err := loadRole(step, true)
-			if err != nil {
-				return err
-			}
-			var override []string
-			if step == "reviewer" {
-				override = nil
-			} else if wf.mode == "single" && i == 0 {
-				override = words
-			}
-			if err := checkArgv(step, roleAgent(step, r, override, cfg)); err != nil {
-				return err
-			}
-		}
-	}
-	return nil
-}
-
 func agentFlag(a *args) ([]any, error) {
 	text, ok := a.value("agent")
 	if !ok {
@@ -383,10 +346,17 @@ func agentFlag(a *args) ([]any, error) {
 	if !ok || !isStrings(words) {
 		return nil, refuse(`--agent is JSON like ["claude"]`)
 	}
-	for _, w := range words {
+	clean := make([]string, len(words))
+	for i, w := range words {
 		word, ok := w.(string)
 		if !ok || strings.TrimSpace(word) == "" || strings.ContainsAny(word, "\x00\r\n") {
 			return nil, refuse(`--agent is JSON like ["claude"]`)
+		}
+		clean[i] = word
+	}
+	if len(clean) > 0 {
+		if err := checkArgv("agent", clean); err != nil {
+			return nil, err
 		}
 	}
 	return words, nil
@@ -656,7 +626,12 @@ func awaitMessage(terminal, id string, argv []string, text string, attempts int)
 			return refuse("%s: no first-message acknowledgement from %s", id, terminal)
 		}
 		first = ack
-		if sent, _ := first["sent"].(bool); sent {
+		sentValue, hasSent := ack["sent"]
+		sent, boolOK := sentValue.(bool)
+		if !hasSent || !boolOK {
+			return refuse("%s: malformed first-message acknowledgement from %s", id, terminal)
+		}
+		if sent {
 			if !agentForeground(reply, argv) {
 				return refuse("%s: the first message went in but the agent is no longer running", id)
 			}
@@ -697,38 +672,97 @@ func awaitMessage(terminal, id string, argv []string, text string, attempts int)
 	return refuse("%s: the agent's first message was not sent%s", id, why)
 }
 
+func shellProgram(name string) bool {
+	switch strings.ToLower(filepath.Base(name)) {
+	case "bash", "sh", "dash", "zsh", "fish", "ksh", "csh", "tcsh", "nu", "nushell",
+		"pwsh", "powershell", "cmd", "cmd.exe":
+		return true
+	}
+	return false
+}
+
+// unwrapEnv skips env's options and assignments to find the command it runs.
+func unwrapEnv(argv []string) ([]string, error) {
+	if len(argv) == 0 {
+		return nil, refuse("agent has no command")
+	}
+	if filepath.Base(argv[0]) != "env" {
+		return argv, nil
+	}
+	rest := argv[1:]
+	for len(rest) > 0 {
+		arg := rest[0]
+		switch {
+		case arg == "--":
+			rest = rest[1:]
+			if len(rest) == 0 {
+				return nil, refuse("env has no command after --")
+			}
+			return rest, nil
+		case arg == "-u" || arg == "--unset" || arg == "-C" || arg == "--chdir" || arg == "-S" || arg == "--split-string":
+			if len(rest) < 2 {
+				return nil, refuse("env option %s needs a value", arg)
+			}
+			rest = rest[2:]
+		case strings.Contains(arg, "=") && !strings.HasPrefix(arg, "-"):
+			rest = rest[1:]
+		case strings.HasPrefix(arg, "-"):
+			rest = rest[1:]
+		default:
+			return rest, nil
+		}
+	}
+	return nil, refuse("env has no command")
+}
+
+// agentEntry checks the effective executable is an agent, not a shell or a
+// bare interpreter with no script or module.
+func agentEntry(name string, argv []string) error {
+	eff, err := unwrapEnv(argv)
+	if err != nil {
+		return refuse("role %s: %v", name, err)
+	}
+	exe := filepath.Base(eff[0])
+	if shellProgram(exe) {
+		return refuse("role %s: agent %q is an interactive shell, not an agent", name, exe)
+	}
+	if scriptRuntime(exe) {
+		entry := false
+		for _, arg := range eff[1:] {
+			if arg != "" && !strings.HasPrefix(arg, "-") {
+				entry = true
+				break
+			}
+		}
+		if !entry {
+			return refuse("role %s: agent %s needs a script or module to run", name, exe)
+		}
+	}
+	return nil
+}
+
 func agentForeground(reply map[string]any, argv []string) bool {
 	front, _ := reply["foreground"].(map[string]any)
 	program, _ := front["name"].(string)
 	if reply["state"] != "live" || front["pid"] == nil || front["pid"] == reply["pid"] || program == "" || len(argv) == 0 {
 		return false
 	}
-	name := filepath.Base(argv[0])
-	if name == "env" {
-		for i, arg := range argv[1:] {
-			if strings.Contains(arg, "=") || strings.HasPrefix(arg, "-") {
-				continue
-			}
-			argv = argv[i+1:]
-			name = filepath.Base(arg)
-			break
-		}
+	eff, err := unwrapEnv(argv)
+	if err != nil || len(eff) == 0 {
+		return false
+	}
+	name := filepath.Base(eff[0])
+	if shellProgram(name) {
+		return false
 	}
 	if scriptRuntime(name) {
 		actual, ok := asStrings(front["argv"])
 		// Herdr adds the first message after the configured arguments.
-		return ok && len(argv) > 1 && len(actual) >= len(argv) && program == name && slices.Equal(actual[1:len(argv)], argv[1:])
-	}
-	switch program {
-	case "bash", "sh", "dash", "zsh", "fish", "ksh", "env":
-		return false
-	}
-	if program == name {
-		return true
+		return ok && len(eff) > 1 && len(actual) >= len(eff) && program == name && slices.Equal(actual[1:len(eff)], eff[1:])
 	}
 	// A launcher's status can outlive its agent, so it never overrides a
 	// foreground we can name. Only the executable (or its argv) counts.
-	return false
+	return program == name
 }
 
 func scriptRuntime(name string) bool {

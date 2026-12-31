@@ -509,6 +509,7 @@ var taskRules = []rule{
 	{"previous_stage", isStringOrNil, "a role name"},
 	{"previous_launch", isLaunchIDOrNil, "a hex launch id"},
 	{"orphan", isStringOrNil, "a terminal"},
+	{"uncertain", isStringOrNil, "a message"},
 	{"reviewed", isStringOrNil, "a flag"},
 	{"workflow_steps", isStringsOrNil, "a list of role names"},
 	{"workflow_mode", isStringOrNil, "single or separate"},

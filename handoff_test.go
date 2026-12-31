@@ -835,33 +835,66 @@ func TestAddValidatesInheritedAgentConfig(t *testing.T) {
 	}
 }
 
-func TestAssistantResumeMatchesSpaceName(t *testing.T) {
+func TestAssistantResumeMatchesSpaceLabel(t *testing.T) {
 	f := newFixture(t)
 	f.writeConfig(claudeConfig)
 	f.makeSpace("work")
 	f.ok("space", "add", "other", "--folder", f.repo, "--prefix", "OTH")
-	otherPath := filepath.Join(f.store, "spaces", "other.md")
-	other, err := os.ReadFile(otherPath)
-	if err != nil {
-		t.Fatal(err)
-	}
-	text := strings.Replace(string(other), "herdr_space: sp-repo", "herdr_space: sp-other", 1)
-	if err := os.WriteFile(otherPath, []byte(text), 0o644); err != nil {
-		t.Fatal(err)
-	}
 	f.ok("space", "start", "work")
-	spaceHead, _, err := parseFile(filepath.Join(f.store, "spaces", "work.md"))
-	if err != nil {
-		t.Fatal(err)
-	}
-	workspace := spaceHead.text("herdr_space")
+	f.ok("space", "start", "other")
 	repo := f.repo
-	f.transcript(repo, "s-other", "You are the Assistant for the space other, working in "+repo+".", time.Minute)
-	f.transcript(repo, "s-work", "You are the Assistant for the space work, working in "+repo+".", time.Hour)
+	f.transcript(repo, "s-other", "You are the Assistant for the space other, working in "+repo+".", time.Hour)
+	f.transcript(repo, "s-work", "You are the Assistant for the space work, working in "+repo+".", 2*time.Hour)
 	f.fact("ls.json", map[string]any{"terminals": []any{
-		shell("t20", map[string]any{"herdr.role": "coordinator", "herdr.space": workspace}),
+		shell("t20", map[string]any{"herdr.role": "coordinator", "herdr.space": "sp-repo", "herdr.space_name": "work"}),
+		shell("t21", map[string]any{"herdr.role": "coordinator", "herdr.space": "sp-repo", "herdr.space_name": "other"}),
 	}})
-	wantIn(t, f.ok("resume"), "resumed session s-work in t20")
+	out := f.ok("resume")
+	wantIn(t, out, "space work's Assistant: resumed session s-work in t20")
+	wantIn(t, out, "space other's Assistant: resumed session s-other in t21")
+}
+
+func TestAssistantStartUsesAndMatchesSpaceLabel(t *testing.T) {
+	f := newFixture(t)
+	f.makeSpace("work")
+	f.ok("space", "add", "other", "--folder", f.repo, "--prefix", "OTH")
+	f.ok("space", "start", "work")
+	if !hasCall(f.calls("hc.log"), "label", "t20", "herdr.role=coordinator", "herdr.space_name=work") {
+		t.Errorf("Assistant was not labelled for its space: %v", f.calls("hc.log"))
+	}
+	f.fact("ls.json", map[string]any{"terminals": []any{
+		shell("t20", map[string]any{"herdr.role": "coordinator", "herdr.space": "sp-repo", "herdr.space_name": "work"}),
+	}})
+	f.ok("space", "start", "other")
+	count := 0
+	for _, call := range f.calls("app.log") {
+		if len(call) == 3 && call[1] == "tab.new" && strings.Contains(call[2], `"name":"Assistant"`) {
+			count++
+		}
+	}
+	if count != 2 {
+		t.Errorf("the second space did not start its own Assistant: %d launches", count)
+	}
+}
+
+func TestAmbiguousLegacyAssistantIsRefused(t *testing.T) {
+	f := newFixture(t)
+	f.writeConfig(claudeConfig)
+	f.makeSpace("work")
+	f.ok("space", "add", "other", "--folder", f.repo, "--prefix", "OTH")
+	repo := f.repo
+	f.transcript(repo, "s-other", "You are the Assistant for the space other, working in "+repo+".", time.Hour)
+	f.transcript(repo, "s-work", "You are the Assistant for the space work, working in "+repo+".", 2*time.Hour)
+	f.fact("ls.json", map[string]any{"terminals": []any{
+		shell("t20", map[string]any{"herdr.role": "coordinator", "herdr.space": "sp-repo"}),
+	}})
+	got := f.shp("", "resume")
+	if got.code != 1 || !strings.Contains(got.stdout, "ambiguous") {
+		t.Fatalf("ambiguous legacy Assistant: %+v", got)
+	}
+	if len(f.sent("t20")) != 0 {
+		t.Errorf("resumed an ambiguous legacy Assistant: %v", f.sent("t20"))
+	}
 }
 
 func TestCRLFGuideStripsLegacyLinesKeepingAdditions(t *testing.T) {
@@ -944,5 +977,101 @@ func TestReviewerOverrideUsesArgvAndPlaceholders(t *testing.T) {
 	}
 	if reviews != 2 {
 		t.Errorf("review tabs: %d", reviews)
+	}
+}
+
+func TestShellAndInterpreterAgentsAreRejected(t *testing.T) {
+	f := newFixture(t)
+	f.makeSpace("work")
+	for _, agent := range []string{`["nu"]`, `["python3","-q"]`} {
+		got := f.refused("add", "Bad agent", "--space", "work", "--agent", agent)
+		if !strings.Contains(got, "shell") && !strings.Contains(got, "script or module") {
+			t.Errorf("--agent %s: %s", agent, got)
+		}
+	}
+	if exists(f.taskPath("WORK-1")) {
+		t.Fatal("rejected agent still created a task")
+	}
+	// An existing file must not let say paste into an interactive shell.
+	f.writeTask("WORK-1", "---\nid: WORK-1\ntitle: Shell task\nstatus: working\nbranch: task/1-shell\nworktree: ~/.herdr/worktrees/work/task-1-shell\nagent: [\"nu\"]\n---\n")
+	f.worker("WORK-1")
+	f.ok("ask", "WORK-1", "Which check?")
+	f.fact("get.json", map[string]any{"state": "live", "pid": 1,
+		"foreground": map[string]any{"pid": 2, "name": "nu", "argv": []any{"nu"}}})
+	wantIn(t, f.refused("say", "WORK-1", "Use tests"), "interactive shell")
+	if len(f.sent("t9")) != 0 || f.header("WORK-1")["status"] != "needs" {
+		t.Fatal("shell received an answer or closed the ask")
+	}
+	f.setStatus("WORK-1", "todo")
+	wantIn(t, f.refused("start", "WORK-1"), "interactive shell")
+	if countLaunches(f.calls("app.log")) != 0 {
+		t.Errorf("shell agent launched: %v", f.calls("app.log"))
+	}
+}
+
+func TestEnvOptionsFindTheRealAgent(t *testing.T) {
+	f := newFixture(t)
+	f.makeSpace("work")
+	f.writeStore("roles/builder.md", "---\nagent: [\"env\", \"-u\", \"DEBUG\", \"--\", \"pi\"]\n---\nBuild it.\n")
+	id := f.addTask("Env options", "--role", "builder")
+	f.ok("start", id)
+	f.worker(id)
+	f.ok("ask", id, "Which check?")
+	f.fact("get.json", map[string]any{"state": "live", "pid": 1,
+		"foreground": map[string]any{"pid": 2, "name": "pi", "argv": []any{"pi"}}})
+	f.ok("say", id, "Use tests")
+	if !hasCall(f.calls("hc.log"), "send", "--", "t9", "Use tests") {
+		t.Error("answer did not reach pi behind env options")
+	}
+}
+
+func TestUncertainLaunchIsNotQueued(t *testing.T) {
+	f := newFixture(t)
+	f.makeSpace("work")
+	id := f.addTask("Lost reply", "--status", "queued")
+	f.fact("lost_reply", true)
+	got := f.refused("start", id)
+	if !strings.Contains(got, "outcome is unknown") || !strings.Contains(got, "uncertain") {
+		t.Fatalf("lost reply: %s", got)
+	}
+	header := f.header(id)
+	if header["status"] != "working" || header["uncertain"] == nil {
+		t.Fatalf("uncertain launch state: %v", header)
+	}
+	launches := countLaunches(f.calls("app.log"))
+	f.ok("tick")
+	if countLaunches(f.calls("app.log")) != launches {
+		t.Error("tick retried an uncertain launch")
+	}
+	f.setStatus(id, "todo")
+	wantIn(t, f.refused("start", id), "launch outcome is unknown")
+	if countLaunches(f.calls("app.log")) != launches {
+		t.Error("second start retried an uncertain launch")
+	}
+}
+
+func TestMalformedAcknowledgementNeverRetries(t *testing.T) {
+	f := newFixture(t)
+	f.makeSpace("work")
+	id := f.addTask("Malformed ack")
+	f.fact("get.json", map[string]any{"state": "live", "pid": 1,
+		"foreground":    map[string]any{"pid": 2, "name": "pi", "argv": []any{"pi"}},
+		"first_message": map[string]any{}})
+	wantIn(t, f.refused("start", id), "malformed first-message acknowledgement")
+	if len(f.sent("t9")) != 0 || f.header(id)["status"] != "todo" {
+		t.Fatal("malformed acknowledgement retried or kept the launch")
+	}
+
+	f2, separate, handoff := startPlanned(t)
+	before := f2.header(separate)
+	f2.fact("get.json", map[string]any{"state": "live", "pid": 1,
+		"foreground":    map[string]any{"pid": 2, "name": "pi", "argv": []any{"pi"}},
+		"first_message": map[string]any{"sent": "yes"}})
+	wantIn(t, f2.refused(handoff...), "malformed first-message acknowledgement")
+	if got := f2.header(separate); got["stage"] != before["stage"] || got["launch_id"] != before["launch_id"] {
+		t.Fatalf("malformed acknowledgement advanced the workflow: %v", got)
+	}
+	if len(f2.sent("t11")) != 0 {
+		t.Fatal("malformed acknowledgement typed a prompt to the successor")
 	}
 }

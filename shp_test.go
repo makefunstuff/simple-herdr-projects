@@ -165,12 +165,7 @@ func fakeTerminal(state, address string) map[string]any {
 	reply := map[string]any{"state": "live", "first_message": map[string]any{"sent": true}}
 	if argv, _ := fact(state, "argv-"+address).([]any); len(argv) > 0 {
 		words, _ := asStrings(argv)
-		for len(words) > 0 && filepath.Base(words[0]) == "env" {
-			words = words[1:]
-			for len(words) > 0 && (strings.Contains(words[0], "=") || strings.HasPrefix(words[0], "-")) {
-				words = words[1:]
-			}
-		}
+		words = fakeEffectiveArgv(words)
 		if len(words) > 0 {
 			reply["pid"] = 1
 			reply["foreground"] = map[string]any{"pid": 2, "name": filepath.Base(words[0]), "argv": words}
@@ -229,8 +224,14 @@ func fakeApp(state string, args []string) int {
 	}
 	switch {
 	case args[1] == "tab.new" && strings.Contains(args[2], `"name":"Assistant"`):
-		fakeLaunch(state, "t20", args[2])
-		fmt.Println(`{"space": "sp-repo", "tab": "tb-assistant", "terminal": "t20"}`)
+		address := "t20"
+		if exists(filepath.Join(state, "assistant_started")) {
+			address = "t21"
+		} else {
+			_ = os.WriteFile(filepath.Join(state, "assistant_started"), nil, 0o644)
+		}
+		fakeLaunch(state, address, args[2])
+		printJSON(map[string]any{"space": "sp-repo", "tab": "tb-assistant", "terminal": address})
 	case args[1] == "tab.new" && strings.Contains(args[2], `"name":"Review"`):
 		fakeLaunch(state, "t10", args[2])
 		return fakeReviewer(state, args[2])
@@ -244,6 +245,10 @@ func fakeApp(state string, args []string) int {
 		fakeLaunch(state, "t9", args[2])
 		if exists(filepath.Join(state, "app_slow")) {
 			time.Sleep(2 * time.Second)
+		}
+		if exists(filepath.Join(state, "lost_reply")) {
+			fmt.Println("garbled reply")
+			return 0
 		}
 		if exists(filepath.Join(state, "missing_workspace")) {
 			fmt.Println(`{"tab": "tb-test", "terminal": "t9"}`)
@@ -271,6 +276,37 @@ func fakeLaunch(state, address, payload string) {
 		data, _ := json.Marshal(tab.Argv)
 		_ = os.WriteFile(filepath.Join(state, "argv-"+address), data, 0o644)
 	}
+}
+
+// fakeEffectiveArgv simulates env running the command after its options.
+func fakeEffectiveArgv(words []string) []string {
+	if len(words) == 0 || filepath.Base(words[0]) != "env" {
+		return words
+	}
+	words = words[1:]
+	for len(words) > 0 {
+		arg := words[0]
+		if arg == "--" {
+			return words[1:]
+		}
+		if arg == "-u" || arg == "--unset" || arg == "-C" || arg == "--chdir" {
+			if len(words) < 2 {
+				return nil
+			}
+			words = words[2:]
+			continue
+		}
+		if strings.Contains(arg, "=") && !strings.HasPrefix(arg, "-") {
+			words = words[1:]
+			continue
+		}
+		if strings.HasPrefix(arg, "-") {
+			words = words[1:]
+			continue
+		}
+		return words
+	}
+	return nil
 }
 
 // fakeClose notes a space closed while its folder was still there.
@@ -598,7 +634,7 @@ func TestSpaceStart(t *testing.T) {
 		}}})
 		out := f.ok("space", "start")
 		wantIn(t, out, "space home: its Assistant is in t20")
-		wantIn(t, out, "space my-app: its Assistant is in t20")
+		wantIn(t, out, "space my-app: its Assistant is in t21")
 	})
 }
 

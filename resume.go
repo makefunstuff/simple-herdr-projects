@@ -135,17 +135,31 @@ func agentTabs() (tabs []agentTab, failed bool, err error) {
 		return nil, false, err
 	}
 	folderCount := map[string]int{}
+	workspaceCount := map[string]int{}
 	for _, s := range found {
 		folderCount[expand(s.head.text("folder"))]++
+		if workspace := s.head.text("herdr_space"); workspace != "" {
+			workspaceCount[workspace]++
+		}
 	}
 	for _, s := range found {
 		workspace := s.head.text("herdr_space")
 		if workspace == "" {
 			continue
 		}
-		alive, err := liveTerminals("herdr.role=coordinator", "herdr.space="+workspace)
+		labelled, legacy, err := coordinatorTerminals(workspace, s.name)
 		if err != nil {
 			return nil, false, err
+		}
+		newAssistant := true
+		alive := labelled
+		if len(alive) == 0 && len(legacy) > 0 {
+			if workspaceCount[workspace] > 1 {
+				fmt.Printf("space %s's Assistant: could not: its terminal in %s has no space label and is ambiguous; run shp space start %s after closing it\n", s.name, workspace, s.name)
+				failed = true
+				continue
+			}
+			alive, newAssistant = legacy, false
 		}
 		if len(alive) == 0 {
 			continue
@@ -158,7 +172,7 @@ func agentTabs() (tabs []agentTab, failed bool, err error) {
 			continue
 		}
 		opening := "You are the Assistant for" // legacy sessions, when unambiguous
-		if ok || folderCount[folder] > 1 {
+		if ok || newAssistant || folderCount[folder] > 1 {
 			opening = "You are the Assistant for the space " + s.name + ","
 		}
 		if !ok {

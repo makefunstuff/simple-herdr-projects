@@ -230,6 +230,9 @@ func start(id string, queued bool) (task, error) {
 	if err := noOrphan(t); err != nil {
 		return task{}, err
 	}
+	if err := noUncertain(t); err != nil {
+		return task{}, err
+	}
 	if plan.separate {
 		live, err := liveTerminals("herdr.task="+id, "herdr.stage="+plan.role)
 		if err != nil {
@@ -270,6 +273,18 @@ func start(id string, queued bool) (task, error) {
 		err = refuse("%s: interrupted while starting", id)
 	}
 	if err != nil {
+		var unknown uncertainLaunch
+		if errors.As(err, &unknown) {
+			if saveErr := markUncertain(id, unknown.reason); saveErr != nil {
+				err = errors.Join(err, saveErr)
+			}
+			err = refuse("%s: launch outcome is unknown (%s); check Herdr for a new workspace or tab, close it, then remove uncertain from %s and set the task to todo", id, unknown.reason, tilde(t.path))
+			if interrupted {
+				fmt.Fprintf(os.Stderr, "shp: %v\n", err)
+				os.Exit(130)
+			}
+			return task{}, err
+		}
 		if undoErr := release(t, previous, workspace, terminal, plan.launchID); undoErr != nil {
 			fmt.Fprintf(os.Stderr, "shp: %s was not put back to %s: %v\n", id, previous, undoErr)
 		}
@@ -544,7 +559,9 @@ func launch(spaceHead header, t task, plan workerLaunch) (string, string, error)
 	terminal, _ := reply["terminal"].(string)
 	workspace, _ := reply["space"].(string)
 	if terminal == "" {
-		return workspace, terminal, refuse("herdr-app made no terminal for %s", t.id)
+		// A reply that names no terminal is an unknown outcome: the launcher
+		// may have opened the tab. Never put this back for an automatic retry.
+		return workspace, terminal, uncertainLaunch{"herdr-app named no terminal"}
 	}
 	if plan.separate && workspace == "" {
 		return "", terminal, refuse("herdr-app made no workspace for %s's separate workflow", t.id)
@@ -598,6 +615,27 @@ func launch(spaceHead header, t task, plan workerLaunch) (string, string, error)
 		removeLaunchArgv(t.id, old)
 	}
 	return workspace, terminal, nil
+}
+
+// uncertainLaunch is a space.new reply shp cannot trust; the task stays
+// working and out of the queue until a person checks for the workspace.
+type uncertainLaunch struct{ reason string }
+
+func (u uncertainLaunch) Error() string { return u.reason }
+
+func markUncertain(id, msg string) error {
+	_, err := update(id, func(cur *task) error {
+		cur.head.set("uncertain", msg)
+		return nil
+	})
+	return err
+}
+
+func noUncertain(t task) error {
+	if msg := t.head.text("uncertain"); msg != "" {
+		return refuse("%s: its last launch outcome is unknown (%s); check Herdr for its workspace, close it, then remove the uncertain line from %s", t.id, msg, tilde(t.path))
+	}
+	return nil
 }
 
 // markOrphan names a terminal a failed launch could not stop, so no retry
