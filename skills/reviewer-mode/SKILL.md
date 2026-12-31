@@ -1,0 +1,48 @@
+---
+name: reviewer-mode
+description: Review one committed simple-herdr-projects (shp) task read-only and report severity-tagged findings. Use only when explicitly asked for reviewer mode on an shp task; never for generic code review or editing.
+---
+
+# Reviewer mode (shp)
+
+Activate reviewer mode in this conversation for one shp task. You are read-only. This skill applies only to simple-herdr-projects tasks; do not use it for generic code review or code changes.
+
+## Resolve the task and space
+
+The store is `~/.herdr/simple/`. Task files are `~/.herdr/simple/spaces/<space>/<ID>.md`; the header holds the state, branch, worktree and reviewed commit, and the Markdown below is the brief. The space file `~/.herdr/simple/spaces/<space>.md` holds the base branch, checks and brief.
+
+1. Use the task ID in the request when given.
+2. Otherwise, if the current folder is inside a task's worktree (`worktree` header matches `git rev-parse --show-toplevel`), use that task.
+3. If no task is named or inferred, or the ID or worktree is ambiguous or unknown, ask the person which task and space. Do not guess.
+
+Read the task file, the space brief, the repo's `AGENTS.md` or `CLAUDE.md`, and the task's review/brief history as needed. If you authored the change under review, refuse politely and ask for an independent reviewer; never self-review.
+
+## What to check and report
+
+- Review the exact committed work: the diff of the task branch against the space `base` (`git -C <worktree> diff <base>...HEAD`, or the recorded `reviewed_commit` when it matches `HEAD`), and run the project's checks listed in the space header. Name the commit and checks you ran.
+- Never edit files, commit, push, run state-changing shp commands, or change the task header. Do not call `shp review`, `shp reviewed`, `shp ready`, `shp accept`, `shp done`, `shp reopen` or `shp start`.
+- Report findings with concrete severity tags:
+  - `blocker`: wrong, breaks something, or unsafe.
+  - `major`: should be fixed before merging.
+  - `minor`: a nit or a later improvement.
+- Each finding gives file, line, what is wrong, and what to do instead. No praise and no summary of the diff.
+- If the requester names a report path, write only that report file. Start it with the actual header contract:
+
+  ```
+  ---
+  blocker: <n>
+  major: <n>
+  minor: <n>
+  ---
+  ```
+
+  Then the findings. Counts must match the findings tagged at each level. If no report path is requested, reply in the conversation with the same counts and findings. Never invent a round or write a report where shp did not ask for one.
+- Never accept, merge, mark done or bypass the person's acceptance. If you find nothing to fix, say so with zero counts.
+
+## Examples
+
+- `/reviewer-mode WORK-3`: read task WORK-3, review `git diff main...HEAD` in its worktree, run its checks, and report blocker/major/minor findings (and write the report file only if asked).
+- `/reviewer-mode` inside the task worktree: resolve WORK-3 from its worktree header and review it.
+- `/reviewer-mode WORK-3 /tmp/report.md`: write the requested report to that path with the `blocker`/`major`/`minor` header.
+- `/reviewer-mode` with no task in the repo root: ask which task to review.
+- `/reviewer-mode` on work you wrote: refuse as self-review and ask for an independent reviewer.

@@ -8,6 +8,7 @@ import (
 	"os"
 	"path/filepath"
 	"regexp"
+	"slices"
 	"sort"
 	"strconv"
 	"strings"
@@ -238,6 +239,155 @@ func spaceAdd(raw []string) error {
 	}
 	fmt.Printf("space %s: %s, %s on %s\n", name, prefix, tilde(folder), base)
 	return nil
+}
+
+// spaceConfigure sets or clears a space's coordinator, worker or reviewer
+// argv. It changes only that space's file, under the store's lock, and keeps
+// the body and every other field as they are. Values are stored as JSON argv
+// lists and never evaluated.
+func spaceConfigure(raw []string) error {
+	a, err := parseArgs(raw,
+		[]string{"coordinator", "worker", "reviewer", "expect-folder"},
+		[]string{"clear-coordinator", "clear-worker", "clear-reviewer"})
+	if err != nil {
+		return err
+	}
+	if len(a.words) != 1 {
+		return usage("space configure takes one space name")
+	}
+	name := a.words[0]
+	if !spaceName.MatchString(name) {
+		return refuse("a space name is lowercase letters, digits, - and _")
+	}
+	roles := []string{"coordinator", "worker", "reviewer"}
+	set := map[string][]string{}
+	for _, role := range roles {
+		value, given := a.value(role)
+		cleared := a.bools["clear-"+role]
+		if given && cleared {
+			return usage("pass --%s or --clear-%s, not both", role, role)
+		}
+		if !given && !cleared {
+			continue
+		}
+		if cleared {
+			set[role] = nil
+			continue
+		}
+		words, err := argvFlag(value)
+		if err != nil {
+			return err
+		}
+		set[role] = words
+	}
+	if len(set) == 0 {
+		_, head, _, err := loadSpace(name)
+		if err != nil {
+			return err
+		}
+		if expected, ok := a.value("expect-folder"); ok {
+			if err := expectFolder(name, head, expected); err != nil {
+				return err
+			}
+		}
+		cfg, err := config()
+		if err != nil {
+			return err
+		}
+		printSpaceRoles(name, head, cfg)
+		return nil
+	}
+
+	unlock, err := lock()
+	if err != nil {
+		return err
+	}
+	defer unlock()
+	path, head, body, err := loadSpace(name)
+	if err != nil {
+		return err
+	}
+	if expected, ok := a.value("expect-folder"); ok {
+		if err := expectFolder(name, head, expected); err != nil {
+			return err
+		}
+	}
+	cfg, err := config()
+	if err != nil {
+		return err
+	}
+	for _, role := range roles {
+		words, given := set[role]
+		if !given {
+			continue
+		}
+		if words == nil {
+			removeField(&head, role)
+			continue
+		}
+		items := make([]any, len(words))
+		for i, word := range words {
+			items[i] = word
+		}
+		head.set(role, items)
+	}
+	if err := writeText(path, render(head, body)); err != nil {
+		return err
+	}
+	printSpaceRoles(name, head, cfg)
+	return nil
+}
+
+// expectFolder refuses a configure aimed at a space that lives elsewhere.
+func expectFolder(name string, head header, flag string) error {
+	want, err := resolveDir(flag)
+	if err != nil {
+		return err
+	}
+	got, err := resolveDir(expand(head.text("folder")))
+	if err != nil {
+		return err
+	}
+	if want != got {
+		return refuse("space %s is %s, not %s; refusing to configure the wrong space", name, tilde(got), tilde(want))
+	}
+	return nil
+}
+
+// argvFlag reads an argv JSON list: non-empty strings, none with a newline or NUL.
+func argvFlag(text string) ([]string, error) {
+	var parsed any
+	if err := json.Unmarshal([]byte(text), &parsed); err != nil {
+		return nil, refuse("argv is JSON like [\"claude\", \"--model\", \"opus\"]")
+	}
+	words, ok := asStrings(parsed)
+	if !ok || len(words) == 0 {
+		return nil, refuse("argv is a non-empty JSON list of strings")
+	}
+	for _, word := range words {
+		if word == "" || strings.ContainsAny(word, "\n\r\x00") {
+			return nil, refuse("argv has an empty word, a line break or a NUL")
+		}
+	}
+	return words, nil
+}
+
+// removeField drops a header key, keeping the order of the rest.
+func removeField(h *header, key string) {
+	h.fields = slices.DeleteFunc(h.fields, func(f field) bool { return f.key == key })
+}
+
+// printSpaceRoles shows a space's effective role argv over cfg.
+func printSpaceRoles(name string, head, cfg header) {
+	for _, role := range []string{"coordinator", "worker", "reviewer"} {
+		argv := head.words(role)
+		source := "space"
+		if len(argv) == 0 {
+			argv = cfg.words(role)
+			source = "config"
+		}
+		fmt.Printf("%s %s: %s (%s)\n", name, role, strings.Join(argv, " "), source)
+	}
 }
 
 // resolveDir makes a path absolute and follows symlinks as far as it can.
