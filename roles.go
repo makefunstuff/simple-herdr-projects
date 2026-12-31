@@ -276,7 +276,11 @@ func stepPrompt(t task, step string, previous string, final bool) string {
 			"Once a round leaves nothing to fix, run: shp ready %s --summary \"<what the person can now do>\".\n"
 		head = fmt.Sprintf(head, t.id)
 	}
-	head += "After a successful handoff, stop: do not edit files again.\n"
+	if !final {
+		head += "After a successful handoff, stop: do not edit files again.\n"
+	} else {
+		head += "After handing off, read the review report from the round output. Fix findings, commit and hand off new output; at the rounds limit, ask the person.\n"
+	}
 	body := fillRole(r.body, t)
 	if previous != "" {
 		body = "Previous step's handoff:\n" + previous + "\n\n" + body
@@ -462,6 +466,7 @@ func advance(id string, wf workflow, index int, token string) error {
 				return refuse("%s: handoff claim lost before review", id)
 			}
 			cur.head.set("pending_review", "1")
+			cur.head.set("pending_at", time.Now().UTC().Format(time.RFC3339))
 			return nil
 		}); err != nil {
 			return err
@@ -567,7 +572,9 @@ func launchNext(id string, wf workflow, index int, token string) error {
 				} else {
 					cur.head.set("handoff_in", nil)
 				}
-				cur.head.set("step", "workflow "+wf.name+": "+wf.steps[index-1])
+				if !paused(cur.head.text("step")) {
+					cur.head.set("step", "workflow "+wf.name+": "+wf.steps[index-1])
+				}
 				cur.head.set("handoff_claim", nil)
 				cur.head.set("handoff_claim_at", nil)
 			}
@@ -627,9 +634,13 @@ func reconcilePending(id string) {
 	if err != nil || t.head.text("pending_review") != "1" {
 		return
 	}
+	if time.Since(claimTime(t.head.text("pending_at"))) < time.Minute {
+		return
+	}
 	if live, err := liveTerminals("herdr.task="+id, "herdr.role=reviewer"); err == nil && len(live) == 0 {
 		_, _ = update(id, func(cur *task) error {
 			cur.head.set("pending_review", nil)
+			cur.head.set("pending_at", nil)
 			cur.head.set("handoff_claim", nil)
 			cur.head.set("handoff_claim_at", nil)
 			return nil

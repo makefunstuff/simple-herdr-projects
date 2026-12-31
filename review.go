@@ -229,6 +229,13 @@ func reviewedCmd(raw []string) error {
 	if err != nil {
 		return err
 	}
+	// A standalone custom role also needs an independent round first: its
+	// worker may not certify its own work with a manual report.
+	if t.head.text("workflow") == "" && t.head.text("role") != "" {
+		if round, _ := t.head.number("review"); round == 0 {
+			return refuse("%s has no review round; run shp review %s first", t.id, t.id)
+		}
+	}
 	// Workflow tasks get verdicts only from the independent reviewer: a
 	// manual report may not replace a completed round, and may not start
 	// one without a review in flight.

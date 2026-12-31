@@ -38,9 +38,12 @@ func workerTerminal(id string) (string, error) {
 	return alive[0], nil
 }
 
-func workflowIsSeparate(name string) bool {
-	wf, err := loadWorkflow(name)
-	return err == nil && wf.mode == "separate"
+func taskSeparate(t task) (bool, error) {
+	if t.head.text("workflow") == "" {
+		return false, nil
+	}
+	wf, err := workflowForTask(t)
+	return err == nil && wf.mode == "separate", err
 }
 
 // currentTerminal is the terminal to talk to for a task: exactly one live
@@ -229,8 +232,14 @@ func start(id string, queued bool) (task, error) {
 		return task{}, err
 	}
 	if t.head.text("workflow") != "" {
-		if _, err := workflowForTask(t); err != nil {
+		wf, err := workflowForTask(t)
+		if err != nil {
 			return task{}, err
+		}
+		for _, step := range wf.steps {
+			if _, err := loadRole(step, true); err != nil {
+				return task{}, err
+			}
 		}
 	} else if t.head.text("role") != "" {
 		if _, err := loadRole(t.head.text("role"), true); err != nil {
@@ -241,7 +250,11 @@ func start(id string, queued bool) (task, error) {
 	if err != nil {
 		return task{}, err
 	}
-	if live == "" && t.head.text("workflow") != "" && workflowIsSeparate(t.head.text("workflow")) {
+	separate, err := taskSeparate(t)
+	if err != nil {
+		return task{}, err
+	}
+	if live == "" && separate {
 		if current, err := currentTerminal(id); err == nil && current != "" {
 			return task{}, refuse("%s already has a live stage agent (%s); say to it, or kill it first", id, current)
 		}
@@ -408,6 +421,21 @@ func launch(spaceHead header, t task) (string, error) {
 	if t.head.text("workspace") != "" {
 		killTerminals(t.id) // a restart's; start closes its old space later
 	}
+	if wfName := t.head.text("workflow"); wfName != "" {
+		if wf, err := workflowForTask(t); err == nil {
+			stage := wf.steps[0]
+			if saved := t.head.text("stage"); saved != "" {
+				stage = saved
+			}
+			if _, err := update(t.id, func(cur *task) error {
+				cur.head.set("role", stage)
+				cur.head.set("stage", stage)
+				return nil
+			}); err != nil {
+				return "", err
+			}
+		}
+	}
 	prompt, labels, err := launchPrompt(t, argv)
 	if err != nil {
 		return "", err
@@ -427,10 +455,41 @@ func launch(spaceHead header, t task) (string, error) {
 	if terminal == "" {
 		return workspace, refuse("herdr-app made no terminal for %s", t.id)
 	}
+	if _, err := update(t.id, func(cur *task) error {
+		var recorded any
+		if workspace != "" {
+			recorded = workspace
+		}
+		cur.head.set("workspace", recorded)
+		return nil
+	}); err != nil {
+		return workspace, err
+	}
+	clearWorkspace := func() {
+		unlock, err := lock()
+		if err != nil {
+			return
+		}
+		defer unlock()
+		cur, err := loadTask(t.id)
+		if err != nil {
+			return
+		}
+		kept := cur.head.fields[:0]
+		for _, f := range cur.head.fields {
+			if f.key != "workspace" {
+				kept = append(kept, f)
+			}
+		}
+		cur.head.fields = kept
+		_ = writeText(cur.path, render(cur.head, cur.body))
+	}
 	if _, err := hc(append([]string{"label", terminal, "herdr.task=" + t.id}, labels...)...); err != nil {
+		clearWorkspace()
 		return workspace, err
 	}
 	if err := deliver(terminal, prompt, t.id); err != nil {
+		clearWorkspace()
 		return workspace, err
 	}
 	reply, err = hcJSON("get", terminal)
@@ -438,22 +497,13 @@ func launch(spaceHead header, t task) (string, error) {
 		return workspace, err
 	}
 	if reply["state"] != "live" {
+		clearWorkspace()
 		return workspace, refuse("%s: the worker exited right after launch", t.id)
 	}
 	if workspace != "" {
 		openTaskTabs(t, workspace)
 	}
-	if wfName := t.head.text("workflow"); wfName != "" {
-		if wf, err := workflowForTask(t); err == nil {
-			_, _ = update(t.id, func(cur *task) error {
-				if cur.head.text("stage") == "" {
-					cur.head.set("stage", wf.steps[0])
-				}
-				cur.head.set("role", cur.head.text("stage"))
-				return nil
-			})
-		}
-	} else if roleName := t.head.text("role"); roleName != "" {
+	if roleName := t.head.text("role"); roleName != "" && t.head.text("workflow") == "" {
 		_, _ = update(t.id, func(cur *task) error {
 			cur.head.set("stage", roleName)
 			return nil

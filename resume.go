@@ -162,7 +162,8 @@ func agentTabs() (tabs []agentTab, failed bool, err error) {
 		}
 		labels := []string{"herdr.role=worker", "herdr.task=" + t.id}
 		opening := "You are the worker for task " + t.id + " "
-		if t.head.text("workflow") != "" && workflowIsSeparate(t.head.text("workflow")) && t.head.text("stage") != "" {
+		separate, _ := taskSeparate(t)
+		if separate && t.head.text("stage") != "" {
 			labels = []string{"herdr.stage=" + t.head.text("stage"), "herdr.task=" + t.id}
 			if t.head.text("stage") != "worker" {
 				opening = "You are the " + t.head.text("stage") + " for task " + t.id + " "
@@ -179,7 +180,11 @@ func agentTabs() (tabs []agentTab, failed bool, err error) {
 		}
 		argv := t.head.words("agent")
 		if len(argv) == 0 {
-			if r, err := loadRole(t.head.text("stage"), false); err == nil && len(r.agent) > 0 {
+			stage := t.head.text("stage")
+			if stage == "" {
+				stage = "worker"
+			}
+			if r, err := loadRole(stage, false); err == nil && len(r.agent) > 0 {
 				argv = r.agent
 			} else {
 				argv = cfg.words("worker")
