@@ -53,8 +53,8 @@ func liveTerminals(labels ...string) ([]string, error) {
 	var alive []string
 	for _, item := range terminals {
 		terminal, _ := item.(map[string]any)
-		if address, _ := terminal["address"].(string); terminal["state"] == "live" && address != "" {
-			alive = append(alive, address)
+		if address, _ := terminal["address"].(string); terminal["state"] == "live" && address != "" && !strings.Contains(address, "/") {
+			alive = append(alive, address) // local terminals only; machine-qualified ones belong elsewhere
 		}
 	}
 	return alive, nil
@@ -153,6 +153,10 @@ func deliver(terminal, text, id string) (float64, bool, string, error) {
 		}
 		first, _ = reply["first_message"].(map[string]any)
 		if sent, _ := first["sent"].(bool); first == nil || sent {
+			if started, ok := first["started"].(bool); ok && !started {
+				turn, _ := reply["turn"].(float64)
+				return turn, false, deliveryState(reply), nil // the prompt never started
+			}
 			if ft, ok := firstMessageTurn(reply); ok {
 				return ft, true, deliveryState(reply), nil
 			}

@@ -230,7 +230,7 @@ func awaitReport(terminal, report string, baseline float64, known bool, delivery
 				// A header can land before the findings: only trust it once
 				// the reviewer has finished, or once the file has sat
 				// unchanged through two settle waits.
-				if state == "" || state == "idle" {
+				if state == "" || state == "idle" || state == "done" || state == "blocked" || state == "error" {
 					if validated == lastText {
 						stable++
 					} else {
