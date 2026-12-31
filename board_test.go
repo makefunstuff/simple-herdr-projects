@@ -92,6 +92,10 @@ eq(same.notices.length, 0, "the same ask does not toast again");
 const second = board.fresh(same.seen, null, [{ id: "A-1", status: "needs", title: "Fix", asks: [{ id: "q1", text: "Which port?" }, { id: "q2", text: "Which host?" }] }]);
 eq(second.notices.length, 1, "a second ask toasts");
 eq(second.notices[0].body, "Which host?", "and says the newest ask");
+const answered = board.fresh(second.seen, null, [{ id: "A-1", status: "needs", title: "Fix", asks: [{ id: "q2", text: "Which host?" }] }]);
+eq(answered.notices.length, 0, "answering one ask does not re-toast the other");
+const noAsks = board.fresh({}, null, [{ id: "A-1", status: "needs", title: "Fix", asks: [] }]);
+eq(noAsks.notices[0].key, "/A-1:needs", "no open asks keeps the plain key");
 
 const first = board.fresh({}, null, [{ id: "A-1", status: "ready", title: "Fix" }]);
 eq(first.notices.length, 1, "first sighting toasts");

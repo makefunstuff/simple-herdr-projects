@@ -172,13 +172,25 @@ eq(calls.exec.map((c) => c.on), [null], "the next poll reads this computer again
 
 // A tick still in flight is not started again for the same machine.
 reset();
-state.exec = async (_command, args) => args[0] === "tick" ? new Promise(() => {}) : listings(_command, args, { on: null });
+const tickReleases = [];
+state.exec = async (_command, args) => args[0] === "tick" ? new Promise((resolve, reject) => tickReleases.push({ resolve, reject })) : listings(_command, args, { on: null });
 const ticking = await startBoard();
+const tickCount = () => calls.exec.filter((c) => c.args[0] === "tick").length;
 calls.exec.length = 0;
 ticking.cx.timers[1].fn(ticking.cx);
 ticking.cx.timers[1].fn(ticking.cx);
 await tick();
-eq(calls.exec.filter((c) => c.args[0] === "tick").length, 1, "a second tick waits for the first");
+eq(tickCount(), 1, "a second tick waits for the first");
+tickReleases[0].resolve({ code: 0, stdout: "", stderr: "" });
+await tick();
+ticking.cx.timers[1].fn(ticking.cx);
+await tick();
+eq(tickCount(), 2, "a tick runs again once the first finishes");
+tickReleases[1].reject(new Error("tick failed"));
+await tick();
+ticking.cx.timers[1].fn(ticking.cx);
+await tick();
+eq(tickCount(), 3, "and again once the first fails");
 
 // Accept asks first and runs nothing until the person says yes.
 reset();
@@ -224,7 +236,7 @@ const checkFailed = startDialog(ready);
 const checkCx = fakeCx();
 checkFailed.accept(ready, checkCx);
 await settle(checkCx);
-eq(checkFailed.error, "shp: check go test ./... failed; A-1 stays ready:", "the refusal leads with the failed check");
+eq(checkFailed.error, "shp: check go test ./... failed; A-1 stays ready", "the refusal leads with the failed check");
 
 // Done starts collapsed with its count, and expands on click.
 reset();
@@ -233,7 +245,9 @@ const { board: doneBoard } = await startBoard();
 let rendered = doneBoard.render();
 ok(!find(rendered, "task-here-D-1"), "done rows are hidden at first");
 ok(texts(rendered).includes("2"), "the Done bar still shows its count");
-find(rendered, "section-done").calls.on_click[0][0]({}, fakeCx());
+const clickCx = fakeCx();
+find(rendered, "section-done-here").calls.on_click[0][0]({}, clickCx);
+eq(clickCx.notified, 1, "clicking the Done bar re-renders");
 rendered = doneBoard.render();
 ok(find(rendered, "task-here-HMWL-100"), "clicking the Done bar shows its rows");
 

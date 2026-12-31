@@ -16,7 +16,7 @@ const caps = (x) => (shared("layout") === "workbench" ? String(x).toUpperCase() 
 const lastLine = (text) => String(text ?? "").trim().split("\n").pop();
 // A refusal leads with what was refused (`shp: check … failed; … stays ready:`);
 // the check's own output follows, so the first line is the actionable one.
-const firstLine = (text) => String(text ?? "").trim().split("\n").find((line) => line) ?? "";
+const firstLine = (text) => String(text ?? "").trim().split("\n")[0].replace(/:$/, "");
 const errorLine = (error) => lastLine(error?.stderr || error?.message || error) || "No shp here, or this machine can't be reached.";
 
 // A small boxed word, in its colour: "2 need you", "1 ready", ACCEPT.
@@ -26,10 +26,10 @@ function chip(id, text, color) {
 }
 
 // A section bar as the workbench draws them: the label in a raised block, the count beside it.
-function bar(t, label, n, color, onClick, id) {
+function bar(t, label, n, color, onClick, id, open) {
   const el = h_flex().w_full().h(22).mt(10).flex_none().items_center().border_b(1).border_color(t.border)
     .child(div().h_full().px(8).flex().items_center().gap(6).bg(t.raised).text_size(10).font_semibold().text_color(color)
-      .child(caps(label)).when(Boolean(onClick), (e) => e.child("▸")))
+      .child(caps(label)).when(Boolean(onClick), (e) => e.child(open ? "▾" : "▸")))
     .child(div().px(8).text_size(10).font_semibold().text_color(t.dim).child(String(n)))
     .child(div().flex_1());
   if (id) el.id(id);
@@ -39,7 +39,7 @@ function bar(t, label, n, color, onClick, id) {
 
 // A place is one machine's share of the board; name null is this computer.
 // answered: its shp listed tasks, even beside a bad task file; only then does it get the tick.
-const newPlace = (name, connected) => ({ name, connected, tasks: [], error: null, read: false, answered: false, loading: false, ticking: false });
+const newPlace = (name, connected) => ({ name, connected, tasks: [], error: null, read: false, answered: false, loading: false, ticking: false, doneOpen: false });
 
 export default class Board extends View {
   init(_props, cx) {
@@ -50,7 +50,6 @@ export default class Board extends View {
       this.handle.focus();
       return;
     }
-    this.doneOpen = false; // the Done section starts collapsed
     this.places = [newPlace(null, true)];
     this.seen = {}; // the toast keys of the tasks that need the person or are ready
     this.refresh(cx);
@@ -163,8 +162,10 @@ export default class Board extends View {
     for (const section of group(place.tasks)) {
       const color = t[section.color] ?? t.dim;
       const done = section.key === "done";
-      body.child(bar(t, section.label, section.tasks.length, color, done ? () => { this.doneOpen = !this.doneOpen; } : null, done ? "section-done" : null));
-      if (done && !this.doneOpen) continue;
+      body.child(bar(t, section.label, section.tasks.length, color,
+        done ? (_ev, cx) => { place.doneOpen = !place.doneOpen; cx.notify(); } : null,
+        done ? `section-done-${place.name ?? "here"}` : null, place.doneOpen));
+      if (done && !place.doneOpen) continue;
       for (const task of section.tasks) body.child(this.row(task, all, t));
     }
   }
@@ -204,7 +205,7 @@ export default class Board extends View {
         .child(div().flex_1().text_size(15).font_semibold().child(`Accept ${task.id}?`))
         .child(div().text_size(11).text_color(t.dim).child("Esc")))
       .child(div().flex_1().min_h(0).text_color(t.muted).child(`${task.title} — runs its space's checks, then merges its branch or pull request.`))
-      .when(Boolean(this.error), (e) => e.child(div().text_size(11).text_color(t.blocked).child(this.error)))
+      .when(Boolean(this.error), (e) => e.child(div().max_h(80).overflow_y_scrollbar().text_size(11).text_color(t.blocked).child(this.error)))
       .child(h_flex().justify_end().gap(8).text_size(12)
         .child(button("no", "Cancel", t.raised, t.foreground, t.input, cancel))
         .child(button("yes", this.busy ? "Accepting…" : "Accept", t.solid, t.solid_foreground, t.solid, (ev, cx) => this.accept(task, cx))));
