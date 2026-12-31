@@ -163,6 +163,13 @@ func fakeTerminal(state, address string) map[string]any {
 		reply["foreground"] = map[string]any{"pid": 2, "name": "claude"}
 		reply["status"] = map[string]any{"app": "claude-code"}
 	}
+	// A reviewer whose report has its body has finished its turn.
+	if path, err := os.ReadFile(filepath.Join(state, "report_path")); err == nil {
+		if data, err := os.ReadFile(string(path)); err == nil && strings.Contains(string(data), "Findings.") {
+			reply["status"] = map[string]any{"state": "done"}
+			reply["turn"] = 1.0
+		}
+	}
 	return reply
 }
 

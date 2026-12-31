@@ -93,8 +93,15 @@ func reviewCmd(raw []string) error {
 	if err != nil {
 		return err
 	}
-	defer os.RemoveAll(dir)
 	report := filepath.Join(dir, fmt.Sprintf("shp-review-%s-%d.md", id, round))
+	defer func() { // keep an unparsable report: it holds findings to repair
+		if isFile(report) {
+			if _, _, err := reportCounts(report); err != nil {
+				return
+			}
+		}
+		os.RemoveAll(dir)
+	}()
 
 	// The last round's reviewer stays with its report until this one is in.
 	previous, err := liveTerminals("herdr.task="+id, "herdr.role=reviewer")
@@ -150,7 +157,17 @@ func awaitReport(terminal, report string) error {
 	for {
 		if isFile(report) {
 			if _, _, err := reportCounts(report); err == nil {
-				return nil
+				// A header can land before the findings: only trust it
+				// once the reviewer has finished its turn.
+				ended, err := reviewerWait(terminal)
+				if err != nil {
+					return err
+				}
+				if ended {
+					return nil
+				}
+				time.Sleep(time.Second)
+				continue
 			}
 			partial++
 			if partial > 3 { // not just appearing: recordRound reports it
@@ -424,12 +441,17 @@ func clean(dir string, untracked bool) error {
 	return refuse("%s has uncommitted changes", tilde(dir))
 }
 
-// killTerminals ends a task's live terminals.
+// killTerminals ends a task's live terminals, never the one running this
+// shp: a Terminal tab is labelled too, and killing it would stop the
+// cleanup itself. The final space close ends it instead.
 func killTerminals(id string) {
 	alive, err := liveTerminals("herdr.task=" + id)
 	if err != nil {
 		fmt.Fprintf(os.Stderr, "shp: %v\n", err)
 		return
+	}
+	if self := os.Getenv("HC_TERMINAL_ID"); self != "" {
+		alive = slices.DeleteFunc(alive, func(address string) bool { return address == self })
 	}
 	kill(alive)
 }

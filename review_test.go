@@ -35,7 +35,11 @@ func fakeReviewer(state, payload string) int {
 	if exists(filepath.Join(state, "review_hold")) {
 		time.Sleep(2 * time.Second)
 	}
-	if exists(filepath.Join(state, "review_partial")) && !exists(filepath.Join(state, "review_partial_late")) {
+	if exists(filepath.Join(state, "review_header_then_body")) {
+		if p, _ := os.ReadFile(filepath.Join(state, "report_path")); len(p) > 0 {
+			_ = os.WriteFile(string(p), []byte("---\nblocker: 1\nmajor: 0\nminor: 0\n---\n"), 0o644)
+		}
+	} else if exists(filepath.Join(state, "review_partial")) && !exists(filepath.Join(state, "review_partial_late")) {
 		if p, _ := os.ReadFile(filepath.Join(state, "report_path")); len(p) > 0 {
 			_ = os.WriteFile(string(p), []byte("partial\n"), 0o644)
 		}
@@ -52,8 +56,19 @@ func writeReport(state string) {
 		return
 	}
 	path, err := os.ReadFile(filepath.Join(state, "report_path"))
-	if err != nil || len(path) == 0 || (!exists(filepath.Join(state, "review_partial")) && exists(string(path))) {
+	if err != nil || len(path) == 0 || ((!exists(filepath.Join(state, "review_partial")) && !exists(filepath.Join(state, "review_header_then_body"))) && exists(string(path))) {
 		return
+	}
+	if exists(filepath.Join(state, "review_header_then_body")) {
+		count := 0
+		if data, err := os.ReadFile(filepath.Join(state, "wait_count")); err == nil {
+			fmt.Sscanf(string(data), "%d", &count)
+		}
+		count++
+		_ = os.WriteFile(filepath.Join(state, "wait_count"), []byte(fmt.Sprint(count)), 0o644)
+		if count < 2 { // header only until the second wait
+			return
+		}
 	}
 	if exists(filepath.Join(state, "review_partial_late")) {
 		count := 0
@@ -339,7 +354,13 @@ func TestReview(t *testing.T) {
 		f.report(0, 0, 0)
 		f.fact("review_hold", true)
 		first := f.startBackground("review", id)
-		time.Sleep(300 * time.Millisecond)
+		deadline := time.Now().Add(5 * time.Second)
+		for !exists(filepath.Join(f.state, "report_path")) && time.Now().Before(deadline) {
+			time.Sleep(50 * time.Millisecond)
+		}
+		if !exists(filepath.Join(f.state, "report_path")) {
+			t.Fatal("first review never opened a reviewer")
+		}
 		wantIn(t, f.refused("review", id), "already running")
 		f.waitBackground(first)
 		wantField(t, f.header(id), "review", 1)
@@ -409,7 +430,10 @@ func TestReview(t *testing.T) {
 		id, _ := f.working("Search box")
 		f.report(0, 0, 0)
 		f.fact("review_never", true)
-		f.fact("get.json", map[string]any{"state": "live", "status": map[string]any{"state": "idle"}, "turn": 0, "first_message": map[string]any{"sent": true}})
+		f.fact("ls.json", map[string]any{"terminals": []any{map[string]any{
+			"address": "t10", "state": "live", "status": map[string]any{"state": "idle"}, "turn": 0,
+			"first_message": map[string]any{"sent": true},
+		}}})
 		first := f.startBackground("review", id)
 		deadline := time.Now().Add(5 * time.Second)
 		for !exists(filepath.Join(f.state, "report_path")) && time.Now().Before(deadline) {
@@ -473,7 +497,7 @@ func TestReview(t *testing.T) {
 		wantIn(t, f.refused("review", id), "ended without writing")
 		_ = os.Remove(filepath.Join(f.state, "review_late"))
 		firstPath, _ := os.ReadFile(filepath.Join(f.state, "report_path"))
-		f.fact("get.json", map[string]any{"state": "live", "first_message": map[string]any{"sent": true}})
+		_ = os.Remove(filepath.Join(f.state, "get.json"))
 		f.report(0, 0, 0)
 		f.ok("review", id)
 		secondPath, _ := os.ReadFile(filepath.Join(f.state, "report_path"))
@@ -508,6 +532,21 @@ func TestReview(t *testing.T) {
 		}
 	})
 
+	t.Run("a header before the findings is not recorded until the turn ends", func(t *testing.T) {
+		f := newFixture(t)
+		f.makeSpace("work")
+		id, _ := f.working("Search box")
+		f.report(1, 0, 0)
+		f.fact("review_header_then_body", true)
+		f.ok("review", id)
+		kept, err := os.ReadFile(filepath.Join(f.store, "spaces", "work", id+".review-1.md"))
+		if err != nil {
+			t.Fatal(err)
+		}
+		wantIn(t, string(kept), "Findings.")
+		wantField(t, f.header(id), "blocking", 1)
+	})
+
 	t.Run("a report without counts records no round until reviewed records it", func(t *testing.T) {
 		f := newFixture(t)
 		f.makeSpace("work")
@@ -519,11 +558,14 @@ func TestReview(t *testing.T) {
 		if _, ok := f.header(id)["review"]; ok {
 			t.Error("a round was recorded")
 		}
-		report := filepath.Join(f.root, "report.md")
-		if err := os.WriteFile(report, []byte("---\nblocker: 0\nmajor: 0\nminor: 0\n---\nLooks fine.\n"), 0o644); err != nil {
+		kept, err := os.ReadFile(filepath.Join(f.state, "report_path"))
+		if err != nil {
 			t.Fatal(err)
 		}
-		f.ok("reviewed", id, "--report", report)
+		if err := os.WriteFile(string(kept), []byte("---\nblocker: 0\nmajor: 0\nminor: 0\n---\nLooks fine.\n"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		f.ok("reviewed", id, "--report", string(kept))
 		head := f.header(id)
 		wantField(t, head, "review", 1)
 		wantField(t, head, "reviewed_commit", f.head(worktree))
@@ -721,6 +763,28 @@ func TestAccept(t *testing.T) {
 		f.ok("accept", id, "--yes")
 		if !hasCall(f.calls("hc.log"), "kill", "t9") {
 			t.Errorf("no kill: %v", f.calls("hc.log"))
+		}
+	})
+
+	t.Run("accept from the task's Terminal tab does not kill itself", func(t *testing.T) {
+		f := newFixture(t)
+		f.makeSpace("work")
+		id, worktree := f.readyTask("Search box")
+		f.fact("ls.json", map[string]any{"terminals": []any{
+			map[string]any{"address": "t9", "state": "live", "labels": map[string]any{"herdr.role": "worker", "herdr.task": id}},
+			map[string]any{"address": "t-Terminal", "state": "live", "labels": map[string]any{"herdr.task": id}},
+		}})
+		f.env = append(f.env, "HC_TERMINAL_ID=t-Terminal")
+		f.ok("accept", id, "--yes")
+		if !hasCall(f.calls("hc.log"), "kill", "t9") {
+			t.Errorf("worker not killed: %v", f.calls("hc.log"))
+		}
+		if hasCall(f.calls("hc.log"), "kill", "t-Terminal") {
+			t.Errorf("accept killed its own terminal: %v", f.calls("hc.log"))
+		}
+		wantField(t, f.header(id), "status", "done")
+		if exists(worktree) {
+			t.Error("cleanup stopped: the worktree was kept")
 		}
 	})
 }
