@@ -106,6 +106,12 @@ func fakeHC(state string, args []string) int {
 		}
 		printJSON(reply)
 	case "read":
+		if exists(filepath.Join(state, "read_fails")) {
+			// The terminal moves on meanwhile: later gets see get_after_wait.json.
+			_ = os.WriteFile(filepath.Join(state, "waited"), nil, 0o644)
+			fmt.Fprintln(os.Stderr, "read failed")
+			return 1
+		}
 		fmt.Println("screen")
 	case "wait":
 		_ = os.WriteFile(filepath.Join(state, "waited"), nil, 0o644)

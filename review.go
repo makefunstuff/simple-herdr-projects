@@ -146,11 +146,11 @@ func runReview(id string, again, finalHandoff bool, reviewer roleDef, cfg header
 		return cleanupTerminal(terminal, err)
 	}
 	if _, err := awaitMessage(terminal, id, agent{argv: reviewerArgv, folder: worktree}, prompt, deliveryAttempts, reply); err != nil {
-		failed := errors.As(err, new(failedDelivery))
-		if !failed && isFile(report) && reviewerExitedAfterDelivery(terminal, reply) {
+		quiet := errors.As(err, new(quietExit))
+		if quiet && isFile(report) && reviewerExitedAfterDelivery(terminal, reply) {
 			// A fast reviewer wrote its report and exited, and nothing said
 			// its first message failed.
-		} else if !failed && strings.Contains(err.Error(), "exited right after launch") && !isFile(report) {
+		} else if quiet && strings.Contains(err.Error(), "exited right after launch") && !isFile(report) {
 			return refuse("the reviewer in %s ended without writing %s; no round recorded", terminal, report)
 		} else {
 			return cleanupTerminal(terminal, err)
@@ -446,6 +446,10 @@ func readyCmd(raw []string) error {
 			return err
 		}
 		if err := verifyWorktree(spaceHead, t); err != nil {
+			return err
+		}
+		// A clean verdict covers commits only: uncommitted work is unreviewed.
+		if err := clean(expand(t.head.text("worktree")), true); err != nil {
 			return err
 		}
 	}

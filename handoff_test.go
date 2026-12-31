@@ -1542,7 +1542,7 @@ func TestSuccessorPromptHashAllowsSay(t *testing.T) {
 		"foreground": map[string]any{"pid": 2, "name": "pi", "argv": []any{"pi", prompts[1]}},
 		"labels":     map[string]any{"herdr.task": id, "herdr.stage": "worker", "herdr.launch": launch},
 	}}})
-	f.ok("ask", id, "Which check?")
+	f.ok("ask", id, "--launch", launch, "Which check?")
 	f.ok("say", id, "Use tests")
 	if !hasCall(f.calls("hc.log"), "send", "--", "t11", "Use tests") {
 		t.Error("answer to the handoff successor failed")
@@ -2562,5 +2562,104 @@ func TestReviewedFinalStageRestartKnowsCleanVerdict(t *testing.T) {
 	f.writeStore("spaces/work/"+id+".handoff-planner.md", "Plan.\n")
 	f.ok("start", id)
 	_, prompts := f.agentLaunches(id)
-	wantIn(t, prompts[len(prompts)-1], "If blocking is 0 and reviewed_commit is still HEAD")
+	wantIn(t, prompts[len(prompts)-1], "git status shows no changes")
+}
+
+func TestFailedAckThenReadErrorIsNotAFastReviewer(t *testing.T) {
+	f := newFixture(t)
+	f.makeSpace("work")
+	id := f.addTask("Read error")
+	f.ok("start", id)
+	worktree := f.worktree(id)
+	if err := os.WriteFile(filepath.Join(worktree, "x.txt"), []byte("x\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	f.gitAt(worktree, "add", ".")
+	f.gitAt(worktree, "-c", "user.name=Test", "-c", "user.email=[EMAIL]", "commit", "-qm", "x")
+	if err := os.WriteFile(filepath.Join(f.state, "review.md"), []byte("---\nblocker: 0\nmajor: 0\nminor: 0\n---\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	_ = os.Remove(filepath.Join(f.state, "waited"))
+	f.fact("get.json", map[string]any{"state": "live", "pid": 1,
+		"first_message": map[string]any{"sent": false, "reason": "not ready"},
+		"foreground":    map[string]any{"pid": 2, "name": "claude"}})
+	f.fact("read_fails", true)
+	f.fact("get_after_wait.json", map[string]any{"state": "finished"})
+	f.refused("review", id)
+	if got := f.header(id); got["review"] != nil || got["reviewed_commit"] != nil {
+		t.Fatalf("a failed acknowledgement then a read error recorded a round: %v", got)
+	}
+}
+
+func TestSeparateStageAskNeedsLaunch(t *testing.T) {
+	f, id, handoff := startPlanned(t)
+	f.ok(handoff...)
+	wantIn(t, f.refused("ask", id, "Late planner question"), "--launch")
+	if got := f.header(id); got["status"] != "working" || got["asks"] != nil && len(got["asks"].([]any)) != 0 {
+		t.Fatalf("an unscoped ask changed the successor's task: %v", got)
+	}
+	f.ok("ask", id, "--launch", fmt.Sprint(f.header(id)["launch_id"]), "Builder question")
+}
+
+func TestReadyRefusesUncommittedWorkOnRoleTask(t *testing.T) {
+	for _, change := range []string{"tracked", "untracked"} {
+		t.Run(change, func(t *testing.T) {
+			f := newFixture(t)
+			f.makeSpace("work")
+			f.writeStore("roles/solo.md", "Solo it.\n")
+			id := f.addTask("Dirty ready", "--role", "solo")
+			f.ok("start", id)
+			worktree := f.worktree(id)
+			if err := os.WriteFile(filepath.Join(worktree, "x.txt"), []byte("x\n"), 0o644); err != nil {
+				t.Fatal(err)
+			}
+			f.gitAt(worktree, "add", ".")
+			f.gitAt(worktree, "-c", "user.name=Test", "-c", "user.email=[EMAIL]", "commit", "-qm", "x")
+			if err := os.WriteFile(filepath.Join(f.state, "review.md"), []byte("---\nblocker: 0\nmajor: 0\nminor: 0\n---\n"), 0o644); err != nil {
+				t.Fatal(err)
+			}
+			f.ok("review", id)
+			name := "x.txt"
+			if change == "untracked" {
+				name = "new.txt"
+			}
+			if err := os.WriteFile(filepath.Join(worktree, name), []byte("changed\n"), 0o644); err != nil {
+				t.Fatal(err)
+			}
+			wantIn(t, f.refused("ready", id, "--summary", "done"), "uncommitted")
+			wantField(t, f.header(id), "status", "working")
+		})
+	}
+}
+
+func TestUnlabelledAssistantBlocksASecondStart(t *testing.T) {
+	f := newFixture(t)
+	f.makeSpace("work")
+	f.fact("label_fails", true)
+	f.fact("kill_fails", true)
+	f.fact("ls.json", map[string]any{"terminals": []any{map[string]any{"address": "t20", "state": "live"}}})
+	f.refused("space", "start", "work")
+	f.unset("label_fails")
+	wantIn(t, f.refused("space", "start", "work"), "not confirmed closed")
+	count := 0
+	for _, call := range f.calls("app.log") {
+		if len(call) == 3 && call[1] == "tab.new" && strings.Contains(call[2], `"name":"Assistant"`) {
+			count++
+		}
+	}
+	if count != 1 {
+		t.Errorf("a second Assistant launched beside an unlabelled one: %d", count)
+	}
+	// Once the person closes it, a start goes ahead.
+	f.fact("ls.json", map[string]any{"terminals": []any{}})
+	f.unset("kill_fails")
+	f.ok("space", "start", "work")
+}
+
+func TestPythonPrefixedToolIsNotAnInterpreter(t *testing.T) {
+	f := newFixture(t)
+	f.makeSpace("work")
+	f.ok("add", "Tool", "--space", "work", "--agent", `["python-agent","--model","example"]`)
+	f.refused("add", "Versioned", "--space", "work", "--agent", `["python3.12","-i","agent.py"]`)
+	f.ok("add", "Versioned script", "--space", "work", "--agent", `["python3.12","agent.py"]`)
 }

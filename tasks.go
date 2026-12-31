@@ -625,8 +625,13 @@ func askCmd(raw []string) error {
 	if status := t.head.text("status"); status != "working" && status != "needs" {
 		return refuse("%s is %s; only a working worker asks", id, status)
 	}
-	if launch, ok := a.value("launch"); ok && launch != t.head.text("launch_id") {
+	launch, scoped := a.value("launch")
+	if scoped && launch != t.head.text("launch_id") {
 		return refuse("%s: launch %q is not current; a stale ask was refused", id, launch)
+	}
+	if !scoped && t.head.text("workflow") != "" && t.head.text("workflow_mode") != "single" && t.head.text("launch_id") != "" {
+		// Stages replace each other: only the launch id says who asks.
+		return refuse("%s: a workflow stage asks with --launch <launch_id>", id)
 	}
 	ask := map[string]any{"id": askID, "text": text, "time": askTime()}
 	t.head.set("asks", append(t.head.list("asks"), ask))
@@ -673,10 +678,11 @@ func foregroundPID(reply map[string]any) int {
 	return 0
 }
 
-// failedDelivery is a first message the terminal reported as not sent, or
-// whose acknowledgement shp could not read. Unlike a mere lack of evidence,
-// it rules out taking a quick exit as a delivered message.
-type failedDelivery struct{ error }
+// quietExit is an agent that left, or never showed it got its first
+// message, with nothing reported against delivery: no failed or malformed
+// acknowledgement and no error reading the terminal. Only then may a quick
+// reviewer's report stand in for the acknowledgement.
+type quietExit struct{ error }
 
 func awaitMessage(terminal, id string, who agent, text string, attempts int, launchReply map[string]any) (int, error) {
 	who.promptHash = textHash(text)
@@ -691,9 +697,9 @@ func awaitMessage(terminal, id string, who agent, text string, attempts int, lau
 		}
 		if reply["state"] != "live" {
 			if ackSeen {
-				return 0, failedDelivery{refuse("%s: the agent exited after its first message was not sent", id)}
+				return 0, refuse("%s: the agent exited after its first message was not sent", id)
 			}
-			return 0, refuse("%s: the agent exited right after launch", id)
+			return 0, quietExit{refuse("%s: the agent exited right after launch", id)}
 		}
 		last = reply
 		ackVal, present := reply["first_message"]
@@ -728,12 +734,12 @@ func awaitMessage(terminal, id string, who agent, text string, attempts int, lau
 		}
 		ack, ok := ackVal.(map[string]any)
 		if !ok {
-			return 0, failedDelivery{refuse("%s: malformed first-message acknowledgement from %s", id, terminal)}
+			return 0, refuse("%s: malformed first-message acknowledgement from %s", id, terminal)
 		}
 		sentValue, hasSent := ack["sent"]
 		sent, boolOK := sentValue.(bool)
 		if !hasSent || !boolOK {
-			return 0, failedDelivery{refuse("%s: malformed first-message acknowledgement from %s", id, terminal)}
+			return 0, refuse("%s: malformed first-message acknowledgement from %s", id, terminal)
 		}
 		ackSeen = true
 		firstSent = sent
@@ -757,30 +763,30 @@ func awaitMessage(terminal, id string, who agent, text string, attempts int, lau
 		}
 	}
 	if !ackSeen {
-		return 0, refuse("%s: no evidence the agent in %s received its first message", id, terminal)
+		return 0, quietExit{refuse("%s: no evidence the agent in %s received its first message", id, terminal)}
 	}
 	if !firstSent && last != nil && who.runsIn(last) && text != "" {
 		if status, _ := last["status"].(map[string]any); status["state"] == "blocked" {
-			return 0, failedDelivery{refuse("%s: the agent in %s waits on a dialog; its first message was not sent", id, terminal)}
+			return 0, refuse("%s: the agent in %s waits on a dialog; its first message was not sent", id, terminal)
 		}
 		retryPID := foregroundPID(last)
 		if retryPID <= 0 {
-			return 0, failedDelivery{refuse("%s: the agent's PID is unknown; not retrying delivery", id)}
+			return 0, refuse("%s: the agent's PID is unknown; not retrying delivery", id)
 		}
 		if stdout, stderr, err := run("hc", "send", "--", terminal, text); err != nil {
-			return 0, failedDelivery{refuse("%s: the agent's first message was not sent: %s", id, reason(stderr, stdout))}
+			return 0, refuse("%s: the agent's first message was not sent: %s", id, reason(stderr, stdout))
 		}
 		who.pid = retryPID
 		if reply, err := hcJSON("get", terminal); err == nil && who.runsIn(reply) {
 			return retryPID, nil
 		}
-		return 0, failedDelivery{refuse("%s: the agent took the first message but is no longer running", id)}
+		return 0, refuse("%s: the agent took the first message but is no longer running", id)
 	}
 	why := ""
 	if lastReason != "" {
 		why = " (" + lastReason + ")"
 	}
-	return 0, failedDelivery{refuse("%s: the agent's first message was not sent%s", id, why)}
+	return 0, refuse("%s: the agent's first message was not sent%s", id, why)
 }
 
 func shellProgram(name string) bool {
@@ -904,7 +910,7 @@ var subcommands = map[string]struct {
 
 func runtimeFamily(exe string) string {
 	switch {
-	case strings.HasPrefix(exe, "python"):
+	case pythonName.MatchString(exe):
 		return "python"
 	case exe == "nodejs":
 		return "node"
@@ -1155,8 +1161,11 @@ func scriptRuntime(name string) bool {
 	case "node", "nodejs", "bun", "deno", "ruby", "perl", "php", "lua":
 		return true
 	}
-	return strings.HasPrefix(name, "python")
+	return pythonName.MatchString(name)
 }
+
+// pythonName is python, python3 or python3.12, not a tool named python-x.
+var pythonName = regexp.MustCompile(`^python(\d+(\.\d+)*)?$`)
 
 // launchedPrompt is the first message an older shp gave a task's terminal,
 // from the terminal's own launch record: its last word, when it names the

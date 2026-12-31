@@ -1,10 +1,13 @@
 package main
 
 import (
+	"errors"
 	"fmt"
+	"io/fs"
 	"os"
 	"path/filepath"
 	"slices"
+	"strings"
 )
 
 // spaceStartCmd starts the Assistant of every space, or of the one named.
@@ -119,6 +122,9 @@ func startCoordinator(name string) error {
 			return err
 		}
 	}
+	if err := settlePendingAssistant(name); err != nil {
+		return err
+	}
 	labelled, legacy, err := coordinatorTerminals(workspace, name)
 	if err != nil {
 		return err
@@ -147,6 +153,12 @@ func startCoordinator(name string) error {
 	if err := writeArgvFile(assistantArgvPath(name), argv); err != nil {
 		return err
 	}
+	// Until the Assistant is labelled and told its task, or known gone, the
+	// pending file stops another start from launching a second one.
+	pending := assistantPendingPath(name)
+	if err := writeText(pending, ""); err != nil {
+		return err
+	}
 	prompt := coordinatorPrompt(name, head, path, r.body)
 	reply, err := herdrApp("tab.new", map[string]any{
 		"name":   "Assistant",
@@ -156,11 +168,21 @@ func startCoordinator(name string) error {
 		"task":   prompt,
 	})
 	terminal, _ := reply["terminal"].(string)
+	if terminal != "" {
+		if err := writeText(pending, terminal); err != nil {
+			return err
+		}
+	}
 	if err != nil {
-		return cleanupTerminal(terminal, err)
+		var failure herdrError
+		if terminal == "" && errors.As(err, &failure) && failure.structured {
+			_ = os.Remove(pending) // herdr-app said what failed: nothing started
+			return err
+		}
+		return failedAssistant(terminal, name, err)
 	}
 	if terminal == "" {
-		return refuse("herdr-app made no Assistant terminal for space %s", name)
+		return refuse("herdr-app made no Assistant terminal for space %s; check workspace %s for a stray Assistant, close it and delete %s", name, workspace, tilde(pending))
 	}
 	if _, err := hc("label", terminal, "herdr.role=coordinator", "herdr.space_name="+name); err != nil {
 		return failedAssistant(terminal, name, err)
@@ -169,8 +191,36 @@ func startCoordinator(name string) error {
 		return failedAssistant(terminal, name, err)
 	}
 
+	if err := os.Remove(pending); err != nil {
+		return wrap(pending, err)
+	}
 	fmt.Printf("space %s: its Assistant is in %s\n", name, terminal)
 	return nil
+}
+
+func assistantPendingPath(name string) string {
+	return filepath.Join(store(), ".assistant-"+name+".pending")
+}
+
+// settlePendingAssistant clears what an earlier start left unresolved once
+// its terminal is confirmed gone, and refuses while it may still run.
+func settlePendingAssistant(name string) error {
+	pending := assistantPendingPath(name)
+	data, err := os.ReadFile(pending)
+	if errors.Is(err, fs.ErrNotExist) {
+		return nil
+	}
+	if err != nil {
+		return wrap(pending, err)
+	}
+	terminal := strings.TrimSpace(string(data))
+	if terminal == "" {
+		return refuse("space %s: an earlier Assistant launch has no known terminal; close any stray Assistant tab, then delete %s", name, tilde(pending))
+	}
+	if err := confirmStopped(terminal); err != nil {
+		return refuse("space %s: an earlier Assistant in %s was not confirmed closed: %v", name, terminal, err)
+	}
+	return os.Remove(pending)
 }
 
 // coordinatorTerminals splits a Herdr space's live Assistants into those
@@ -198,10 +248,14 @@ func coordinatorTerminals(workspace, space string) (labelled, legacy []string, e
 }
 
 func failedAssistant(terminal, name string, delivery error) error {
+	if terminal == "" {
+		return fmt.Errorf("%w; the Assistant's terminal is unknown: check for a stray one, close it and delete %s", delivery, tilde(assistantPendingPath(name)))
+	}
 	if err := stopTerminal(terminal); err != nil {
 		return fmt.Errorf("%w; %v", delivery, err)
 	}
 	_ = os.Remove(assistantArgvPath(name))
+	_ = os.Remove(assistantPendingPath(name))
 	return delivery
 }
 

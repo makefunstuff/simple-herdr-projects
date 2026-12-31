@@ -215,7 +215,7 @@ func TestSingleAndSeparateWorkflows(t *testing.T) {
 	if !hasCall(f.calls("hc.log"), "kill", "t9") {
 		t.Fatalf("retirement did not target the planner")
 	}
-	f.ok("ask", id2, "Which proof?")
+	f.ok("ask", id2, "--launch", builderLaunch, "Which proof?")
 	for _, reply := range []map[string]any{
 		shell("t11", nil),
 		{"state": "live"},

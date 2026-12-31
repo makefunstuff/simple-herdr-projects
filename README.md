@@ -63,14 +63,17 @@ Which argv a role runs: `--agent` on `shp add` wins. For the built-in roles
 file's `agent`. A named custom role's own `agent` comes before the space's
 `worker`. `config.md` is last.
 
-Use a role on its own with `shp add "Title" --role planner`. A role file:
+Use a role on its own with `shp add "Title" --role planner --brief brief.md`,
+where the brief says what to plan and to commit the plan as `docs/plan.md`,
+so the review has something to read. A role file:
 
 ```
 ---
 agent: ["pi", "--model", "<model>"]
 ---
 Read the brief and the repo rules. Write a scoped plan with proof steps.
-Put the plan in the output requested by the task instructions.
+On its own, commit the plan where the brief asks; in a separate workflow,
+the stage prompt names the handoff file.
 ```
  A workflow is
 `~/.herdr/simple/workflows/<name>.md`:
