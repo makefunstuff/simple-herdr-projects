@@ -50,8 +50,7 @@ Read the task file, the space brief, the repo's `AGENTS.md` or `CLAUDE.md`, and 
 ## Examples
 
 - `/reviewer-mode WORK-3` or `/reviewer-mode WORK-3 --commit <sha>`: read task WORK-3, verify its branch and clean worktree, check the named commit equals `HEAD` (else stop), review `git diff <space base>...<pinned>` in its worktree, run its checks, and report blocker/major/minor findings.
-- `/reviewer-mode WORK-3 /tmp/report.md` writes the requested report there; the second positional argument is always the report path, never a commit.
+- `/reviewer-mode WORK-3 /tmp/report.md --commit <sha>`: check the named commit equals `HEAD`, review it, and write the report to `/tmp/report.md` with the `blocker`/`major`/`minor` header; the second positional argument is always the report path, never a commit.
 - `/reviewer-mode` inside the task worktree: resolve WORK-3 from its worktree header and review it.
-- `/reviewer-mode WORK-3 /tmp/report.md`: write the requested report to that path with the `blocker`/`major`/`minor` header (never treat that second argument as a commit).
 - `/reviewer-mode` with no task in the repo root: ask which task to review.
 - `/reviewer-mode` on work you wrote: refuse as self-review and ask for an independent reviewer.

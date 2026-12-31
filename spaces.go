@@ -56,14 +56,23 @@ func spaces() ([]space, error) {
 	return found, nil
 }
 
-// loadSpace reads one space and checks it names its repo and prefix. A folder
-// space has no base; commands that need git call needRepo.
-func loadSpace(name string) (string, header, string, error) {
+// readSpaceFile reads a space's header and body without checking its fields.
+func readSpaceFile(name string) (string, header, string, error) {
 	path := spacePath(name)
 	if !isFile(path) {
 		return "", header{}, "", refuse("there is no space %s", name)
 	}
 	head, body, err := parseFile(path)
+	if err != nil {
+		return "", header{}, "", err
+	}
+	return path, head, body, nil
+}
+
+// loadSpace reads one space and checks it names its repo and prefix. A folder
+// space has no base; commands that need git call needRepo.
+func loadSpace(name string) (string, header, string, error) {
+	path, head, body, err := readSpaceFile(name)
 	if err != nil {
 		return "", header{}, "", err
 	}
@@ -296,36 +305,22 @@ func spaceConfigure(raw []string) error {
 		}
 		defer unlock()
 	}
-	load := func() (string, header, string, error) {
-		if !update {
-			return loadSpace(name)
-		}
-		path := spacePath(name)
-		if !isFile(path) {
-			return "", header{}, "", refuse("there is no space %s", name)
-		}
-		head, body, err := parseFile(path)
-		if err != nil {
-			return "", header{}, "", err
-		}
-		for _, role := range roles {
-			words, given := set[role]
-			if !given {
-				continue
-			}
-			if words == nil {
-				removeField(&head, role)
-				continue
-			}
-			head.set(role, words)
-		}
-		if err := checkSpace(path, head); err != nil {
-			return "", header{}, "", err
-		}
-		return path, head, body, nil
-	}
-	path, head, body, err := load()
+	path, head, body, err := readSpaceFile(name)
 	if err != nil {
+		return err
+	}
+	for _, role := range roles {
+		words, given := set[role]
+		if !given {
+			continue
+		}
+		if words == nil {
+			removeField(&head, role)
+			continue
+		}
+		head.set(role, words)
+	}
+	if err := checkSpace(path, head); err != nil {
 		return err
 	}
 	if expected, ok := a.value("expect-folder"); ok {

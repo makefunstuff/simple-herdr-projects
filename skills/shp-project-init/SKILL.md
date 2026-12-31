@@ -41,7 +41,7 @@ Preserve an existing space `coordinator` setting. If the space has none, identif
 
 - Show the effective choices with `shp space configure <name> --expect-folder <root>` and `shp list --space <name>` (the queue check; it starts nothing).
 - Report the chosen space, implementer and reviewer choices, and that this conversation is now the coordinator. Read the space brief and the repo's `AGENTS.md` or `CLAUDE.md`, then follow `coordinator-mode` behavior from here: plan, delegate and monitor; never edit code, accept or merge independently.
-- Repeated setup is safe: only the chosen role settings on this one space change, the brief and other metadata are preserved, and the global config is untouched.
+- Repeated setup is safe: only the chosen role settings on this one space change, the brief and other metadata are preserved, and existing global settings are untouched; role selections stay local to the space. On a brand-new store, `shp space add` creates `config.md` with the normal defaults as first-use behavior.
 
 ## Examples
 
