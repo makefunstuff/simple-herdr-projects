@@ -145,7 +145,7 @@ func runReview(id string, again, finalHandoff bool, reviewer roleDef, cfg header
 		return cleanupTerminal(terminal, err)
 	}
 	if _, err := awaitMessage(terminal, id, reviewerArgv, prompt, deliveryAttempts, reply); err != nil {
-		if isFile(report) && reviewerExitedAfterDelivery(terminal) {
+		if isFile(report) && reviewerExitedAfterDelivery(terminal, reply) {
 			// A fast reviewer wrote its report and exited; that delivery is confirmed.
 		} else if strings.Contains(err.Error(), "exited right after launch") && !isFile(report) {
 			return refuse("the reviewer in %s ended without writing %s; no round recorded", terminal, report)
@@ -211,25 +211,25 @@ func awaitReport(terminal, report string, argv []string, prompt string) error {
 	return nil
 }
 
-// reviewerExitedAfterDelivery accepts a finished reviewer only when its first
-// message was confirmed delivered.
-func reviewerExitedAfterDelivery(terminal string) bool {
+// reviewerExitedAfterDelivery accepts a fast reviewer that wrote its report
+// and ended: neither the launch reply nor the terminal reports a failed or
+// malformed first message, and the terminal has finished or is back at its
+// original shell.
+func reviewerExitedAfterDelivery(terminal string, launchReply map[string]any) bool {
 	reply, err := hcJSON("get", terminal)
 	if err != nil {
 		return false
 	}
-	if ackVal, present := reply["first_message"]; present {
-		ack, ok := ackVal.(map[string]any)
-		sent, boolOK := ack["sent"].(bool)
-		if !ok || !boolOK || !sent {
-			return false
+	for _, source := range []map[string]any{launchReply, reply} {
+		if ackVal, present := source["first_message"]; present && ackVal != nil {
+			ack, ok := ackVal.(map[string]any)
+			sent, boolOK := ack["sent"].(bool)
+			if !ok || !boolOK || !sent {
+				return false
+			}
 		}
 	}
-	if reply["state"] != "live" {
-		return true
-	}
-	// The reviewer may have exited back to its original shell tab.
-	return bareShell(reply)
+	return reply["state"] == "finished" || bareShell(reply)
 }
 
 // reviewerWait waits once on a reviewer, refusing one that has ended.

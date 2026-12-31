@@ -7,6 +7,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"regexp"
 	"slices"
@@ -881,15 +882,19 @@ func agentForegroundFor(reply map[string]any, argv []string, promptHash, resumed
 	if shellProgram(name) {
 		return false
 	}
-	if program != name {
-		return false
-	}
 	if scriptRuntime(name) {
 		if err := scriptEntry(name, eff); err != nil {
 			return false
 		}
 	}
 	actual, ok := asStrings(front["argv"])
+	// An executable script with an interpreter shebang runs under the
+	// interpreter's name; argv must then name the configured script.
+	viaInterpreter := program != name && scriptRuntime(program) && ok && len(actual) >= 2 &&
+		filepath.Base(actual[0]) == program && sameScript(eff[0], actual[1])
+	if program != name && !viaInterpreter {
+		return false
+	}
 	if !ok || len(actual) == 0 {
 		if resumedSession != "" {
 			status, _ := reply["status"].(map[string]any)
@@ -909,10 +914,8 @@ func agentForegroundFor(reply map[string]any, argv []string, promptHash, resumed
 	restAt := 0
 	if filepath.Base(actual[0]) != name {
 		// An executable script may appear as interpreter + script path.
-		if !scriptRuntime(filepath.Base(actual[0])) || len(actual) < 2 || !sameScript(eff[0], actual[1]) {
-			return false
-		}
-		if len(actual) < len(eff)+1 || !slices.Equal(actual[2:len(eff)+1], eff[1:]) {
+		if !scriptRuntime(filepath.Base(actual[0])) || len(actual) < len(eff)+1 || !sameScript(eff[0], actual[1]) ||
+			!slices.Equal(actual[2:len(eff)+1], eff[1:]) {
 			return false
 		}
 		restAt = len(eff) + 1
@@ -937,8 +940,6 @@ func agentForegroundFor(reply map[string]any, argv []string, promptHash, resumed
 		return true
 	case len(rest) == 1 && legacyOpening != "" && strings.HasPrefix(rest[0], legacyOpening):
 		return true
-	case legacyOpening != "" && !slices.Contains(rest, "--resume") && !looksLikePrompt(rest):
-		return true
 	case len(rest) == 2 && rest[0] == "--resume" && rest[1] != "":
 		if resumedSession != "" {
 			return rest[1] == resumedSession
@@ -954,23 +955,20 @@ func agentForegroundFor(reply map[string]any, argv []string, promptHash, resumed
 	}
 }
 
-func looksLikePrompt(args []string) bool {
-	for _, arg := range args {
-		if strings.HasPrefix(arg, "You ") {
-			return true
-		}
-	}
-	return false
-}
-
+// sameScript reports whether an interpreter's script argument is the
+// configured executable: both resolve to the same file, the configured name
+// looked up on PATH as the launcher would.
 func sameScript(configured, actual string) bool {
-	if filepath.Clean(configured) == filepath.Clean(actual) {
-		return true
+	want, err := exec.LookPath(configured)
+	if err != nil {
+		return false
 	}
-	if !strings.ContainsRune(configured, filepath.Separator) {
-		return filepath.Base(actual) == configured
+	wantInfo, err := os.Stat(want)
+	if err != nil {
+		return false
 	}
-	return false
+	gotInfo, err := os.Stat(actual)
+	return err == nil && os.SameFile(wantInfo, gotInfo)
 }
 
 func scriptRuntime(name string) bool {

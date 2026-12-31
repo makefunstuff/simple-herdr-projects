@@ -351,8 +351,7 @@ func workerContract(t task, launch string) string {
 			"The task file is %s: its header is the state, the Markdown below is the brief.\n"+
 			"Report with: shp status %s --progress <0-100> --step \"<what you are doing>\" --left <e.g. 20m>\n"+
 			"If you need the person, run: shp ask %s \"<your question>\" and wait for the answer here.\n"+
-			"When your work is committed, run: shp review %s. Use the command's \"to fix\" count: fix those findings, commit and review again.\n"+
-			"The review command prints the \"to fix\" count (findings at or above must_fix), stored as blocking in shp show %s --json. Once blocking is 0, run: shp ready %s --summary \"<what the person can now do, with verification evidence and outstanding limitations>\".\n"+
+			"When your work is committed, run: shp review %s. Its \"to fix\" count (findings at or above must_fix, stored as blocking in shp show %s --json) is what to fix; commit and review again until it is 0, then run: shp ready %s --summary \"<what the person can now do, with verification evidence and outstanding limitations>\".\n"+
 			"Review refuses past the rounds limit; then ask the person: only a person passes --again.\n",
 		expand(t.head.text("worktree")), t.head.text("branch"), tilde(t.path),
 		t.id, t.id, t.id, t.id, t.id)

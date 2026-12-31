@@ -561,7 +561,7 @@ func TestWorkerPromptSubstitutesEveryValueOnce(t *testing.T) {
 			"Report with: shp status " + id + " --progress <0-100> --step \"<what you are doing>\" --left <e.g. 20m>",
 			"If you need the person, run: shp ask " + id + " \"<your question>\" and wait for the answer here.",
 			"When your work is committed, run: shp review " + id + ".",
-			"The review command prints the \"to fix\" count (findings at or above must_fix), stored as blocking in shp show " + id + " --json. Once blocking is 0, run: shp ready " + id + " --summary",
+			"Its \"to fix\" count (findings at or above must_fix, stored as blocking in shp show " + id + " --json) is what to fix; commit and review again until it is 0, then run: shp ready " + id + " --summary",
 		} {
 			wantIn(t, prompt, want)
 		}
@@ -1867,5 +1867,157 @@ func TestEmptyFrontmatterKeepsGuide(t *testing.T) {
 	wantIn(t, prompts[0], "Empty frontmatter guide.")
 	if strings.Contains(prompts[0], "---") {
 		t.Errorf("frontmatter leaked into prompt: %s", prompts[0])
+	}
+}
+
+func TestLegacyEqualsResumeSessionRefused(t *testing.T) {
+	f := newFixture(t)
+	f.makeSpace("work")
+	f.writeConfig("---\nworker: [\"claude\"]\n---\n")
+	id := f.addTask("Legacy equals resume")
+	f.setStatus(id, "working")
+	f.worker(id)
+	f.ok("ask", id, "Which check?")
+	f.fact("get.json", map[string]any{"state": "live", "pid": 1,
+		"foreground": map[string]any{"pid": 2, "name": "claude", "argv": []any{"claude", "--resume=other"}}})
+	wantIn(t, f.refused("say", id, "Use tests"), "no confirmed agent")
+	if f.header(id)["status"] != "needs" || len(f.sent("t9")) != 0 {
+		t.Fatal("answer reached an unrelated --resume= session or closed the ask")
+	}
+}
+
+func TestFastReviewerWithFailedLaunchIsNotRecorded(t *testing.T) {
+	for name, terminal := range map[string]map[string]any{
+		"finished":   {"state": "finished"},
+		"empty JSON": {},
+	} {
+		t.Run(name, func(t *testing.T) {
+			f, id, handoff := startPlanned(t)
+			f.ok(handoff...)
+			worktree := f.worktree(id)
+			if err := os.WriteFile(filepath.Join(worktree, "x.txt"), []byte("x\n"), 0o644); err != nil {
+				t.Fatal(err)
+			}
+			f.gitAt(worktree, "add", ".")
+			f.gitAt(worktree, "-c", "user.name=Test", "-c", "user.email=[EMAIL]", "commit", "-qm", "x")
+			if err := os.WriteFile(filepath.Join(f.state, "review.md"), []byte("---\nblocker: 0\nmajor: 0\nminor: 0\n---\n"), 0o644); err != nil {
+				t.Fatal(err)
+			}
+			f.fact("review_launch_unsent", true)
+			f.fact("get.json", terminal)
+			launch := fmt.Sprint(f.header(id)["launch_id"])
+			f.refused("handoff", id, "--stage", "worker", "--launch", launch, "--file", handoff[len(handoff)-1])
+			if got := f.header(id); got["review"] != nil || got["reviewed"] != nil {
+				t.Fatalf("a failed reviewer launch recorded a round: %v", got)
+			}
+		})
+	}
+}
+
+func TestInterpreterShebangScriptAgent(t *testing.T) {
+	f := newFixture(t)
+	f.makeSpace("work")
+	script := filepath.Join(f.bin, "myagent")
+	if err := os.WriteFile(script, []byte("#!/usr/bin/env python3\n"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	f.writeStore("roles/scripted.md", "---\nagent: [\"myagent\", \"--fast\"]\n---\nDo it.\n")
+	id := f.addTask("Scripted agent", "--role", "scripted")
+	under := map[string]any{"state": "live", "pid": 1,
+		"foreground": map[string]any{"pid": 2, "name": "python3", "argv": []any{"python3", script, "--fast"}}}
+	f.fact("get.json", under)
+	f.ok("start", id)
+	f.worker(id)
+	f.ok("ask", id, "Which check?")
+	f.fact("get.json", under)
+	f.ok("say", id, "Use tests")
+
+	other := filepath.Join(f.root, "elsewhere", "myagent")
+	if err := os.MkdirAll(filepath.Dir(other), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(other, []byte("#!/usr/bin/env python3\n"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	f.ok("ask", id, "Again?")
+	f.fact("get.json", map[string]any{"state": "live", "pid": 1,
+		"foreground": map[string]any{"pid": 2, "name": "python3", "argv": []any{"python3", other, "--fast"}}})
+	wantIn(t, f.refused("say", id, "No"), "no confirmed agent")
+}
+
+func TestEmptyPositionalArgvInSettingsStillLaunches(t *testing.T) {
+	f := newFixture(t)
+	f.writeConfig("---\ncoordinator: [\"wrapper\", \"\", \"model\"]\nworker: [\"wrapper\", \"\", \"model\"]\n---\n")
+	f.makeSpace("work")
+	f.ok("space", "start", "work")
+	id := f.addTask("Empty positional")
+	f.ok("start", id)
+	if got := f.header(id); got["status"] != "working" {
+		t.Fatalf("empty positional argv did not start: %v", got)
+	}
+}
+
+func TestNestedWorktreeDirectoryRefused(t *testing.T) {
+	f := newFixture(t)
+	f.makeSpace("work")
+	f.writeStore("roles/builder.md", "Build it.\n")
+	id := f.addTask("Nested", "--role", "builder")
+	f.ok("start", id)
+	worktree := f.worktree(id)
+	if err := os.MkdirAll(filepath.Join(worktree, "docs"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	path := f.taskPath(id)
+	data, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	rel := strings.Replace(worktree, f.home, "~", 1)
+	text := strings.Replace(string(data), "worktree: "+rel, "worktree: "+rel+"/docs", 1)
+	if err := os.WriteFile(path, []byte(text), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	wantIn(t, f.refused("review", id), "not the top of a checkout")
+	wantIn(t, f.refused("ready", id), "not the top of a checkout")
+}
+
+func TestResumeOnlyTypesIntoUnchangedPOSIXShell(t *testing.T) {
+	for name, tc := range map[string]struct{ first, after map[string]any }{
+		"unsupported shell": {
+			first: map[string]any{"state": "live", "pid": 1, "foreground": map[string]any{"pid": 1, "name": "fish"}},
+		},
+		"same PID different shell": {
+			first: map[string]any{"state": "live", "pid": 1, "foreground": map[string]any{"pid": 1, "name": "bash"}},
+			after: map[string]any{"state": "live", "pid": 1, "foreground": map[string]any{"pid": 1, "name": "zsh"}},
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			f := newFixture(t)
+			f.writeConfig(claudeConfig)
+			f.makeSpace("work")
+			id := f.addTask("Shell check")
+			f.setStatus(id, "working")
+			worktree := f.worktree(id)
+			if err := os.MkdirAll(worktree, 0o755); err != nil {
+				t.Fatal(err)
+			}
+			f.transcript(worktree, "s-worker", "You are the worker for task "+id+" in space work.", time.Hour)
+			labelled := map[string]any{"address": "t6", "labels": map[string]any{"herdr.role": "worker", "herdr.task": id}}
+			for k, v := range tc.first {
+				labelled[k] = v
+			}
+			f.fact("ls.json", map[string]any{"terminals": []any{labelled}})
+			f.fact("get.json", tc.first)
+			if tc.after != nil {
+				f.fact("get_after_keys.json", tc.after)
+			}
+			got := f.shp("", "resume")
+			if got.code == 0 {
+				t.Fatalf("resume typed into a changed or unsupported shell: %+v", got)
+			}
+			if len(f.sent("t6")) != 0 {
+				t.Errorf("command typed: %q", f.sent("t6"))
+			}
+		})
 	}
 }

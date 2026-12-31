@@ -95,6 +95,11 @@ func fakeHC(state string, args []string) int {
 				reply = late
 			}
 		}
+		if exists(filepath.Join(state, "keyed")) {
+			if late := fact(state, "get_after_keys.json"); late != nil {
+				reply = late
+			}
+		}
 		if reply == nil {
 			reply = fakeTerminal(state, args[len(args)-1])
 		}
@@ -125,6 +130,9 @@ func fakeHC(state string, args []string) int {
 			}
 		}
 		printJSON(map[string]any{"terminals": terminals})
+	case "keys":
+		_ = os.WriteFile(filepath.Join(state, "keyed"), nil, 0o644)
+		fmt.Println("{}")
 	case "label":
 		if exists(filepath.Join(state, "label_fails")) {
 			fmt.Fprintln(os.Stderr, "no such terminal")

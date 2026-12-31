@@ -33,7 +33,11 @@ func fakeReviewer(state, payload string) int {
 	if !exists(filepath.Join(state, "review_late")) {
 		writeReport(state)
 	}
-	printJSON(map[string]any{"space": args["space"], "tab": "tb-review", "terminal": "t10"})
+	reply := map[string]any{"space": args["space"], "tab": "tb-review", "terminal": "t10"}
+	if exists(filepath.Join(state, "review_launch_unsent")) {
+		reply["first_message"] = map[string]any{"sent": false, "reason": "timeout"}
+	}
+	printJSON(reply)
 	return 0
 }
 

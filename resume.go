@@ -305,6 +305,22 @@ func bareShell(reply map[string]any) bool {
 	return shellProgram(name) && pid > 0 && shellPID == termPID && shellPID > 0
 }
 
+// shellIdentity is the name and PID of the program in a terminal's front.
+func shellIdentity(reply map[string]any) (string, int) {
+	front, _ := reply["foreground"].(map[string]any)
+	name, _ := front["name"].(string)
+	return name, foregroundPID(reply)
+}
+
+// posixShell reports a shell that reads shellLine's quoting as argv.
+func posixShell(name string) bool {
+	switch filepath.Base(name) {
+	case "bash", "sh", "dash", "zsh", "ksh", "ash", "mksh", "yash":
+		return true
+	}
+	return false
+}
+
 // foreground is the program running in a terminal's shell, empty only when
 // the shell itself is in front.
 func foreground(reply map[string]any) string {
@@ -403,10 +419,10 @@ func resume(tab agentTab, session string) error {
 	if err != nil {
 		return refuse("could not check %s before resuming: %v", tab.terminal, err)
 	}
-	if !bareShell(beforeResume) {
-		return refuse("%s is not a bare shell; not resuming into it", tab.terminal)
+	shell, shellPID := shellIdentity(beforeResume)
+	if !bareShell(beforeResume) || !posixShell(shell) {
+		return refuse("%s is not a bare POSIX shell; not resuming into it", tab.terminal)
 	}
-	shellPID, _ := beforeResume["pid"].(float64)
 	// A half-typed line would prefix the command, so clear it first.
 	if _, err := hc("keys", tab.terminal, "ctrl+e", "ctrl+u"); err != nil {
 		return err
@@ -415,8 +431,8 @@ func resume(tab agentTab, session string) error {
 	if err != nil {
 		return refuse("could not recheck %s before resuming: %v", tab.terminal, err)
 	}
-	againPID, _ := again["pid"].(float64)
-	if !bareShell(again) || againPID != shellPID {
+	againShell, againPID := shellIdentity(again)
+	if !bareShell(again) || againShell != shell || againPID != shellPID {
 		return refuse("%s changed before the resume command; not typing into it", tab.terminal)
 	}
 	startedBare := true

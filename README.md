@@ -55,8 +55,13 @@ optional `agent: ["argv", ...]` frontmatter. Built-ins are `worker`,
 `{{id}}`, `{{space}}`, `{{worktree}}`, `{{branch}}` and `{{task}}` are filled
 in task prompts. Assistant prompts instead use `{{space}}`, `{{folder}}`
 and `{{file}}`. shp always adds the task/space identity, lifecycle and review-gate
-instructions, so a custom prompt never drops them. `--agent` on `shp add`
-wins over a role's agent; a role's agent wins over `config.md`.
+instructions, so a custom prompt never drops them.
+
+Which argv a role runs: `--agent` on `shp add` wins. For the built-in roles
+(worker, reviewer, assistant) the space's own setting (`shp space configure
+--worker`, `--reviewer`, `--coordinator`) comes next, then the global role
+file's `agent`. A named custom role's own `agent` comes before the space's
+`worker`. `config.md` is last.
 
 Use a role on its own with `shp add "Title" --role planner`. A role file:
 
@@ -105,14 +110,26 @@ show `role`, `workflow`, `stage` and the current `launch_id`. Use the exact
 handoff command from the active prompt; a replacement session has a new ID.
 
 If a handoff fails before transfer, fix the reported cause and repeat it with
-the same output. If delivery was interrupted, check `shp show <id>` and close
-any failed successor tab. If the recorded owner is still running, repeat the
-handoff from that tab. If the recorded owner is gone, set the task to `todo`
-and run `shp start <id>` to restart its saved stage with its saved input. The
-argv shp resolves from a role or config is kept in a private file, not the
-task header, so `show` and `list` never print it. An explicit `--agent` argv is
-part of the task header and is visible: never put credentials in `--agent`. `shp say` sends an answer only to a confirmed
-running agent; if the terminal is a bare shell, run `shp resume` for a Claude agent; for another agent, close that tab, set the task to `todo`, clear `pending_launch`, `uncertain`, `orphan` and `orphan_workspace`, and run `shp start <id>`. After
+the same output. If a successor's launch was interrupted, the task records
+`successor` (a tab address, or `pending`) and possibly `successor_uncertain`;
+handoffs and restarts refuse until you check Herdr, close that successor tab,
+and remove both lines from the task file. Then, if the recorded owner is still
+running, repeat the handoff from that tab; if it is gone, set the task to
+`todo` and run `shp start <id>` to restart its saved stage with its saved
+input.
+
+An interrupted first launch records different markers: `pending_launch`,
+`uncertain`, `orphan` and `orphan_workspace`. `start`, `say`, `resume`,
+handoff, review and ready refuse while any is set. Close the launch's
+workspace or tab in Herdr, remove those lines, set the task to `todo` and run
+`shp start <id>`.
+
+The argv shp resolves from a role, space or config is kept in a private file,
+not the task header, so `show` and `list` never print it. An explicit
+`--agent` argv is part of the task header and is visible: never put
+credentials in `--agent`. `shp say` sends an answer only to a confirmed
+running agent; if the terminal is a bare shell, run `shp resume` for a Claude
+agent, or for another agent restart the task as above. After
 the first independent verdict, use `shp review` for fixes rather than handing
 off again. If the first final review hits the round limit, only the person may
 repeat the final handoff command with `--again`.
@@ -121,8 +138,8 @@ To identify the guide, check `~/.herdr/simple/roles/<name>.md` first, then
 `~/.config/herdr-core/templates/<name>.md`. If neither is present, a built-in
 uses the embedded guide. Move overrides aside to try a shipped guide without
 losing any edits. Single mode uses the first step's agent unless overridden
-with `--agent`; separate mode takes argv from each role or the worker config
-and rejects `--agent`. An Assistant takes its space's `coordinator` override first, then `roles/assistant.md`, then `config.md`'s coordinator. A running agent is resumed or answered with the argv it
+with `--agent`; separate mode takes argv from each role and rejects `--agent`.
+A running agent is resumed or answered with the argv it
 was launched with, even if its role file changes later; edits apply on the next
 launch. Old shipped worker guides can stay in `~/.config/herdr-core/templates`;
 their lifecycle lines are skipped in newer prompts, while your own additions

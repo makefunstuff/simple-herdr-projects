@@ -150,6 +150,13 @@ func verifyWorktree(spaceHead header, t task) error {
 	if repo == where {
 		return refuse("%s: its worktree is the repo itself", t.id)
 	}
+	top, err := git("-C", worktree, "rev-parse", "--show-toplevel")
+	if err != nil {
+		return err
+	}
+	if top, err := resolveDir(strings.TrimSpace(top)); err != nil || top != where {
+		return refuse("%s is not the top of a checkout", tilde(worktree))
+	}
 	current, err := git("-C", worktree, "rev-parse", "--abbrev-ref", "HEAD")
 	if err != nil {
 		return err
