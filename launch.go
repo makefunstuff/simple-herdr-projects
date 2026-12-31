@@ -62,7 +62,11 @@ func currentTerminal(id string) (string, error) {
 		if stage == "" {
 			return "", nil
 		}
-		found, err := liveTerminals("herdr.task="+id, "herdr.stage="+stage)
+		labels := []string{"herdr.task=" + id, "herdr.stage=" + stage}
+		if launch := t.head.text("launch_id"); launch != "" {
+			labels = append(labels, "herdr.launch="+launch)
+		}
+		found, err := liveTerminals(labels...)
 		if err != nil {
 			return "", err
 		}
@@ -243,6 +247,17 @@ func start(id string, queued bool) (task, error) {
 	if live != "" {
 		return task{}, refuse("%s already has a live worker (%s); say to it, or kill it first", id, live)
 	}
+	if separate, err := taskSeparate(t); err != nil {
+		return task{}, err
+	} else if separate && t.head.text("stage") != "" {
+		matches, err := liveTerminals("herdr.task="+id, "herdr.stage="+t.head.text("stage"))
+		if err != nil {
+			return task{}, err
+		}
+		if len(matches) > 0 {
+			return task{}, refuse("%s: close existing stage terminal(s) %s before restarting", id, strings.Join(matches, ", "))
+		}
+	}
 	_, spaceHead, _, err := loadSpace(t.space)
 	if err != nil {
 		return task{}, err
@@ -404,6 +419,11 @@ func launch(spaceHead header, t task) (string, error) {
 	}
 	if err := makeWorktree(spaceHead, t); err != nil {
 		return "", err
+	}
+	if previous := t.head.text("previous_stage"); separate && previous != "" {
+		if err := stopStage(t.id, previous, t.head.text("previous_launch")); err != nil {
+			return "", err
+		}
 	}
 	if t.head.text("workspace") != "" {
 		killTerminals(t.id)

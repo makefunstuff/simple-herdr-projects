@@ -112,12 +112,18 @@ func fakeHC(state string, args []string) int {
 			all, _ := listed.(map[string]any)["terminals"].([]any)
 			for _, item := range all {
 				terminal, _ := item.(map[string]any)
-				if matchesLabels(terminal, wanted) {
+				address, _ := terminal["address"].(string)
+				if matchesLabels(terminal, wanted) && !exists(filepath.Join(state, "killed-"+address)) {
 					terminals = append(terminals, terminal)
 				}
 			}
 		}
 		printJSON(map[string]any{"terminals": terminals})
+	case "kill":
+		if exists(filepath.Join(state, "track_kills")) {
+			_ = os.WriteFile(filepath.Join(state, "killed-"+args[1]), nil, 0o644)
+		}
+		fmt.Println("{}")
 	case "send":
 		if exists(filepath.Join(state, "send_fails")) {
 			fmt.Fprintln(os.Stderr, `{"error": {"kind": "blocked", "message": "blocked"}}`)

@@ -89,6 +89,8 @@ the same output. If delivery was interrupted and the new tab has no prompt,
 close that tab, set the task to `todo` and run `shp start <id>` to restart
 the saved stage with its input. A failed review can be retried; after the
 first verdict, use `shp review` for fixes rather than handing off again.
+If the first final review hits the round limit, only the person may repeat
+the final handoff command with `--again`.
 
 To identify the guide, check `~/.herdr/simple/roles/<name>.md` first, then
 `~/.config/herdr-core/templates/<name>.md`. If neither is present, a built-in

@@ -389,8 +389,8 @@ options:
   --status {todo,queued}
   --parent PARENT
   --after AFTER
-  --agent AGENT         argv JSON, e.g. ["claude"]; empty runs the config
-                        worker. Wins over a role's agent; not allowed with a
+  --agent AGENT         argv JSON, e.g. ["claude"]; [] is the same as omitted.
+                        Wins over a role's agent; not allowed with a
                         separate workflow.
   --role ROLE           a role from ~/.herdr/simple/roles/<ROLE>.md, or
                         the built-in worker
@@ -534,7 +534,7 @@ options:
   --dry-run   print the report; write nothing
 `
 
-const handoffHelp = `usage: shp handoff [-h] --stage STAGE --launch LAUNCH --file FILE id
+const handoffHelp = `usage: shp handoff [-h] [--again] --stage STAGE --launch LAUNCH --file FILE id
 
 Hands a separate-workflow step's output to the next agent: shp keeps the
 file beside the task and launches the next step, or the usual review when
@@ -547,6 +547,7 @@ options:
   -h, --help  show this help message and exit
   --stage STAGE the current stage, as shp show reports it
   --launch LAUNCH the launch id from the step's prompt
+  --again    a person's authorization for the final review past the limit
   --file FILE the step's output
 `
 

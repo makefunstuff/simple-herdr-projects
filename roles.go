@@ -1,6 +1,7 @@
 package main
 
 import (
+	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -48,8 +49,6 @@ func embeddedGuide(name string) string {
 	return ""
 }
 
-func isBuiltinRole(name string) bool { return embeddedGuide(name) != "" }
-
 // role is a resolved role: its prompt body (frontmatter stripped) and the
 // agent argv its file asked for, or nil.
 type roleDef struct {
@@ -86,21 +85,25 @@ func loadRole(name string, explicit bool) (roleDef, error) {
 			}
 			return roleDef{name: name, body: body, agent: agent, from: tilde(path)}, nil
 		} else if !strings.HasPrefix(strings.TrimSpace(text), "---") {
-			if err := checkArgv(name, nil); err != nil {
-				return roleDef{}, err
-			}
 			if strings.TrimSpace(text) == "" {
 				return roleDef{}, refuse("%s: role %s has no prompt", tilde(path), name)
 			}
 			return roleDef{name: name, body: text, from: tilde(path)}, nil
 		}
-		return roleDef{}, refuse("%s: %v", tilde(path), perr)
+		return roleDef{}, perr
 	}
-	// hc's template folder, the lookup guides have always used.
-	if path := filepath.Join(homeDir(), ".config", "herdr-core", "templates", name+".md"); isFile(path) {
-		if body := stripFrontmatter(readTextOrEmpty(path)); strings.TrimSpace(body) != "" {
+	// hc metadata describes its own launcher, not shp's argv.
+	path := filepath.Join(homeDir(), ".config", "herdr-core", "templates", name+".md")
+	if text, err := readText(path); err == nil {
+		body := stripFrontmatter(text)
+		if strings.TrimSpace(body) != "" && !(body == text && strings.HasPrefix(text, "---\n")) {
 			return roleDef{name: name, body: body, from: tilde(path)}, nil
 		}
+		if explicit {
+			return roleDef{}, refuse("%s: empty guide or malformed frontmatter", tilde(path))
+		}
+	} else if explicit && !errors.Is(err, os.ErrNotExist) {
+		return roleDef{}, err
 	}
 	if embedded := embeddedGuide(name); embedded != "" {
 		return roleDef{name: name, body: embedded, from: "embedded"}, nil
@@ -109,11 +112,6 @@ func loadRole(name string, explicit bool) (roleDef, error) {
 		return roleDef{}, refuse("no such role %q: create %s with the prompt, or use worker, reviewer or assistant", name, tilde(rolePath(name)))
 	}
 	return roleDef{}, refuse("no such role %q", name)
-}
-
-func readTextOrEmpty(path string) string {
-	text, _ := readText(path)
-	return text
 }
 
 func stripFrontmatter(text string) string {
@@ -191,6 +189,22 @@ func loadWorkflow(name string) (workflow, error) {
 	if head.has("mode") {
 		mode = head.text("mode")
 	}
+	wf, err := validateWorkflow(path, name, mode, steps)
+	if err != nil {
+		return workflow{}, err
+	}
+	for _, step := range wf.steps {
+		if _, err := loadRole(step, true); err != nil {
+			return workflow{}, wrap(path, err)
+		}
+	}
+	return wf, nil
+}
+
+func validateWorkflow(path, name, mode string, steps []string) (workflow, error) {
+	if len(steps) == 0 {
+		return workflow{}, refuse("%s: workflow has no steps", tilde(path))
+	}
 	if mode != "single" && mode != "separate" {
 		return workflow{}, refuse("%s: mode is single or separate", tilde(path))
 	}
@@ -211,9 +225,6 @@ func loadWorkflow(name string) (workflow, error) {
 		}
 		if step == "reviewer" && mode == "single" {
 			return workflow{}, refuse("%s: reviewer is the independent final review, not a single-worker step", tilde(path))
-		}
-		if _, err := loadRole(step, true); err != nil {
-			return workflow{}, refuse("%s: %v", tilde(path), err)
 		}
 	}
 	return workflow{name: name, steps: steps, mode: mode}, nil
@@ -255,10 +266,16 @@ func stepPrompt(t task, r roleDef, previous string, final bool, launchID string,
 	}
 	output := tilde(filepath.Join(filepath.Dir(t.path), t.id+".output-"+step+".md"))
 	head += fmt.Sprintf("Work only in %s on branch %s. Read %s and the repo rules. Do not start other agents.\n"+
-		"Report progress with shp status %s --step TEXT. If blocked, use shp ask %s QUESTION and wait.\n"+
-		"Write your handoff outside the checkout to %s, then run: shp handoff %s --stage %s --launch %s --file %s\n",
-		expand(t.head.text("worktree")), t.head.text("branch"), tilde(t.path), t.id, t.id, output, t.id, step, launchID, output)
-	if final {
+		"Report progress with shp status %s --step TEXT. If blocked, use shp ask %s QUESTION and wait.\n",
+		expand(t.head.text("worktree")), t.head.text("branch"), tilde(t.path), t.id, t.id)
+	if t.head.text("reviewed") != "1" {
+		head += fmt.Sprintf("Write your handoff outside the checkout to %s, then run: shp handoff %s --stage %s --launch %s --file %s\n", output, t.id, step, launchID, output)
+	}
+	if final && t.head.text("reviewed") == "1" {
+		round, _ := t.head.number("review")
+		report := filepath.Join(filepath.Dir(t.path), fmt.Sprintf("%s.review-%d.md", t.id, round))
+		head += fmt.Sprintf("The final handoff is already recorded. Read %s. Fix blocking findings, commit and run shp review %s, not another handoff. Only the person authorizes extra rounds. After a clean round on your commit, run shp ready %s --summary SUMMARY.\n", tilde(report), t.id, t.id)
+	} else if final {
 		head += fmt.Sprintf("Verify and commit before handing off. The handoff runs the independent review. Read the report, fix blocking findings, commit and run shp review %s. Only the person can authorize extra rounds. After a clean round, run shp ready %s --summary SUMMARY with evidence.\n", t.id, t.id)
 	} else {
 		head += "After a successful handoff, stop: do not edit files again.\n"
@@ -273,28 +290,8 @@ func stepPrompt(t task, r roleDef, previous string, final bool, launchID string,
 // workflowForTask returns a task's workflow from its stored snapshot when
 // present, so editing the file does not change a running task.
 func workflowForTask(t task) (workflow, error) {
-	if steps := t.head.words("workflow_steps"); len(steps) > 0 {
-		mode := t.head.text("workflow_mode")
-		if mode != "single" && mode != "separate" {
-			return workflow{}, refuse("%s: workflow_mode is %q, not single or separate", tilde(t.path), mode)
-		}
-		seen := map[string]bool{}
-		for i, step := range steps {
-			if err := validName("role", step); err != nil {
-				return workflow{}, refuse("%s: %v", tilde(t.path), err)
-			}
-			if seen[step] {
-				return workflow{}, refuse("%s: workflow step %q appears twice", tilde(t.path), step)
-			}
-			seen[step] = true
-			if step == "reviewer" && (i != len(steps)-1 || len(steps) == 1) {
-				return workflow{}, refuse("%s: reviewer is only a final independent review after a working step", tilde(t.path))
-			}
-			if step == "assistant" || step == "coordinator" {
-				return workflow{}, refuse("%s: assistant is a space role, not a task step", tilde(t.path))
-			}
-		}
-		return workflow{name: t.head.text("workflow"), steps: steps, mode: mode}, nil
+	if t.head.has("workflow_steps") || t.head.has("workflow_mode") {
+		return validateWorkflow(t.path, t.head.text("workflow"), t.head.text("workflow_mode"), t.head.words("workflow_steps"))
 	}
 	return loadWorkflow(t.head.text("workflow"))
 }
@@ -311,7 +308,7 @@ func lastWorkingStep(wf workflow) string {
 // unique token and launches the next step, or the usual review when no step
 // is left. A wrong or repeated stage refuses.
 func handoffCmd(raw []string) error {
-	a, err := parseArgs(raw, []string{"file", "stage", "launch"}, nil)
+	a, err := parseArgs(raw, []string{"file", "stage", "launch"}, []string{"again"})
 	if err != nil {
 		return err
 	}
@@ -388,6 +385,9 @@ func handoffCmd(raw []string) error {
 			return refuse("%s: retire the previous stage before handing off", t.id)
 		}
 	}
+	if a.bools["again"] && wantStage != lastWorkingStep(wf) {
+		return refuse("--again is for a person's authorization of the final review")
+	}
 	if t.head.text("reviewed") == "1" {
 		return refuse("%s already completed its final handoff; use shp review for fixes", t.id)
 	}
@@ -415,7 +415,7 @@ func handoffCmd(raw []string) error {
 	}
 	fmt.Printf("%s: %s handed off; starting the next step\n", t.id, wantStage)
 	unlock()
-	if err := advance(t.id, wf, index, token); err != nil {
+	if err := advance(t.id, wf, index, token, a.bools["again"]); err != nil {
 		// Only the owning attempt clears its claim.
 		_, _ = update(t.id, func(cur *task) error {
 			if cur.head.text("handoff_claim") == wantStage+"@"+token {
@@ -430,7 +430,7 @@ func handoffCmd(raw []string) error {
 
 // advance launches the step after index, or the usual review when the
 // workflow is finished. Only the attempt holding the claim may advance.
-func advance(id string, wf workflow, index int, token string) error {
+func advance(id string, wf workflow, index int, token string, again bool) error {
 	claim := wf.steps[index] + "@" + token
 	cur, err := loadTask(id)
 	if err != nil {
@@ -440,7 +440,7 @@ func advance(id string, wf workflow, index int, token string) error {
 		return refuse("%s: the handoff claim for %q is no longer held; the advance was refused", id, wf.steps[index])
 	}
 	if index+1 >= len(wf.steps) || wf.steps[index+1] == "reviewer" {
-		return runReview(id, false, claim)
+		return runReview(id, again, claim)
 	}
 	return launchNext(id, wf, index+1, token)
 }
@@ -466,6 +466,9 @@ func launchNext(id string, wf workflow, index int, token string) error {
 		return err
 	}
 	argv := roleAgent(step, r, nil, cfg)
+	if err := checkArgv(step, argv); err != nil {
+		return err
+	}
 	var previous string
 	if name := t.head.text("handoff"); name != "" {
 		want := fmt.Sprintf("%s.handoff-%s.md", t.id, wf.steps[index-1])
@@ -600,7 +603,7 @@ func awaitStageAgent(terminal, agent string) error {
 			break
 		}
 		status, _ := reply["status"].(map[string]any)
-		if program := foreground(reply); program != "" && (program == agent || status["app"] == agent || agent == "claude" && status["app"] == "claude-code") {
+		if program := foreground(reply); status["state"] != "blocked" && program != "" && (program == agent || status["app"] == agent || agent == "claude" && status["app"] == "claude-code") {
 			return nil
 		}
 		time.Sleep(time.Second)
@@ -635,7 +638,7 @@ func retireCmd(raw []string) error {
 		return usage("retire takes a task id, predecessor stage and current launch id")
 	}
 	id, stage, launch := raw[0], raw[1], raw[2]
-	unlock, err := taskOperation(id)
+	unlock, err := lockTaskOperation(id, true)
 	if err != nil {
 		return err
 	}

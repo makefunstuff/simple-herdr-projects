@@ -120,6 +120,10 @@ func lock() (func(), error) {
 // taskOperation excludes launches, handoffs and verdict recording without
 // holding the store lock across terminal calls. A dead caller releases it.
 func taskOperation(id string) (func(), error) {
+	return lockTaskOperation(id, false)
+}
+
+func lockTaskOperation(id string, wait bool) (func(), error) {
 	if !taskID.MatchString(id) {
 		return nil, refuse("%s is not a task id", id)
 	}
@@ -128,7 +132,11 @@ func taskOperation(id string) (func(), error) {
 	if err != nil {
 		return nil, wrap(path, err)
 	}
-	if err := syscall.Flock(int(file.Fd()), syscall.LOCK_EX|syscall.LOCK_NB); err != nil {
+	flags := syscall.LOCK_EX
+	if !wait {
+		flags |= syscall.LOCK_NB
+	}
+	if err := syscall.Flock(int(file.Fd()), flags); err != nil {
 		file.Close()
 		if errors.Is(err, syscall.EWOULDBLOCK) {
 			return nil, refuse("%s has a launch, handoff or review operation in progress", id)
@@ -353,7 +361,7 @@ func config() (header, error) {
 		cfg.set(f.key, f.value)
 	}
 	for _, role := range []string{"coordinator", "worker", "reviewer"} {
-		if words, ok := asStrings(cfg.val(role)); !ok || len(words) == 0 {
+		if words, ok := asStrings(cfg.val(role)); !ok || checkArgv(role, words) != nil {
 			return cfg, refuse("%s: %s is an argv list", tilde(path), role)
 		}
 	}

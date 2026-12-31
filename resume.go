@@ -135,9 +135,14 @@ func agentTabs() (tabs []agentTab, failed bool, err error) {
 		if err != nil {
 			return nil, false, err
 		}
+		if len(alive) == 0 {
+			continue
+		}
 		r, err := loadRole("assistant", false)
 		if err != nil {
-			return nil, false, err
+			fmt.Printf("space %s's Assistant: could not: %v\n", s.name, err)
+			failed = true
+			continue
 		}
 		argv := roleAgent("assistant", r, s.head.words("coordinator"), cfg)
 		for _, terminal := range alive {
@@ -165,10 +170,15 @@ func agentTabs() (tabs []agentTab, failed bool, err error) {
 		opening := "You are the worker for task " + t.id + " "
 		separate, err := taskSeparate(t)
 		if err != nil {
-			return nil, false, err
+			fmt.Printf("%s: could not: %v\n", t.id, err)
+			failed = true
+			continue
 		}
 		if separate && t.head.text("stage") != "" {
 			labels = []string{"herdr.stage=" + t.head.text("stage"), "herdr.task=" + t.id}
+			if launch := t.head.text("launch_id"); launch != "" {
+				labels = append(labels, "herdr.launch="+launch)
+			}
 			if t.head.text("stage") != "worker" {
 				opening = "You are the " + t.head.text("stage") + " for task " + t.id + " "
 			}
@@ -184,7 +194,9 @@ func agentTabs() (tabs []agentTab, failed bool, err error) {
 		}
 		r, err := taskRole(t)
 		if err != nil {
-			return nil, false, err
+			fmt.Printf("%s: could not: %v\n", t.id, err)
+			failed = true
+			continue
 		}
 		argv := roleAgent(r.name, r, t.head.words("agent"), cfg)
 		message := fmt.Sprintf("%s Check task %s with shp show %s and re-run what was in flight.", restarted, t.id, t.id)

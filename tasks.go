@@ -542,6 +542,11 @@ func sayCmd(raw []string) error {
 		return usage("say takes a task id and a message")
 	}
 	id, text := a.words[0], a.words[1]
+	operation, err := taskOperation(id)
+	if err != nil {
+		return err
+	}
+	defer operation()
 	t, err := loadTask(id)
 	if err != nil {
 		return err

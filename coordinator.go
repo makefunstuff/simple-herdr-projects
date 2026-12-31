@@ -4,7 +4,6 @@ import (
 	"fmt"
 	"os"
 	"slices"
-	"strings"
 )
 
 // spaceStartCmd starts the Assistant of every space, or of the one named.
@@ -43,21 +42,12 @@ func spaceStartCmd(raw []string) error {
 	return nil
 }
 
-// coordinatorPrompt is the first message a space's Assistant gets. A guide
-// without placeholders is hc's own assistant template; the space's details
-// are appended for it.
-func coordinatorPrompt(name string, head header, path string) string {
-	body := coordinatorGuide
-	if r, err := loadRole("assistant", false); err == nil && r.from != "embedded" {
-		body = r.body
-	}
+// coordinatorPrompt is the first message a space's Assistant gets.
+func coordinatorPrompt(name string, head header, path, body string) string {
 	folder := expand(head.text("folder"))
 	prompt := fmt.Sprintf("You are the Assistant for the space %s, working in %s.\n", name, tilde(folder)) +
 		"Read the space file " + tilde(path) + ": its body is the space's brief.\n" +
 		"You never write or edit code, and you never decide acceptance: only the person accepts, marks done, merges or removes a worktree.\n\n" + body
-	if !strings.Contains(body, "{{") {
-		prompt += fmt.Sprintf("\nYour space is %s at %s; its file is %s.\n", name, tilde(folder), tilde(path))
-	}
 	return fillGuide(prompt, "{{space}}", name, "{{folder}}", tilde(folder), "{{file}}", tilde(path))
 }
 
@@ -66,6 +56,18 @@ func coordinatorPrompt(name string, head header, path string) string {
 func startCoordinator(name string) error {
 	path, head, _, err := loadSpace(name)
 	if err != nil {
+		return err
+	}
+	r, err := loadRole("assistant", false)
+	if err != nil {
+		return err
+	}
+	cfg, err := config()
+	if err != nil {
+		return err
+	}
+	argv := roleAgent("assistant", r, head.words("coordinator"), cfg)
+	if err := checkArgv("assistant", argv); err != nil {
 		return err
 	}
 	folder := expand(head.text("folder"))
@@ -99,19 +101,7 @@ func startCoordinator(name string) error {
 		fmt.Printf("space %s: its Assistant is already live in %s\n", name, alive[0])
 		return nil
 	}
-	argv := head.words("coordinator")
-	if len(argv) == 0 {
-		cfg, err := config()
-		if err != nil {
-			return err
-		}
-		if r, err := loadRole("assistant", false); err == nil && len(r.agent) > 0 {
-			argv = r.agent
-		} else {
-			argv = cfg.words("coordinator")
-		}
-	}
-	prompt := coordinatorPrompt(name, head, path)
+	prompt := coordinatorPrompt(name, head, path, r.body)
 	reply, err := herdrApp("tab.new", map[string]any{
 		"name":   "Assistant",
 		"space":  workspace,

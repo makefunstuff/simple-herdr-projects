@@ -151,7 +151,20 @@ func TestSingleAndSeparateWorkflows(t *testing.T) {
 			t.Errorf("builder did not receive %q: %s", want, delivered)
 		}
 	}
+	f.fact("ls.json", map[string]any{"terminals": []any{
+		map[string]any{"address": "t9", "state": "live", "labels": map[string]string{"herdr.task": id2, "herdr.stage": "planner", "herdr.launch": plannerLaunch}},
+		map[string]any{"address": "t11", "state": "live", "labels": map[string]string{"herdr.task": id2, "herdr.stage": "builder", "herdr.launch": builderLaunch}},
+	}})
+	f.fact("track_kills", true)
 	f.ok("retire", id2, "planner", builderLaunch)
+	if !hasCall(f.calls("hc.log"), "kill", "t9") || hasCall(f.calls("hc.log"), "kill", "t11") {
+		t.Fatalf("retirement did not target the planner")
+	}
+	f.ok("ask", id2, "Which proof?")
+	f.ok("say", id2, "Use the checks")
+	if !hasCall(f.calls("hc.log"), "send", "--", "t11", "Use the checks") {
+		t.Error("answer did not reach the current launch")
+	}
 	if got := f.refused("ready", id2); !strings.Contains(got, "finish the steps") {
 		t.Errorf("ready before review: %s", got)
 	}
@@ -164,8 +177,13 @@ func TestSingleAndSeparateWorkflows(t *testing.T) {
 	os.WriteFile(filepath.Join(f.state, "review.md"), []byte("---\nblocker: 0\nmajor: 0\nminor: 0\n---\nClean.\n"), 0o644)
 	build := filepath.Join(f.state, "build.md")
 	os.WriteFile(build, []byte("built it\n"), 0o644)
-	f.ok("handoff", id2, "--stage", "builder", "--launch", fmt.Sprint(f.header(id2)["launch_id"]), "--file", build)
-	if got := f.header(id2); got["review"] == nil {
+	f.writeConfig("---\nrounds: 0\n---\n")
+	final := []string{"handoff", id2, "--stage", "builder", "--launch", builderLaunch, "--file", build}
+	if got := f.refused(final...); !strings.Contains(got, "limit") {
+		t.Errorf("final handoff without authorization: %s", got)
+	}
+	f.ok(append(final, "--again")...)
+	if got := f.header(id2); got["review"] != float64(1) {
 		t.Errorf("final handoff did not run review: %v", got)
 	}
 	if got := f.refused("handoff", id2, "--stage", "builder", "--launch", builderLaunch, "--file", build); !strings.Contains(got, "already completed") {
@@ -185,7 +203,7 @@ func TestTaskOperationExcludesReviewAndReady(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer unlock()
-	for _, cmd := range [][]string{{"review", id, "--again"}, {"reviewed", id, "--report", "unused"}, {"ready", id}} {
+	for _, cmd := range [][]string{{"review", id, "--again"}, {"reviewed", id, "--report", "unused"}, {"ready", id}, {"say", id, "not during transfer"}} {
 		if got := f.refused(cmd...); !strings.Contains(got, "operation in progress") {
 			t.Errorf("%v: %s", cmd, got)
 		}

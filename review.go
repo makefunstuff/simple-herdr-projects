@@ -15,7 +15,7 @@ import (
 var levels = []string{"blocker", "major", "minor"}
 
 // reviewPrompt is the first message a reviewer gets.
-func reviewPrompt(t task, spaceHead header, head, report string) string {
+func reviewPrompt(t task, spaceHead header, head, report, reviewer string) string {
 	checks := "none"
 	if list := spaceHead.list("checks"); len(list) > 0 {
 		names := make([]string, len(list))
@@ -25,13 +25,9 @@ func reviewPrompt(t task, spaceHead header, head, report string) string {
 		}
 		checks = strings.Join(names, "; ")
 	}
-	reviewer := reviewerGuide
-	if r, err := loadRole("reviewer", false); err == nil {
-		reviewer = r.body
-	}
 	return fmt.Sprintf(
-		"You review task %s, %q, read-only: never edit files, commit or push.\n"+
-			"%s"+
+		"You review task %s, %q. Read only: never edit files except the requested report; never commit or push.\n"+
+			"%s\n"+
 			"The task file is %s. Review commit %s in %s: git diff %s...HEAD. Checks: %s.\n"+
 			"Write your report to %s: first a header of counts,\n"+
 			"---\nblocker: <n>\nmajor: <n>\nminor: <n>\n---\n"+
@@ -109,11 +105,12 @@ func runReview(id string, again bool, claim string) error {
 	if err != nil {
 		return err
 	}
-	prompt := reviewPrompt(t, spaceHead, head, report)
-	reviewerArgv := cfg.words("reviewer")
-	if r, err := loadRole("reviewer", false); err == nil && len(r.agent) > 0 {
-		reviewerArgv = r.agent
+	reviewer, err := loadRole("reviewer", false)
+	if err != nil {
+		return err
 	}
+	prompt := reviewPrompt(t, spaceHead, head, report, reviewer.body)
+	reviewerArgv := roleAgent("reviewer", reviewer, nil, cfg)
 	payload := map[string]any{"name": "Review", "folder": worktree, "argv": reviewerArgv, "task": prompt}
 	if workspace := t.head.text("workspace"); workspace != "" {
 		payload["space"] = workspace
@@ -196,11 +193,7 @@ func workflowGate(t task) error {
 	if wf.mode != "separate" {
 		return nil
 	}
-	lastWorking := wf.steps[len(wf.steps)-1]
-	if lastWorking == "reviewer" && len(wf.steps) > 1 {
-		lastWorking = wf.steps[len(wf.steps)-2]
-	}
-	if t.head.text("stage") == lastWorking && t.head.text("reviewed") == "1" {
+	if t.head.text("stage") == lastWorkingStep(wf) && t.head.text("reviewed") == "1" {
 		return nil
 	}
 	return refuse("%s is at stage %q of workflow %s; finish the steps with shp handoff before review", t.id, t.head.text("stage"), wf.name)
