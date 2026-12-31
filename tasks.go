@@ -752,6 +752,9 @@ func awaitMessage(terminal, id string, who agent, text string, attempts int, lau
 		return 0, refuse("%s: no evidence the agent in %s received its first message", id, terminal)
 	}
 	if !firstSent && last != nil && who.runsIn(last) && text != "" {
+		if status, _ := last["status"].(map[string]any); status["state"] == "blocked" {
+			return 0, refuse("%s: the agent in %s waits on a dialog; its first message was not sent", id, terminal)
+		}
 		retryPID := foregroundPID(last)
 		if retryPID <= 0 {
 			return 0, refuse("%s: the agent's PID is unknown; not retrying delivery", id)
@@ -868,13 +871,26 @@ var runtimes = map[string]runtimeOptions{
 	"ruby": {operand: []string{"I", "r", "E", "C"}, inline: []string{"e"}},
 	"perl": {operand: []string{"I", "M", "m"}, inline: []string{"e", "E"}},
 	"php":  {operand: []string{"c", "d"}, inline: []string{"r"}, interactive: []string{"a"}},
+	"lua":  {operand: []string{"l"}, inline: []string{"e"}, interactive: []string{"i"}},
+	"deno": {operand: []string{"c", "--config", "--import-map", "--lock", "--cert", "--location", "--seed", "--env-file"}},
+	"bun":  {operand: []string{"r", "--preload", "--cwd", "--env-file", "-c", "--config"}, inline: []string{"e", "p", "--eval", "--print"}},
+}
+
+// subcommands are the words a runtime needs before its script: deno must
+// be told to run one, bun may be.
+var subcommands = map[string]struct {
+	word     string
+	required bool
+}{
+	"deno": {"run", true},
+	"bun":  {"run", false},
 }
 
 func runtimeFamily(exe string) string {
 	switch {
 	case strings.HasPrefix(exe, "python"):
 		return "python"
-	case exe == "node" || exe == "nodejs" || exe == "bun" || exe == "deno":
+	case exe == "nodejs":
 		return "node"
 	}
 	return exe
@@ -886,9 +902,22 @@ func runtimeFamily(exe string) string {
 // inline code or an interactive mode would leave a prompt where shp could
 // type, and an option it cannot read leaves the entry point unknown.
 func scriptEntry(exe string, eff []string) error {
-	opts := runtimes[runtimeFamily(exe)]
+	family := runtimeFamily(exe)
+	opts, known := runtimes[family]
+	if !known {
+		return refuse("agent %s: shp does not know this runtime's options", exe)
+	}
 	unknown := refuse("agent %s: cannot tell its script from its options; pass the script file or module directly", exe)
-	for i := 1; i < len(eff); i++ {
+	start := 1
+	if sub, ok := subcommands[family]; ok {
+		switch {
+		case len(eff) > 1 && eff[1] == sub.word:
+			start = 2
+		case sub.required:
+			return refuse("agent %s needs %s %s <script>", exe, exe, sub.word)
+		}
+	}
+	for i := start; i < len(eff); i++ {
 		arg := eff[i]
 		switch {
 		case arg == "-":
@@ -977,6 +1006,7 @@ type agent struct {
 	promptHash     string
 	resumedSession string
 	legacyOpening  string
+	legacyPrompt   string
 	legacySession  string
 	pid            int
 }
@@ -1059,6 +1089,8 @@ func (a agent) runsIn(reply map[string]any) bool {
 		return true
 	case len(rest) == 1 && legacyOpening != "" && strings.HasPrefix(rest[0], legacyOpening):
 		return true
+	case len(rest) == 1 && a.legacyPrompt != "" && rest[0] == a.legacyPrompt:
+		return true
 	case len(rest) == 2 && rest[0] == "--resume":
 		return legacySession != "" && rest[1] == legacySession
 	case len(rest) == 3 && rest[0] == "--resume":
@@ -1103,6 +1135,21 @@ func scriptRuntime(name string) bool {
 		return true
 	}
 	return strings.HasPrefix(name, "python")
+}
+
+// launchedPrompt is the first message an older shp gave a task's terminal,
+// from the terminal's own launch record: its last word, when it names the
+// task. A custom guide's prompt is then known without a saved hash.
+func launchedPrompt(reply map[string]any, id string) string {
+	words, ok := asStrings(reply["argv"])
+	if !ok || len(words) == 0 {
+		return ""
+	}
+	prompt := words[len(words)-1]
+	if !regexp.MustCompile(`(^|[^\w-])` + regexp.QuoteMeta(id) + `($|[^\w-])`).MatchString(prompt) {
+		return ""
+	}
+	return prompt
 }
 
 func sayCmd(raw []string) error {
@@ -1174,16 +1221,18 @@ func sayCmd(raw []string) error {
 	if err != nil {
 		return err
 	}
-	legacyOpening, legacySession := "", ""
+	legacyOpening, legacySession, legacyPrompt := "", "", ""
 	if t.head.text("prompt_sha") == "" && t.head.text("launch_id") == "" {
 		legacyOpening = "You are the worker for task " + id + " "
 		if session, err := sessionFor(expand(t.head.text("worktree")), legacyOpening); err == nil {
 			legacySession = session
 		}
+		legacyPrompt = launchedPrompt(reply, id)
 	}
 	expectedPID, _ := t.head.number("agent_pid")
 	who := agent{argv: argv, folder: expand(t.head.text("worktree")), promptHash: t.head.text("prompt_sha"),
-		resumedSession: t.head.text("resumed_session"), legacyOpening: legacyOpening, legacySession: legacySession, pid: expectedPID}
+		resumedSession: t.head.text("resumed_session"), legacyOpening: legacyOpening, legacySession: legacySession,
+		legacyPrompt: legacyPrompt, pid: expectedPID}
 	if !who.runsIn(reply) {
 		return refuse("%s has no confirmed agent running in %s; run shp resume or restart the task before sending an answer", id, terminal)
 	}

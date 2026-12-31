@@ -193,7 +193,7 @@ func TestStageReporting(t *testing.T) {
 	wantField(t, f.header(id), "stage", "planner")
 	launch := fmt.Sprint(f.header(id)["launch_id"])
 	wantIn(t, f.refused("status", id, "--stage", "reviewer", "--launch", launch), "can report planner or worker")
-	wantIn(t, f.refused("review", id), "report \"worker\"")
+	wantIn(t, f.refused("review", id), "through \"worker\"")
 	f.ok("status", id, "--stage", "worker", "--launch", launch)
 	wantField(t, f.header(id), "stage", "worker")
 	wantIn(t, f.refused("status", id, "--stage", "planner", "--launch", launch), "report worker")
@@ -2295,19 +2295,28 @@ func TestInterpreterStdinAndClusteredOperandsAreRefused(t *testing.T) {
 		f.ok("add", "Script "+argv, "--space", "work", "--agent", argv)
 	}
 	f.writeTask("WORK-9", "---\nid: WORK-9\ntitle: Stdin\nstatus: todo\nbranch: task/9-stdin\nworktree: ~/.herdr/worktrees/work/task-9-stdin\nagent: [\"python3\", \"-\", \"agent.py\"]\n---\n")
-	f.refused("start", "WORK-9")
-	f.writeTask("WORK-9", "---\nid: WORK-9\ntitle: Stdin\nstatus: working\nbranch: task/9-stdin\nworktree: ~/.herdr/worktrees/work/task-9-stdin\nagent: [\"python3\", \"-uX\", \"agent.py\"]\nasks:\n  - id: 1\n    text: Which?\n---\n")
-	f.fact("ls.json", map[string]any{"terminals": []any{map[string]any{
-		"address": "t9", "state": "live", "pid": 1, "labels": map[string]any{"herdr.task": "WORK-9", "herdr.role": "worker"},
-		"foreground": map[string]any{"pid": 2, "name": "python3", "argv": []any{"python3", "-uX", "agent.py"}},
-	}}})
-	f.refused("say", "WORK-9", "print(1)")
-	if len(f.sent("t9")) != 0 {
-		t.Error("text was sent to a python reading stdin")
-	}
+	wantIn(t, f.refused("start", "WORK-9"), "stdin")
 	if countLaunches(f.calls("app.log")) != 0 {
 		t.Error("an interpreter reading stdin launched")
 	}
+	// A waiting task whose saved agent turns out to read typed input.
+	for _, argv := range [][]any{{"python3", "-uX", "agent.py"}, {"lua", "-i", "agent.lua"}} {
+		id := f.addTask("Waiting", "--agent", `["python3","-u","agent.py"]`)
+		f.setStatus(id, "working")
+		f.worker(id)
+		f.ok("ask", id, "Which check?")
+		f.setHeader(id, map[string]any{"agent": argv})
+		f.fact("get.json", map[string]any{"state": "live", "pid": 1,
+			"foreground": map[string]any{"pid": 2, "name": argv[0], "argv": argv}})
+		got := f.refused("say", id, "print(1)")
+		if !strings.Contains(got, "script file or module") && !strings.Contains(got, "interactively") {
+			t.Errorf("%v: %s", argv, got)
+		}
+		if len(f.sent("t9")) != 0 || f.header(id)["status"] != "needs" {
+			t.Errorf("%v: text was sent to an interpreter reading typed input", argv)
+		}
+	}
+	f.refused("add", "Lua", "--space", "work", "--agent", `["lua","-i","agent.lua"]`)
 }
 
 func TestSayWaitsForResumedDialog(t *testing.T) {
@@ -2392,4 +2401,77 @@ func TestConcurrentAssistantStartsLaunchOne(t *testing.T) {
 	if !exists(filepath.Join(f.store, ".assistant-work.argv.json")) {
 		t.Error("the Assistant's argv snapshot is gone")
 	}
+}
+
+func TestDenoAndBunRunScripts(t *testing.T) {
+	for _, argv := range [][]any{{"deno", "run", "--allow-read", "agent.ts"}, {"bun", "run", "agent.ts"}, {"bun", "agent.ts"}} {
+		f := newFixture(t)
+		f.makeSpace("work")
+		data, _ := json.Marshal(argv)
+		id := f.addTask("Runtime", "--agent", string(data))
+		f.ok("start", id)
+		f.worker(id)
+		f.ok("ask", id, "Which check?")
+		f.fact("get.json", map[string]any{"state": "live", "pid": 1,
+			"foreground": map[string]any{"pid": 2, "name": argv[0], "argv": argv}})
+		f.ok("say", id, "Use tests")
+	}
+	f := newFixture(t)
+	f.makeSpace("work")
+	for _, argv := range []string{`["deno"]`, `["deno","agent.ts"]`, `["deno","repl"]`, `["bun","-e","1"]`, `["bun","repl"]`} {
+		f.refused("add", "Runtime", "--space", "work", "--agent", argv)
+	}
+}
+
+func TestRetryWaitsForDialog(t *testing.T) {
+	f, id, handoff := startPlanned(t)
+	before := f.header(id)
+	f.fact("get.json", map[string]any{"state": "live", "pid": 1, "argv": []any{"pi", "x"},
+		"status":        map[string]any{"app": "pi", "state": "blocked"},
+		"first_message": map[string]any{"sent": false, "reason": "not ready"},
+		"foreground":    map[string]any{"pid": 2, "name": "pi", "argv": []any{"pi"}}})
+	wantIn(t, f.refused(handoff...), "waits on a dialog")
+	for _, key := range []string{"stage", "launch_id"} {
+		wantField(t, f.header(id), key, before[key])
+	}
+	for _, call := range f.calls("hc.log") {
+		if len(call) > 1 && call[0] == "send" {
+			t.Errorf("a first message was typed into a dialog: %v", call)
+		}
+	}
+}
+
+func TestLegacyCustomPromptFromLaunchRecord(t *testing.T) {
+	f := newFixture(t)
+	f.makeSpace("work")
+	f.writeConfig("---\nworker: [\"pi\"]\n---\n")
+	id := f.addTask("Legacy custom")
+	f.setStatus(id, "working")
+	f.worker(id)
+	f.ok("ask", id, "Which check?")
+	custom := "Work " + id + " in work."
+	f.fact("get.json", map[string]any{"state": "live", "pid": 1, "argv": []any{"pi", custom},
+		"foreground": map[string]any{"pid": 2, "name": "pi", "argv": []any{"pi", custom}}})
+	f.ok("say", id, "Use tests")
+	f.ok("ask", id, "Again?")
+	other := "Work " + id + "0 in work."
+	f.fact("get.json", map[string]any{"state": "live", "pid": 1, "argv": []any{"pi", other},
+		"foreground": map[string]any{"pid": 2, "name": "pi", "argv": []any{"pi", other}}})
+	wantIn(t, f.refused("say", id, "Again"), "no confirmed agent")
+	f.fact("get.json", map[string]any{"state": "live", "pid": 1, "argv": []any{"pi", custom},
+		"foreground": map[string]any{"pid": 2, "name": "pi", "argv": []any{"pi", other}}})
+	wantIn(t, f.refused("say", id, "Again"), "no confirmed agent")
+}
+
+func TestIncompleteTerminalListingRefuses(t *testing.T) {
+	f, id, handoff := startPlanned(t)
+	f.ok(handoff...)
+	launch := fmt.Sprint(f.header(id)["launch_id"])
+	labels := map[string]any{"herdr.task": id, "herdr.stage": "planner", "herdr.launch": fmt.Sprint(f.header(id)["previous_launch"])}
+	f.fact("ls.json", map[string]any{"terminals": []any{map[string]any{"state": "live", "labels": labels}}})
+	wantIn(t, f.refused("retire", id, "planner", launch), "without an address")
+	f.fact("ls.json", map[string]any{"terminals": []any{map[string]any{"address": "t9", "labels": labels}}})
+	wantIn(t, f.refused("retire", id, "planner", launch), "without a state")
+	f.fact("ls.json", map[string]any{"terminals": []any{}})
+	f.ok("retire", id, "planner", launch)
 }

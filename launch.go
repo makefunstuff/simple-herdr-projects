@@ -102,10 +102,19 @@ func liveTerminals(labels ...string) ([]string, error) {
 	if !ok {
 		return nil, refuse("hc ls returned no terminal list")
 	}
+	// An entry shp cannot read might be a live agent: refuse rather than
+	// act as if it were not there.
 	var alive []string
 	for _, item := range terminals {
 		terminal, _ := item.(map[string]any)
-		if address, _ := terminal["address"].(string); terminal["state"] == "live" && address != "" {
+		address, _ := terminal["address"].(string)
+		state, _ := terminal["state"].(string)
+		switch {
+		case state == "":
+			return nil, refuse("hc ls listed a terminal without a state")
+		case state == "live" && address == "":
+			return nil, refuse("hc ls listed a live terminal without an address")
+		case state == "live":
 			alive = append(alive, address)
 		}
 	}
