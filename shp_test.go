@@ -184,7 +184,8 @@ func fakeTerminal(state, address string) map[string]any {
 			}
 		}
 	}
-	if exists(filepath.Join(state, "claude-in-"+address)) {
+	slowClaude := exists(filepath.Join(state, "claude_slow")) && !exists(filepath.Join(state, "claude-ready"))
+	if exists(filepath.Join(state, "claude-in-"+address)) && !slowClaude {
 		reply["foreground"] = map[string]any{"pid": 2, "name": "claude"}
 		reply["status"] = map[string]any{"app": "claude-code"}
 	}
@@ -241,6 +242,9 @@ func fakeApp(state string, args []string) int {
 	case args[1] == "tab.new":
 		if exists(filepath.Join(state, "tab_missing_terminal")) {
 			fmt.Println(`{"space": "sp-test"}`)
+		} else if exists(filepath.Join(state, "tab_error_with_terminal")) {
+			fmt.Println(`{"space": "sp-test", "terminal": "t11", "error": "partial tab"}`)
+			return 1
 		} else {
 			fakeLaunch(state, "t11", args[2])
 			fmt.Println(`{"space": "sp-test", "tab": "tb-step", "terminal": "t11"}`)
@@ -256,6 +260,10 @@ func fakeApp(state string, args []string) int {
 		}
 		if exists(filepath.Join(state, "lost_reply_error")) {
 			fmt.Println("garbled error reply")
+			return 1
+		}
+		if exists(filepath.Join(state, "error_with_terminal")) {
+			fmt.Println(`{"space": "sp-test", "terminal": "t9", "error": "partial failure"}`)
 			return 1
 		}
 		if exists(filepath.Join(state, "missing_workspace")) {
@@ -292,10 +300,20 @@ func fakeEffectiveArgv(words []string) []string {
 		return words
 	}
 	words = words[1:]
+	afterDD := false
 	for len(words) > 0 {
 		arg := words[0]
 		if arg == "--" {
-			return words[1:]
+			words = words[1:]
+			afterDD = true
+			continue
+		}
+		if afterDD {
+			if strings.Contains(arg, "=") && !strings.HasPrefix(arg, "-") {
+				words = words[1:]
+				continue
+			}
+			return words
 		}
 		if arg == "-u" || arg == "--unset" || arg == "-C" || arg == "--chdir" {
 			if len(words) < 2 {

@@ -2,6 +2,7 @@ package main
 
 import (
 	"crypto/rand"
+	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
 	"fmt"
@@ -635,7 +636,7 @@ func awaitMessage(terminal, id string, argv []string, text string, attempts int)
 			return refuse("%s: malformed first-message acknowledgement from %s", id, terminal)
 		}
 		if sent {
-			if !agentForeground(reply, argv) {
+			if !agentForegroundFor(reply, argv, textHash(text), "") {
 				return refuse("%s: the first message went in but the agent is no longer running", id)
 			}
 			return nil
@@ -659,11 +660,11 @@ func awaitMessage(terminal, id string, argv []string, text string, attempts int)
 	// A confirmed non-delivery (sent: false) may be retried once after the
 	// agent shp launched is verified in front. A shell or an unknown
 	// foreground never receives the task.
-	if last != nil && agentForeground(last, argv) && text != "" {
+	if last != nil && agentForegroundFor(last, argv, textHash(text), "") && text != "" {
 		if stdout, stderr, err := run("hc", "send", "--", terminal, text); err != nil {
 			return refuse("%s: the agent's first message was not sent: %s", id, reason(stderr, stdout))
 		}
-		if reply, err := hcJSON("get", terminal); err == nil && reply["state"] == "live" && agentForeground(reply, argv) {
+		if reply, err := hcJSON("get", terminal); err == nil && agentForegroundFor(reply, argv, textHash(text), "") {
 			return nil
 		}
 		return refuse("%s: the agent took the first message but is no longer running", id)
@@ -693,29 +694,38 @@ func unwrapEnv(argv []string) ([]string, error) {
 		return argv, nil
 	}
 	rest := argv[1:]
+	afterDD := false
 	for len(rest) > 0 {
 		arg := rest[0]
-		switch {
-		case arg == "--":
-			rest = rest[1:]
-			if len(rest) == 0 {
-				return nil, refuse("env has no command after --")
+		if !afterDD {
+			switch {
+			case arg == "--":
+				afterDD = true
+				rest = rest[1:]
+				if len(rest) == 0 {
+					return nil, refuse("env has no command after --")
+				}
+				continue
+			case arg == "-S" || arg == "--split-string" || strings.HasPrefix(arg, "-S") || strings.HasPrefix(arg, "--split-string="):
+				return nil, refuse("env %s is not supported; pass the agent directly", arg)
+			case arg == "-u" || arg == "--unset" || arg == "-C" || arg == "--chdir":
+				if len(rest) < 2 {
+					return nil, refuse("env option %s needs a value", arg)
+				}
+				rest = rest[2:]
+				continue
+			case arg == "-i" || arg == "-0" || arg == "-v" || arg == "--ignore-environment" || arg == "--null" || arg == "--debug":
+				rest = rest[1:]
+				continue
+			case strings.HasPrefix(arg, "-"):
+				return nil, refuse("env option %s is not supported; pass the agent directly", arg)
 			}
-			return rest, nil
-		case arg == "-S" || arg == "--split-string" || strings.HasPrefix(arg, "-S") || strings.HasPrefix(arg, "--split-string="):
-			return nil, refuse("env %s is not supported; pass the agent directly", arg)
-		case arg == "-u" || arg == "--unset" || arg == "-C" || arg == "--chdir":
-			if len(rest) < 2 {
-				return nil, refuse("env option %s needs a value", arg)
-			}
-			rest = rest[2:]
-		case strings.Contains(arg, "=") && !strings.HasPrefix(arg, "-"):
-			rest = rest[1:]
-		case strings.HasPrefix(arg, "-"):
-			rest = rest[1:]
-		default:
-			return rest, nil
 		}
+		if strings.Contains(arg, "=") && !strings.HasPrefix(arg, "-") {
+			rest = rest[1:]
+			continue
+		}
+		return rest, nil
 	}
 	return nil, refuse("env has no command")
 }
@@ -732,21 +742,31 @@ func agentEntry(name string, argv []string) error {
 		return refuse("role %s: agent %q is an interactive shell, not an agent", name, exe)
 	}
 	if scriptRuntime(exe) {
-		entry := false
-		for _, arg := range eff[1:] {
-			if arg != "" && !strings.HasPrefix(arg, "-") {
-				entry = true
-				break
-			}
-		}
-		if !entry {
+		if len(eff) < 2 {
 			return refuse("role %s: agent %s needs a script or module to run", name, exe)
+		}
+		if eff[1] == "-m" && strings.HasPrefix(exe, "python") && len(eff) >= 3 && !strings.HasPrefix(eff[2], "-") {
+			return nil
+		}
+		if strings.HasPrefix(eff[1], "-") {
+			return refuse("role %s: interpreter option %q is not supported; pass the script or module directly", name, eff[1])
 		}
 	}
 	return nil
 }
 
+func textHash(text string) string {
+	sum := sha256.Sum256([]byte(text))
+	return hex.EncodeToString(sum[:])
+}
+
 func agentForeground(reply map[string]any, argv []string) bool {
+	return agentForegroundFor(reply, argv, "", "")
+}
+
+// agentForegroundFor accepts a foreground matching argv's executable and
+// prefix, followed only by the known prompt or a resumed session.
+func agentForegroundFor(reply map[string]any, argv []string, promptHash, resumedSession string) bool {
 	front, _ := reply["foreground"].(map[string]any)
 	program, _ := front["name"].(string)
 	if reply["state"] != "live" || front["pid"] == nil || front["pid"] == reply["pid"] || program == "" || len(argv) == 0 {
@@ -763,22 +783,33 @@ func agentForeground(reply map[string]any, argv []string) bool {
 	if program != name {
 		return false
 	}
-	actual, ok := asStrings(front["argv"])
 	if scriptRuntime(name) {
-		// Herdr adds the first message after the configured arguments.
-		return ok && len(eff) > 1 && len(actual) >= len(eff) && slices.Equal(actual[1:len(eff)], eff[1:])
-	}
-	if ok && len(actual) > 0 {
-		// Herdr appends the prompt or resume arguments after the configured
-		// prefix; those must match, not just the executable's name.
-		if filepath.Base(actual[0]) != name || len(actual) < len(eff) {
+		if len(eff) < 2 || strings.HasPrefix(eff[1], "-") {
 			return false
 		}
-		return slices.Equal(actual[1:len(eff)], eff[1:])
 	}
-	// A launcher's status can outlive its agent, so it never overrides a
-	// foreground we can name. Only the executable (or its argv) counts.
-	return true
+	actual, ok := asStrings(front["argv"])
+	if !ok || len(actual) == 0 {
+		// No argv from hc: only the executable name can be checked, and
+		// never for an interpreter.
+		return !scriptRuntime(name)
+	}
+	if filepath.Base(actual[0]) != name || len(actual) < len(eff) || !slices.Equal(actual[1:len(eff)], eff[1:]) {
+		return false
+	}
+	rest := actual[len(eff):]
+	switch {
+	case len(rest) == 0:
+		return true
+	case len(rest) == 1 && promptHash != "" && textHash(rest[0]) == promptHash:
+		return true
+	case len(rest) == 2 && rest[0] == "--resume" && resumedSession != "" && rest[1] == resumedSession:
+		return true
+	case len(rest) == 3 && rest[0] == "--resume" && resumedSession != "" && rest[1] == resumedSession && promptHash != "" && textHash(rest[2]) == promptHash:
+		return true
+	default:
+		return false
+	}
 }
 
 func scriptRuntime(name string) bool {
@@ -837,6 +868,9 @@ func sayCmd(raw []string) error {
 		return err
 	}
 	if terminal == "" {
+		if t.head.text("pending_launch") != "" || t.head.text("uncertain") != "" {
+			return refuse("%s has no confirmed live worker; check Herdr for its workspace or tab, close it, then remove pending_launch and uncertain from %s before restarting", id, tilde(t.path))
+		}
 		return refuse("%s has no live worker; edit its status to todo or queued and start it", id)
 	}
 	reply, err := hcJSON("get", terminal)
@@ -851,7 +885,7 @@ func sayCmd(raw []string) error {
 	if err != nil {
 		return err
 	}
-	if !agentForeground(reply, argv) {
+	if !agentForegroundFor(reply, argv, t.head.text("prompt_sha"), t.head.text("resumed_session")) {
 		return refuse("%s has no confirmed agent running in %s; run shp resume or restart the task before sending an answer", id, terminal)
 	}
 	stdout, stderr, err := run("hc", "send", "--", terminal, text)

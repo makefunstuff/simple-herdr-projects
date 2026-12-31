@@ -233,6 +233,9 @@ func start(id string, queued bool) (task, error) {
 	if err := noUncertain(t); err != nil {
 		return task{}, err
 	}
+	if err := noPendingLaunch(t); err != nil {
+		return task{}, err
+	}
 	if plan.separate {
 		live, err := liveTerminals("herdr.task="+id, "herdr.stage="+plan.role)
 		if err != nil {
@@ -275,21 +278,20 @@ func start(id string, queued bool) (task, error) {
 	if err != nil {
 		var unknown uncertainLaunch
 		if errors.As(err, &unknown) {
-			if saveErr := markUncertain(id, unknown.reason); saveErr != nil {
-				err = errors.Join(err, saveErr)
+			saveErr := markUncertain(id, unknown.reason)
+			msg := refuse("%s: launch outcome is unknown (%s); check Herdr for a new workspace or tab, close it, then remove uncertain from %s and set the task to todo", id, unknown.reason, tilde(t.path))
+			if saveErr != nil {
+				return task{}, errors.Join(msg, saveErr)
 			}
-			err = refuse("%s: launch outcome is unknown (%s); check Herdr for a new workspace or tab, close it, then remove uncertain from %s and set the task to todo", id, unknown.reason, tilde(t.path))
 			if interrupted {
-				fmt.Fprintf(os.Stderr, "shp: %v\n", err)
+				fmt.Fprintf(os.Stderr, "shp: %v\n", msg)
 				os.Exit(130)
 			}
-			return task{}, err
-		}
-		if interrupted && err == nil {
-			err = refuse("%s: interrupted while starting", id)
+			return task{}, msg
 		}
 		if undoErr := release(t, previous, workspace, terminal, plan.launchID); undoErr != nil {
 			fmt.Fprintf(os.Stderr, "shp: %s was not put back to %s: %v\n", id, previous, undoErr)
+			err = errors.Join(err, undoErr)
 		}
 		if interrupted {
 			fmt.Fprintf(os.Stderr, "shp: %v\n", err)
@@ -495,10 +497,10 @@ func prepareLaunch(t task) (workerLaunch, error) {
 				if saved := t.head.text("handoff_in"); saved != "" && saved != want {
 					return p, refuse("%s: saved input %q is not for stage %s", t.id, saved, wf.steps[index-1])
 				}
-				previous, err = readText(filepath.Join(filepath.Dir(t.path), want))
-				if err != nil {
+				if _, err := readText(filepath.Join(filepath.Dir(t.path), want)); err != nil {
 					return p, err
 				}
+				previous = tilde(filepath.Join(filepath.Dir(t.path), want))
 			}
 			p.prompt = stepPrompt(t, selected, previous, stage == lastWorkingStep(wf), p.launchID, "")
 			p.labels = []string{"herdr.role=" + stage, "herdr.stage=" + stage, "herdr.launch=" + p.launchID}
@@ -548,6 +550,7 @@ func launch(spaceHead header, t task, plan workerLaunch) (string, string, error)
 			cur.head.set("stage", stage)
 		}
 		cur.head.set("launch_id", plan.launchID)
+		cur.head.set("pending_launch", plan.launchID)
 		return nil
 	}); err != nil {
 		return "", "", err
@@ -559,15 +562,19 @@ func launch(spaceHead header, t task, plan workerLaunch) (string, string, error)
 		"argv":   plan.argv,
 		"task":   plan.prompt,
 	})
-	if err != nil {
-		var reported herdrError
-		if !errors.As(err, &reported) || !reported.structured {
-			return "", "", uncertainLaunch{err.Error()}
-		}
-		return "", "", err
-	}
 	terminal, _ := reply["terminal"].(string)
 	workspace, _ := reply["space"].(string)
+	if err != nil {
+		if terminal != "" || workspace != "" {
+			// Partial creation: keep the IDs so release can clean it up.
+			return workspace, terminal, err
+		}
+		var reported herdrError
+		if errors.As(err, &reported) && reported.structured {
+			return "", "", err
+		}
+		return "", "", uncertainLaunch{err.Error()}
+	}
 	if terminal == "" {
 		// A reply that names no terminal is an unknown outcome: the launcher
 		// may have opened the tab. Never put this back for an automatic retry.
@@ -590,6 +597,9 @@ func launch(spaceHead header, t task, plan workerLaunch) (string, string, error)
 		}
 		cur.head.set("workspace", recorded)
 		cur.head.set("orphan", nil)
+		cur.head.set("pending_launch", nil)
+		cur.head.set("prompt_sha", textHash(plan.prompt))
+		cur.head.set("resumed_session", nil)
 		return nil
 	}); err != nil {
 		return workspace, terminal, err
@@ -639,6 +649,19 @@ func markUncertain(id, msg string) error {
 		return nil
 	})
 	return err
+}
+
+func noPendingLaunch(t task) error {
+	launch := t.head.text("pending_launch")
+	if launch == "" {
+		return nil
+	}
+	if orphan := t.head.text("orphan"); orphan != "" {
+		if err := confirmStopped(orphan); err == nil {
+			return nil
+		}
+	}
+	return refuse("%s: its launch %s has not been confirmed; check Herdr for its workspace or tab, close it, then remove the pending_launch line from %s", t.id, launch, tilde(t.path))
 }
 
 func noUncertain(t task) error {
@@ -700,7 +723,9 @@ func release(before task, previous, workspace, terminal, launchID string) error 
 	// Checked by address: a failed launch may never have gained its labels.
 	if terminal != "" {
 		if workspace != "" && err == nil {
-			err = confirmStopped(terminal)
+			if cErr := confirmStopped(terminal); cErr != nil {
+				err = stopTerminal(terminal)
+			}
 		} else {
 			err = stopTerminal(terminal)
 		}
@@ -725,7 +750,7 @@ func release(before task, previous, workspace, terminal, launchID string) error 
 	if t.head.text("status") != "working" {
 		return nil
 	}
-	for _, key := range []string{"workspace", "role", "stage", "launch_id", "orphan"} {
+	for _, key := range []string{"workspace", "role", "stage", "launch_id", "orphan", "pending_launch", "prompt_sha", "resumed_session"} {
 		if before.head.has(key) {
 			t.head.set(key, before.head.val(key))
 			continue
@@ -807,7 +832,7 @@ func tickCmd(raw []string) error {
 			// Another tick may hold this task's launch; report errors only
 			// for work still waiting or left in an unknown state.
 			if current, readErr := loadTask(t.id); readErr == nil &&
-				(current.head.text("status") == "queued" || current.head.text("uncertain") != "") {
+				(current.head.text("status") == "queued" || current.head.text("uncertain") != "" || current.head.text("orphan") != "") {
 				fmt.Fprintf(os.Stderr, "shp: %v\n", err)
 				problems = append(problems, err)
 			}

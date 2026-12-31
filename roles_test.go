@@ -184,7 +184,7 @@ func TestSingleAndSeparateWorkflows(t *testing.T) {
 	if fmt.Sprint(builderArgv) != "[pi]" {
 		t.Errorf("builder argv: %v", builderArgv)
 	}
-	for _, want := range []string{"You are the builder for task " + id2, "the plan", "SECOND-STEP-BUILD " + id2,
+	for _, want := range []string{"You are the builder for task " + id2, id2 + ".handoff-planner.md", "SECOND-STEP-BUILD " + id2,
 		"shp retire " + id2 + " planner " + builderLaunch, "--stage builder --launch " + builderLaunch} {
 		if !strings.Contains(delivered, want) {
 			t.Errorf("builder did not receive %q: %s", want, delivered)
@@ -291,7 +291,7 @@ func TestSingleAndSeparateWorkflows(t *testing.T) {
 			restarted = call[2]
 		}
 	}
-	for _, want := range []string{"the plan", "The final handoff is already recorded", id2 + ".review-1.md"} {
+	for _, want := range []string{id2 + ".handoff-planner.md", "The final handoff is already recorded", id2 + ".review-1.md"} {
 		if !strings.Contains(restarted, want) {
 			t.Errorf("restart missing %q: %s", want, restarted)
 		}

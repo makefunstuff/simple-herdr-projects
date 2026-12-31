@@ -19,6 +19,7 @@ import (
 // session back.
 type agentTab struct {
 	who      string   // "space work's Assistant" or a task id
+	taskID   string   // the task, when this is a worker tab
 	terminal string   // its hc address
 	folder   string   // where its agent ran, so where Claude kept the session
 	argv     []string // the role's argv
@@ -245,23 +246,28 @@ func agentTabs() (tabs []agentTab, failed bool, err error) {
 			failed = true
 			continue
 		}
-		message := fmt.Sprintf("%s Check task %s with shp show %s and re-run what was in flight.", restarted, t.id, t.id)
-		if status != "working" || paused(t.head.text("step")) {
-			message = fmt.Sprintf("%s Task %s waits for the person: stay paused and do nothing.", restarted, t.id)
-		}
 		for _, terminal := range alive {
 			tabs = append(tabs, agentTab{
 				who:      t.id,
+				taskID:   t.id,
 				ready:    status == "ready",
 				terminal: terminal,
 				folder:   expand(t.head.text("worktree")),
 				argv:     argv,
 				opening:  opening, // the current stage guide's first words
-				message:  message,
+				message:  resumeMessage(t),
 			})
 		}
 	}
 	return tabs, failed, nil
+}
+
+// resumeMessage is what a resumed task's agent is told, from its latest state.
+func resumeMessage(t task) string {
+	if t.head.text("status") != "working" || paused(t.head.text("step")) || len(t.head.list("asks")) > 0 {
+		return fmt.Sprintf("%s Task %s waits for the person: stay paused and do nothing.", restarted, t.id)
+	}
+	return fmt.Sprintf("%s Check task %s with shp show %s and re-run what was in flight.", restarted, t.id, t.id)
 }
 
 // foreground is the program running in a terminal's shell, empty only when
@@ -379,7 +385,28 @@ func resume(tab agentTab, session string) error {
 	if status, _ := reply["status"].(map[string]any); status["app"] != "claude-code" || status["state"] == "blocked" {
 		return refuse("typed the resume of %s, but Claude is gone or waits on a dialog; it was not told of the restart", session)
 	}
-	if _, err := hc("send", "--", tab.terminal, tab.message); err != nil {
+	message := tab.message
+	if tab.taskID != "" {
+		current, err := loadTask(tab.taskID)
+		if err != nil {
+			return refuse("typed the resume of %s, but task %s: %v; it was not told of the restart", session, tab.taskID, err)
+		}
+		if !resumeStatuses[current.head.text("status")] {
+			return refuse("typed the resume of %s, but task %s is now %s; %s was not told to rerun", session, tab.taskID, current.head.text("status"), tab.terminal)
+		}
+		owner, err := currentTerminal(tab.taskID)
+		if err != nil || owner != tab.terminal {
+			return refuse("typed the resume of %s, but task %s changed owner while resuming; %s was not told to rerun", session, tab.taskID, tab.terminal)
+		}
+		message = resumeMessage(current)
+		if _, err := update(tab.taskID, func(cur *task) error {
+			cur.head.set("resumed_session", session)
+			return nil
+		}); err != nil {
+			return refuse("it is back on %s, but its session could not be recorded: %v", session, err)
+		}
+	}
+	if _, err := hc("send", "--", tab.terminal, message); err != nil {
 		return refuse("it is back on %s, but was not told of the restart: %v", session, err)
 	}
 	return nil

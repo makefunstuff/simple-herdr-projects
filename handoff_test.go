@@ -4,6 +4,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"slices"
 	"strings"
@@ -114,7 +115,7 @@ func TestLaunchesRunInOrder(t *testing.T) {
 	if !slices.Equal(names, []string{"Chat", "Worker", "Review"}) {
 		t.Fatalf("agents launched: %v", names)
 	}
-	wantIn(t, prompts[1], "the plan")
+	wantIn(t, prompts[1], "Read the previous step's handoff at ~/.herdr/simple/spaces/work/"+id+".handoff-planner.md")
 	wantIn(t, prompts[2], id+".handoff-worker.md")
 	if !strings.HasSuffix(prompts[2], "Then stop.") {
 		t.Errorf("the reviewer is not told to stop last: %s", prompts[2])
@@ -1121,10 +1122,19 @@ func TestNativeAgentArgvMustMatchForeground(t *testing.T) {
 	if len(f.sent("t9")) != 0 || f.header(id)["status"] != "needs" {
 		t.Fatal("answer reached a conflicting claude session or closed the ask")
 	}
-	// Appended prompt/resume arguments still match the configured prefix.
+	// An unrelated resumed session is refused even when the model matches.
 	f.fact("get.json", map[string]any{"state": "live", "pid": 1,
 		"foreground": map[string]any{"pid": 2, "name": "claude",
-			"argv": []any{"claude", "--model", "opus", "You are the worker"}}})
+			"argv": []any{"claude", "--model", "opus", "--resume", "unrelated"}}})
+	wantIn(t, f.refused("say", id, "Use tests"), "no confirmed agent")
+	if f.header(id)["status"] != "needs" || len(f.sent("t9")) != 0 {
+		t.Fatal("answer reached an unrelated resumed session or closed the ask")
+	}
+	// The exact launched prompt appended by Herdr is recognised.
+	_, prompts := f.agentLaunches(id)
+	f.fact("get.json", map[string]any{"state": "live", "pid": 1,
+		"foreground": map[string]any{"pid": 2, "name": "claude",
+			"argv": []any{"claude", "--model", "opus", prompts[0]}}})
 	f.ok("say", id, "Use tests")
 }
 
@@ -1267,4 +1277,227 @@ func TestLegacyFilterTrimsTrailingSpaceAndKeepsCustomLine(t *testing.T) {
 		t.Errorf("legacy worker opening kept in planner prompt: %s", prompt)
 	}
 	wantIn(t, prompt, "Keep changelog entries short.  ")
+}
+
+func TestKilledStarterLeavesPendingLaunchMarker(t *testing.T) {
+	f := newFixture(t)
+	f.makeSpace("work")
+	id := f.addTask("Killed starter", "--status", "queued")
+	f.fact("app_slow", true)
+	starting := f.startBackground("start", id)
+	deadline := time.Now().Add(2 * time.Second)
+	for countLaunches(f.calls("app.log")) == 0 && time.Now().Before(deadline) {
+		time.Sleep(10 * time.Millisecond)
+	}
+	if err := starting.cmd.Process.Kill(); err != nil {
+		t.Fatal(err)
+	}
+	_ = f.waitBackground(starting)
+	header := f.header(id)
+	if header["pending_launch"] == nil || header["status"] != "working" {
+		t.Fatalf("killed starter left no pending marker: %v", header)
+	}
+	f.ok("ask", id, "Are you there?") // proves it is still working
+	wantIn(t, f.refused("say", id, "Yes"), "pending_launch")
+	f.setStatus(id, "todo")
+	wantIn(t, f.refused("start", id), "pending_launch")
+	if countLaunches(f.calls("app.log")) != 1 {
+		t.Error("retry started a second writer despite pending launch")
+	}
+}
+
+func TestPartialLauncherReplyAndMissingBinary(t *testing.T) {
+	f := newFixture(t)
+	f.makeSpace("work")
+	id := f.addTask("Partial reply", "--status", "queued")
+	f.fact("error_with_terminal", true)
+	f.fact("ls.json", map[string]any{"terminals": []any{map[string]any{"address": "t9", "state": "live"}}})
+	f.fact("track_kills", true)
+	wantIn(t, f.refused("start", id), "partial failure")
+	if header := f.header(id); header["status"] != "queued" || header["pending_launch"] != nil || header["orphan"] != nil {
+		t.Fatalf("partial reply not rolled back: %v", header)
+	}
+	if !hasCall(f.calls("hc.log"), "kill", "t9") {
+		t.Error("partial terminal was not stopped")
+	}
+
+	f2 := newFixture(t)
+	f2.makeSpace("work")
+	id2 := f2.addTask("No herdr-app", "--status", "queued")
+	gitPath, err := exec.LookPath("git")
+	if err != nil {
+		t.Fatal(err)
+	}
+	limited := filepath.Join(f2.root, "limited-path")
+	if err := os.MkdirAll(limited, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(gitPath, filepath.Join(limited, "git")); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Remove(filepath.Join(f2.bin, "herdr-app")); err != nil {
+		t.Fatal(err)
+	}
+	for i, entry := range f2.env {
+		if strings.HasPrefix(entry, "PATH=") {
+			f2.env[i] = "PATH=" + f2.bin + ":" + limited
+		}
+	}
+	if got := f2.refused("start", id2); !strings.Contains(got, "herdr-app") {
+		t.Errorf("missing launcher: %s", got)
+	}
+	if header := f2.header(id2); header["status"] != "queued" || header["pending_launch"] != nil {
+		t.Fatalf("missing launcher left a pending state: %v", header)
+	}
+}
+
+func TestSuccessorPartialTabReplyIsCleaned(t *testing.T) {
+	f, id, handoff := startPlanned(t)
+	f.fact("tab_error_with_terminal", true)
+	f.fact("ls.json", map[string]any{"terminals": []any{map[string]any{"address": "t11", "state": "live"}}})
+	f.fact("track_kills", true)
+	wantIn(t, f.refused(handoff...), "partial tab")
+	if got := f.header(id); got["stage"] != "planner" || got["successor"] != nil || got["successor_uncertain"] != nil {
+		t.Fatalf("partial successor not rolled back: %v", got)
+	}
+	if !hasCall(f.calls("hc.log"), "kill", "t11") {
+		t.Error("partial successor terminal was not stopped")
+	}
+}
+
+func TestTickReportsOrphanCleanupFailure(t *testing.T) {
+	f := newFixture(t)
+	f.makeSpace("work")
+	id := f.addTask("Tick orphan", "--status", "queued")
+	f.fact("label_fails", true)
+	f.fact("ls.json", map[string]any{"terminals": []any{map[string]any{"address": "t9", "state": "live"}}})
+	got := f.shp("", "tick")
+	if got.code != 1 || !strings.Contains(got.stderr, "still live") {
+		t.Fatalf("tick orphan: %+v", got)
+	}
+	header := f.header(id)
+	if header["status"] != "working" || header["orphan"] != "t9" {
+		t.Fatalf("orphan state: %v", header)
+	}
+	launches := countLaunches(f.calls("app.log"))
+	if second := f.shp("", "tick"); second.code != 0 {
+		t.Fatalf("second tick: %+v", second)
+	}
+	if countLaunches(f.calls("app.log")) != launches {
+		t.Error("second tick relaunched an orphaned task")
+	}
+}
+
+func TestEnvTerminatorAndInterpreterOptionRejected(t *testing.T) {
+	f := newFixture(t)
+	f.makeSpace("work")
+	for _, agent := range []string{
+		`["env","--","FLAG=1","sh"]`,
+		`["python3","-W","ignore"]`,
+		`["python3","-q"]`,
+	} {
+		got := f.refused("add", "Bad wrapper", "--space", "work", "--agent", agent)
+		if !strings.Contains(got, "shell") && !strings.Contains(got, "not supported") && !strings.Contains(got, "script") {
+			t.Errorf("--agent %s: %s", agent, got)
+		}
+	}
+	if exists(f.taskPath("WORK-1")) {
+		t.Error("bad wrapper created a task")
+	}
+	okAgent := `["env","--","FLAG=1","pi"]`
+	id := f.addTask("Good env", "--agent", okAgent)
+	f.ok("start", id)
+}
+
+func TestLargeHandoffPassesPathNotContent(t *testing.T) {
+	f, id, handoff := startPlanned(t)
+	big := filepath.Join(f.state, "big-plan.md")
+	data := strings.Repeat("plan ", 50000) // 250 KiB
+	if err := os.WriteFile(big, []byte(data), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	handoff[len(handoff)-1] = big
+	f.ok(handoff...)
+	if got := f.header(id); got["stage"] != "worker" {
+		t.Fatalf("large handoff did not advance: %v", got)
+	}
+	_, prompts := f.agentLaunches(id)
+	if len(prompts) < 2 || len(prompts[1]) > 64*1024 {
+		t.Fatalf("large handoff was embedded in the prompt (%d bytes)", len(prompts[len(prompts)-1]))
+	}
+	wantIn(t, prompts[1], id+".handoff-planner.md")
+}
+
+func TestResumeMessageFollowsLatestPause(t *testing.T) {
+	f := newFixture(t)
+	f.writeConfig(claudeConfig)
+	f.makeSpace("work")
+	id := f.addTask("Pause during resume")
+	f.setStatus(id, "working")
+	worktree := f.worktree(id)
+	if err := os.MkdirAll(worktree, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	f.transcript(worktree, "s-worker", "You are the worker for task "+id+" in space work.", time.Hour)
+	f.fact("ls.json", map[string]any{"terminals": []any{
+		shell("t6", map[string]any{"herdr.role": "worker", "herdr.task": id}),
+	}})
+	f.fact("claude_slow", true)
+	resuming := f.startBackground("resume")
+	deadline := time.Now().Add(3 * time.Second)
+	for !exists(filepath.Join(f.state, "claude-in-t6")) && time.Now().Before(deadline) {
+		time.Sleep(10 * time.Millisecond)
+	}
+	f.ok("status", id, "--step", "PAUSED: hold while resuming")
+	f.fact("claude-ready", true)
+	if got := f.waitBackground(resuming); got.code != 0 {
+		t.Fatalf("resume: %+v", got)
+	}
+	sends := f.sent("t6")
+	if len(sends) < 2 || !strings.Contains(sends[1], "waits for the person") || strings.Contains(sends[1], "re-run") {
+		t.Fatalf("resume message ignored the pause: %q", sends)
+	}
+}
+
+func TestResumeOwnershipChangeDoesNotTellOldAgentToRerun(t *testing.T) {
+	f := newFixture(t)
+	f.writeConfig(claudeConfig)
+	f.makeSpace("work")
+	f.writeStore("roles/planner.md", "Plan it.\n")
+	f.writeStore("workflows/two.md", "---\nsteps: [\"planner\", \"worker\"]\n---\n")
+	id := f.addTask("Owner changes", "--workflow", "two")
+	f.ok("start", id)
+	launch := fmt.Sprint(f.header(id)["launch_id"])
+	_, prompts := f.agentLaunches(id)
+	firstLine, _, _ := strings.Cut(prompts[0], "\n")
+	f.transcript(f.worktree(id), "s-planner", firstLine+"\n", time.Hour)
+	f.fact("ls.json", map[string]any{"terminals": []any{
+		shell("t9", map[string]any{"herdr.task": id, "herdr.stage": "planner", "herdr.launch": launch}),
+		shell("t12", map[string]any{"herdr.task": id, "herdr.stage": "builder", "herdr.launch": "abcdef"}),
+	}})
+	f.fact("claude_slow", true)
+	resuming := f.startBackground("resume")
+	deadline := time.Now().Add(3 * time.Second)
+	for !exists(filepath.Join(f.state, "claude-in-t9")) && time.Now().Before(deadline) {
+		time.Sleep(10 * time.Millisecond)
+	}
+	data, err := os.ReadFile(f.taskPath(id))
+	if err != nil {
+		t.Fatal(err)
+	}
+	text := strings.Replace(string(data), "stage: planner", "stage: builder", 1)
+	text = strings.Replace(text, "launch_id: "+launch, "launch_id: abcdef", 1)
+	if err := os.WriteFile(f.taskPath(id), []byte(text), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	f.fact("claude-ready", true)
+	got := f.waitBackground(resuming)
+	if got.code != 1 || !strings.Contains(got.stdout, "changed owner") {
+		t.Fatalf("ownership change resume: %+v", got)
+	}
+	for _, sent := range f.sent("t9") {
+		if strings.Contains(sent, "re-run") {
+			t.Errorf("old owner was told to rerun: %q", sent)
+		}
+	}
 }

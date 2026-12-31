@@ -3,6 +3,7 @@ package main
 import (
 	"bytes"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"os/exec"
 	"path/filepath"
@@ -189,7 +190,14 @@ func herdrApp(command string, payload any) (map[string]any, error) {
 	if reported != nil {
 		message = fmt.Sprint(reported)
 	}
-	return nil, herdrError{message: fmt.Sprintf("herdr-app %s: %s", command, message), structured: reported != nil}
+	definite := reported != nil
+	if err != nil && reported == nil {
+		var exitErr *exec.ExitError
+		if !errors.As(err, &exitErr) {
+			definite = true // the launcher never ran
+		}
+	}
+	return reply, herdrError{message: fmt.Sprintf("herdr-app %s: %s", command, message), structured: definite}
 }
 
 // reason is the last useful line of a failed command's output.

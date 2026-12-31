@@ -142,7 +142,7 @@ func runReview(id string, again, finalHandoff bool, reviewer roleDef) error {
 	}
 	kill(previous)
 	fmt.Printf("%s: round %d is with the reviewer in %s\n", id, round, terminal)
-	if err := awaitReport(terminal, report, reviewerArgv); err != nil {
+	if err := awaitReport(terminal, report, reviewerArgv, prompt); err != nil {
 		return err
 	}
 	now, err := gitHead(worktree)
@@ -189,10 +189,10 @@ func reviewRole(t task) (roleDef, error) {
 
 // awaitReport waits for the reviewer's report however long it takes; it gives
 // up only when the reviewer has ended without writing one.
-func awaitReport(terminal, report string, argv []string) error {
+func awaitReport(terminal, report string, argv []string, prompt string) error {
 	for !isFile(report) {
 		started := time.Now()
-		err := reviewerWait(terminal, report, argv)
+		err := reviewerWait(terminal, report, argv, textHash(prompt))
 		if isFile(report) { // written just before the reviewer ended
 			return nil
 		}
@@ -207,12 +207,12 @@ func awaitReport(terminal, report string, argv []string) error {
 }
 
 // reviewerWait waits once on a reviewer, refusing one that has ended.
-func reviewerWait(terminal, report string, argv []string) error {
+func reviewerWait(terminal, report string, argv []string, promptHash string) error {
 	reply, err := hcJSON("get", terminal)
 	if err != nil {
 		return err
 	}
-	if reply["state"] != "live" || !agentForeground(reply, argv) {
+	if reply["state"] != "live" || !agentForegroundFor(reply, argv, promptHash, "") {
 		if isFile(report) { // written just before the reviewer ended
 			return nil
 		}

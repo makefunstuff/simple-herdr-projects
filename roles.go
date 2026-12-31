@@ -355,7 +355,7 @@ func stepPrompt(t task, r roleDef, previous string, final bool, launchID string,
 	head += "These stage instructions take precedence over anything below.\n"
 	body := ownInstructions(r, t, launchID)
 	if previous != "" {
-		body = "Previous step's handoff:\n" + previous + "\n\n" + body
+		body = "Read the previous step's handoff at " + previous + " before starting.\n\n" + body
 	}
 	return head + "\n" + body
 }
@@ -521,10 +521,11 @@ func handoffCmd(raw []string) error {
 	}); err != nil {
 		return err
 	}
+	handoffPath := tilde(filepath.Join(filepath.Dir(t.path), fmt.Sprintf("%s.handoff-%s.md", t.id, wantStage)))
 	if next.name == "reviewer" {
 		err = runReview(t.id, a.bools["again"], true, next)
 	} else {
-		err = launchNext(t, wf, next, argv, string(data))
+		err = launchNext(t, wf, next, argv, handoffPath)
 	}
 	if err != nil {
 		return err
@@ -582,6 +583,15 @@ func launchNext(t task, wf workflow, r roleDef, argv []string, previous string) 
 	terminal, err := openStepTab(t, step, argv, workspace, prompt)
 	if err != nil {
 		var reported herdrError
+		if terminal != "" {
+			if stopErr := stopTerminal(terminal); stopErr != nil {
+				_ = setSuccessorUncertain(id, err.Error())
+				return refuse("%s: the successor launch failed and its terminal %s could not be stopped: %v; close it, then remove the successor and successor_uncertain lines from %s and retry", id, terminal, stopErr, tilde(t.path))
+			}
+			_ = setSuccessor(id, "")
+			removeLaunchArgv(id, launchID)
+			return err
+		}
 		if errors.As(err, &reported) && reported.structured {
 			_ = setSuccessor(id, "")
 			removeLaunchArgv(id, launchID)
@@ -681,10 +691,10 @@ func openStepTab(t task, step string, argv []string, workspace, prompt string) (
 		"argv":   argv,
 		"task":   prompt,
 	})
-	if err != nil {
-		return "", err
-	}
 	terminal, _ := reply["terminal"].(string)
+	if err != nil {
+		return terminal, err
+	}
 	if terminal == "" {
 		return "", refuse("herdr-app made no terminal for %s's %s step", t.id, step)
 	}
