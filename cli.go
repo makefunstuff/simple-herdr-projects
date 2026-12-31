@@ -534,7 +534,7 @@ options:
   --dry-run   print the report; write nothing
 `
 
-const handoffHelp = `usage: shp handoff [-h] --stage STAGE --file FILE id
+const handoffHelp = `usage: shp handoff [-h] --stage STAGE --launch LAUNCH --file FILE id
 
 Hands a separate-workflow step's output to the next agent: shp keeps the
 file beside the task and launches the next step, or the usual review when
@@ -546,6 +546,7 @@ positional arguments:
 options:
   -h, --help  show this help message and exit
   --stage STAGE the current stage, as shp show reports it
+  --launch LAUNCH the launch id from the step's prompt
   --file FILE the step's output
 `
 

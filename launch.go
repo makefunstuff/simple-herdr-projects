@@ -421,8 +421,14 @@ func launch(spaceHead header, t task) (string, error) {
 	if t.head.text("workspace") != "" {
 		killTerminals(t.id) // a restart's; start closes its old space later
 	}
+	launchID := ""
 	if wfName := t.head.text("workflow"); wfName != "" {
-		if wf, err := workflowForTask(t); err == nil {
+		if wf, err := workflowForTask(t); err == nil && wf.mode == "separate" {
+			id, err := newAskID()
+			if err != nil {
+				return "", err
+			}
+			launchID = id
 			stage := wf.steps[0]
 			if saved := t.head.text("stage"); saved != "" {
 				stage = saved
@@ -430,13 +436,14 @@ func launch(spaceHead header, t task) (string, error) {
 			if _, err := update(t.id, func(cur *task) error {
 				cur.head.set("role", stage)
 				cur.head.set("stage", stage)
+				cur.head.set("launch_id", launchID)
 				return nil
 			}); err != nil {
 				return "", err
 			}
 		}
 	}
-	prompt, labels, err := launchPrompt(t, argv)
+	prompt, labels, err := launchPrompt(t, argv, launchID)
 	if err != nil {
 		return "", err
 	}
@@ -516,7 +523,7 @@ func launch(spaceHead header, t task) (string, error) {
 // agent: a single-worker workflow puts every step in one prompt, a separate
 // workflow starts its first step, and a plain task gets the worker prompt.
 // It also resolves the agent argv for workflow steps.
-func launchPrompt(t task, taskArgv []string) (string, []string, error) {
+func launchPrompt(t task, taskArgv []string, launchID string) (string, []string, error) {
 	wfName := t.head.text("workflow")
 	if wfName == "" {
 		if roleName := t.head.text("role"); roleName != "" {
@@ -564,9 +571,9 @@ func launchPrompt(t task, taskArgv []string) (string, []string, error) {
 			}
 			previous = string(data)
 		}
-		return stepPrompt(t, saved, previous, saved == lastWorkingStep(wf)), []string{"herdr.role=" + saved, "herdr.stage=" + saved}, nil
+		return stepPrompt(t, saved, previous, saved == lastWorkingStep(wf), launchID), []string{"herdr.role=" + saved, "herdr.stage=" + saved}, nil
 	}
-	return stepPrompt(t, first, "", first == lastWorkingStep(wf)), []string{"herdr.role=" + first, "herdr.stage=" + first}, nil
+	return stepPrompt(t, first, "", first == lastWorkingStep(wf), launchID), []string{"herdr.role=" + first, "herdr.stage=" + first}, nil
 }
 
 // release undoes a failed launch: it closes the space and puts the task back,

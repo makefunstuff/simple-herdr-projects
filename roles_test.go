@@ -1,6 +1,7 @@
 package main
 
 import (
+	"fmt"
 	"os"
 	"path/filepath"
 	"strings"
@@ -126,10 +127,10 @@ func TestSingleAndSeparateWorkflows(t *testing.T) {
 	}
 	plan := filepath.Join(f.state, "plan.md")
 	os.WriteFile(plan, []byte("the plan\n"), 0o644)
-	if got := f.refused("handoff", id2, "--stage", "builder", "--file", plan); !strings.Contains(got, "stale") {
+	if got := f.refused("handoff", id2, "--stage", "builder", "--launch", "x", "--file", plan); !strings.Contains(got, "stale") {
 		t.Errorf("wrong-stage handoff: %s", got)
 	}
-	f.ok("handoff", id2, "--stage", "planner", "--file", plan)
+	f.ok("handoff", id2, "--stage", "planner", "--launch", fmt.Sprint(f.header(id2)["launch_id"]), "--file", plan)
 	if got := f.header(id2); got["stage"] != "builder" {
 		t.Fatalf("stage after handoff: %v", got)
 	}
@@ -142,7 +143,7 @@ func TestSingleAndSeparateWorkflows(t *testing.T) {
 	os.WriteFile(filepath.Join(f.state, "review.md"), []byte("---\nblocker: 0\nmajor: 0\nminor: 0\n---\nClean.\n"), 0o644)
 	build := filepath.Join(f.state, "build.md")
 	os.WriteFile(build, []byte("built it\n"), 0o644)
-	f.ok("handoff", id2, "--stage", "builder", "--file", build)
+	f.ok("handoff", id2, "--stage", "builder", "--launch", fmt.Sprint(f.header(id2)["launch_id"]), "--file", build)
 	if got := f.header(id2); got["review"] == nil {
 		t.Errorf("final handoff did not run review: %v", got)
 	}

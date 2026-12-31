@@ -443,6 +443,7 @@ var taskRules = []rule{
 	{"handoff_claim", isStringOrNil, "a stage"},
 	{"handoff_claim_at", isStringOrNil, "a time"},
 	{"pending_at", isStringOrNil, "a time"},
+	{"launch_id", isStringOrNil, "an id"},
 	{"reviewed", isStringOrNil, "a flag"},
 	{"last_handoff_sha", isStringOrNil, "a hash"},
 	{"workflow_steps", isStringsOrNil, "a list of role names"},

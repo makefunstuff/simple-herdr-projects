@@ -249,7 +249,7 @@ func workerContract(t task) string {
 }
 
 // stepPrompt is the first message for one step of a separate workflow.
-func stepPrompt(t task, step string, previous string, final bool) string {
+func stepPrompt(t task, step string, previous string, final bool, launchID string) string {
 	r, err := loadRole(step, true)
 	if err != nil {
 		return ""
@@ -259,16 +259,16 @@ func stepPrompt(t task, step string, previous string, final bool) string {
 		head = fmt.Sprintf("You are the worker for task %s in space %s.\n"+
 			"Work only in %s on branch %s; do not start other agents.\n"+
 			"The task file is %s: its header is the state, the Markdown below is the brief.\n"+
-			"When done, write your output to ~/.herdr/simple/handoffs/%s-%s.md and hand it on with: shp handoff %s --stage %s --file ~/.herdr/simple/handoffs/%s-%s.md\n"+
+			"When done, write your output to ~/.herdr/simple/handoffs/%s-%s.md and hand it on with: shp handoff %s --stage %s --launch %s --file ~/.herdr/simple/handoffs/%s-%s.md\n"+
 			"If you need the person, run: shp ask %s \"<your question>\" and wait for the answer here.\n",
-			t.id, t.space, expand(t.head.text("worktree")), t.head.text("branch"), tilde(t.path), t.id, step, t.id, step, t.id, step, t.id)
+			t.id, t.space, expand(t.head.text("worktree")), t.head.text("branch"), tilde(t.path), t.id, step, t.id, step, launchID, t.id, step, t.id)
 	} else {
 		head = fmt.Sprintf("You are the %s for task %s in space %s.\n"+
 			"Work only in %s on branch %s; do not start other agents.\n"+
 			"The task file is %s: its header is the state, the Markdown below is the brief.\n"+
-			"When done, write your output to ~/.herdr/simple/handoffs/%s-%s.md and hand it on with: shp handoff %s --stage %s --file ~/.herdr/simple/handoffs/%s-%s.md\n"+
+			"When done, write your output to ~/.herdr/simple/handoffs/%s-%s.md and hand it on with: shp handoff %s --stage %s --launch %s --file ~/.herdr/simple/handoffs/%s-%s.md\n"+
 			"If you need the person, run: shp ask %s \"<your question>\" and wait for the answer here.\n",
-			step, t.id, t.space, expand(t.head.text("worktree")), t.head.text("branch"), tilde(t.path), t.id, step, t.id, step, t.id, step, t.id)
+			step, t.id, t.space, expand(t.head.text("worktree")), t.head.text("branch"), tilde(t.path), t.id, step, t.id, step, launchID, t.id, step, t.id)
 	}
 	if final {
 		head += "This is the final step: verify and commit your change, then hand off. The handoff runs the independent review.\n" +
@@ -329,14 +329,15 @@ func lastWorkingStep(wf workflow) string {
 // unique token and launches the next step, or the usual review when no step
 // is left. A wrong or repeated stage refuses.
 func handoffCmd(raw []string) error {
-	a, err := parseArgs(raw, []string{"file", "stage"}, nil)
+	a, err := parseArgs(raw, []string{"file", "stage", "launch"}, nil)
 	if err != nil {
 		return err
 	}
 	file, ok := a.value("file")
 	wantStage, hasStage := a.value("stage")
-	if len(a.words) != 1 || !ok || !hasStage {
-		return usage("handoff takes one task id, --stage STAGE and --file FILE")
+	launchID, hasLaunch := a.value("launch")
+	if len(a.words) != 1 || !ok || !hasStage || !hasLaunch {
+		return usage("handoff takes one task id, --stage STAGE, --launch LAUNCH and --file FILE")
 	}
 	if !taskID.MatchString(a.words[0]) {
 		return refuse("%s is not a task id", a.words[0])
@@ -370,6 +371,9 @@ func handoffCmd(raw []string) error {
 	}
 	if wantStage != t.head.text("stage") {
 		return refuse("%s is at stage %q, not %q; a stale handoff was refused", t.id, t.head.text("stage"), wantStage)
+	}
+	if launchID != t.head.text("launch_id") {
+		return refuse("%s: launch %q is not the current launch for %s; a stale handoff was refused", t.id, launchID, wantStage)
 	}
 	if t.head.text("workflow") == "" {
 		return refuse("%s has no workflow; handoff is for separate workflows", t.id)
@@ -536,8 +540,12 @@ func launchNext(id string, wf workflow, index int, token string) error {
 	if workspace == "" {
 		return refuse("%s has no workspace yet; start it first", id)
 	}
-	prompt := stepPrompt(t, step, previous, step == lastWorkingStep(wf))
-	terminal, err := openStepTab(t, step, argv, prompt, workspace)
+	launchID, err := newAskID()
+	if err != nil {
+		return err
+	}
+	prompt := stepPrompt(t, step, previous, step == lastWorkingStep(wf), launchID)
+	terminal, err := openStepTab(t, step, argv, workspace)
 	if err != nil {
 		return err
 	}
@@ -577,6 +585,7 @@ func launchNext(id string, wf workflow, index int, token string) error {
 				}
 				cur.head.set("handoff_claim", nil)
 				cur.head.set("handoff_claim_at", nil)
+				cur.head.set("launch_id", nil)
 			}
 			return nil
 		})
@@ -588,25 +597,17 @@ func launchNext(id string, wf workflow, index int, token string) error {
 	if reply, err := hcJSON("get", terminal); err != nil || reply["state"] != "live" {
 		return rollback(refuse("%s: the %s step exited right after launch", t.id, step))
 	}
-	// Retire the outgoing owner only once the successor is live.
-	prev, err := liveTerminals("herdr.task="+t.id, "herdr.stage="+wf.steps[index-1])
-	if err != nil {
-		return err
-	}
-	kill(prev)
-	if still, err := liveTerminals("herdr.task="+t.id, "herdr.stage="+wf.steps[index-1]); err == nil && len(still) > 0 {
-		return refuse("%s: the previous %s agent is still live in %s; the task has two owners", t.id, wf.steps[index-1], strings.Join(still, ", "))
-	}
 	return nil
 }
 
-func openStepTab(t task, step string, argv []string, prompt, workspace string) (string, error) {
+// openStepTab opens a step's tab without its prompt: the caller publishes
+// the new owner and retires the old one, then delivers the prompt.
+func openStepTab(t task, step string, argv []string, workspace string) (string, error) {
 	reply, err := herdrApp("tab.new", map[string]any{
 		"name":   strings.ToUpper(step[:1]) + step[1:],
 		"space":  workspace,
 		"folder": expand(t.head.text("worktree")),
 		"argv":   argv,
-		"task":   prompt,
 	})
 	if err != nil {
 		return "", err
