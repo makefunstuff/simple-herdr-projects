@@ -76,6 +76,9 @@ func loadRole(name string, explicit bool) (roleDef, error) {
 			} else if head.has("agent") {
 				return roleDef{}, refuse("%s: agent is an argv list like [\"pi\"]", tilde(path))
 			}
+			if strings.TrimSpace(body) == "" {
+				return roleDef{}, refuse("%s: role %s has no prompt", tilde(path), name)
+			}
 			if err := checkArgv(name, agent); err != nil {
 				return roleDef{}, err
 			}
@@ -84,13 +87,18 @@ func loadRole(name string, explicit bool) (roleDef, error) {
 			if err := checkArgv(name, nil); err != nil {
 				return roleDef{}, err
 			}
+			if strings.TrimSpace(text) == "" {
+				return roleDef{}, refuse("%s: role %s has no prompt", tilde(path), name)
+			}
 			return roleDef{name: name, body: text, from: tilde(path)}, nil
 		}
 		return roleDef{}, refuse("%s: %v", tilde(path), err)
 	}
 	// hc's template folder, the lookup guides have always used.
 	if path := filepath.Join(homeDir(), ".config", "herdr-core", "templates", name+".md"); isFile(path) {
-		return roleDef{name: name, body: stripFrontmatter(readTextOrEmpty(path)), from: tilde(path)}, nil
+		if body := stripFrontmatter(readTextOrEmpty(path)); strings.TrimSpace(body) != "" {
+			return roleDef{name: name, body: body, from: tilde(path)}, nil
+		}
 	}
 	if embedded := embeddedGuide(name); embedded != "" {
 		return roleDef{name: name, body: embedded, from: "embedded"}, nil
@@ -177,15 +185,15 @@ func loadWorkflow(name string) (workflow, error) {
 	if !ok || len(steps) == 0 {
 		return workflow{}, refuse("%s: steps is a non-empty list like [\"planner\", \"worker\"]", tilde(path))
 	}
-	mode := head.text("mode")
-	if mode == "" {
-		mode = "separate"
+	mode := "separate"
+	if head.has("mode") {
+		mode = head.text("mode")
 	}
 	if mode != "single" && mode != "separate" {
 		return workflow{}, refuse("%s: mode is single or separate", tilde(path))
 	}
 	seen := map[string]bool{}
-	for _, step := range steps {
+	for i, step := range steps {
 		if err := validName("role", step); err != nil {
 			return workflow{}, refuse("%s: %v", tilde(path), err)
 		}
@@ -193,6 +201,9 @@ func loadWorkflow(name string) (workflow, error) {
 			return workflow{}, refuse("%s: role %q appears twice", tilde(path), step)
 		}
 		seen[step] = true
+		if step == "reviewer" && i != len(steps)-1 {
+			return workflow{}, refuse("%s: reviewer must be the last step", tilde(path))
+		}
 		if _, err := loadRole(step, true); err != nil {
 			return workflow{}, refuse("%s: %v", tilde(path), err)
 		}
@@ -235,14 +246,19 @@ func stepPrompt(t task, step string, previous string) string {
 	}
 	var head string
 	if step == "worker" {
-		head = workerContract(t)
+		head = fmt.Sprintf("You are the worker for task %s in space %s.\n"+
+			"Work only in %s on branch %s; do not start other agents.\n"+
+			"The task file is %s: its header is the state, the Markdown below is the brief.\n"+
+			"When done, write your output to ~/.herdr/simple/handoffs/%s-%s.md and hand it on with: shp handoff %s --stage %s --file ~/.herdr/simple/handoffs/%s-%s.md\n"+
+			"If you need the person, run: shp ask %s \"<your question>\" and wait for the answer here.\n",
+			t.id, t.space, expand(t.head.text("worktree")), t.head.text("branch"), tilde(t.path), t.id, step, t.id, step, t.id, step, t.id)
 	} else {
 		head = fmt.Sprintf("You are the %s for task %s in space %s.\n"+
 			"Work only in %s on branch %s; do not start other agents.\n"+
 			"The task file is %s: its header is the state, the Markdown below is the brief.\n"+
-			"When done, write your output to a file and hand it on with: shp handoff %s --file <file>\n"+
+			"When done, write your output to ~/.herdr/simple/handoffs/%s-%s.md and hand it on with: shp handoff %s --stage %s --file ~/.herdr/simple/handoffs/%s-%s.md\n"+
 			"If you need the person, run: shp ask %s \"<your question>\" and wait for the answer here.\n",
-			step, t.id, t.space, expand(t.head.text("worktree")), t.head.text("branch"), tilde(t.path), t.id, t.id)
+			step, t.id, t.space, expand(t.head.text("worktree")), t.head.text("branch"), tilde(t.path), t.id, step, t.id, step, t.id, step, t.id)
 	}
 	body := fillRole(r.body, t)
 	if previous != "" {
@@ -255,13 +271,14 @@ func stepPrompt(t task, step string, previous string) string {
 // agent: shp copies the file beside the task and launches the next step, or
 // the usual review when no step is left. A wrong or repeated stage refuses.
 func handoffCmd(raw []string) error {
-	a, err := parseArgs(raw, []string{"file"}, nil)
+	a, err := parseArgs(raw, []string{"file", "stage"}, nil)
 	if err != nil {
 		return err
 	}
 	file, ok := a.value("file")
-	if len(a.words) != 1 || !ok {
-		return usage("handoff takes one task id and --file FILE")
+	wantStage, hasStage := a.value("stage")
+	if len(a.words) != 1 || !ok || !hasStage {
+		return usage("handoff takes one task id, --stage STAGE and --file FILE")
 	}
 	if !taskID.MatchString(a.words[0]) {
 		return refuse("%s is not a task id", a.words[0])
@@ -285,6 +302,12 @@ func handoffCmd(raw []string) error {
 	if t.head.text("status") != "working" {
 		return refuse("%s is %s; only a working task takes a handoff", t.id, t.head.text("status"))
 	}
+	if paused(t.head.text("step")) {
+		return refuse("%s is paused; unpause it before handing off", t.id)
+	}
+	if wantStage != t.head.text("stage") {
+		return refuse("%s is at stage %q, not %q; a stale handoff was refused", t.id, t.head.text("stage"), wantStage)
+	}
 	wfName := t.head.text("workflow")
 	if wfName == "" {
 		return refuse("%s has no workflow; handoff is for separate workflows", t.id)
@@ -306,16 +329,19 @@ func handoffCmd(raw []string) error {
 	if index < 0 {
 		return refuse("%s is at stage %q, not a step of workflow %s", t.id, stage, wfName)
 	}
-	if t.head.text("handoff") != "" {
-		return refuse("%s already handed off stage %s; the next step has not started, so fix it and retry", t.id, stage)
-	}
-	kept := filepath.Join(filepath.Dir(t.path), fmt.Sprintf("%s.handoff-%s.md", t.id, stage))
-	if err := writeText(kept, string(data)); err != nil {
-		return err
-	}
-	t.head.set("handoff", filepath.Base(kept))
-	if err := writeText(t.path, render(t.head, t.body)); err != nil {
-		return err
+	if t.head.text("handoff") == "" {
+		kept := filepath.Join(filepath.Dir(t.path), fmt.Sprintf("%s.handoff-%s.md", t.id, stage))
+		if err := writeText(kept, string(data)); err != nil {
+			return err
+		}
+		t.head.set("handoff", filepath.Base(kept))
+		if err := writeText(t.path, render(t.head, t.body)); err != nil {
+			return err
+		}
+	} else {
+		// A recorded handoff whose next step failed to start: retry the
+		// advance without overwriting the output.
+		fmt.Printf("%s: retrying the handoff of %s\n", t.id, stage)
 	}
 	fmt.Printf("%s: %s handed off; starting the next step\n", t.id, stage)
 	// Release the lock before launching: launch takes it again.
@@ -340,13 +366,21 @@ func handoffCmd(raw []string) error {
 func advance(id string, wf workflow, index int) error {
 	if index+1 >= len(wf.steps) || wf.steps[index+1] == "reviewer" {
 		if _, err := update(id, func(cur *task) error {
-			cur.head.set("stage", "reviewer")
-			cur.head.set("handoff", nil)
+			cur.head.set("pending_review", "1")
 			return nil
 		}); err != nil {
 			return err
 		}
-		return reviewCmd([]string{id})
+		if err := reviewCmd([]string{id}); err != nil {
+			return err
+		}
+		_, _ = update(id, func(cur *task) error {
+			cur.head.set("stage", "reviewer")
+			cur.head.set("handoff", nil)
+			cur.head.set("pending_review", nil)
+			return nil
+		})
+		return nil
 	}
 	return launchNext(id, wf, index+1)
 }
@@ -373,9 +407,11 @@ func launchNext(id string, wf workflow, index int) error {
 	argv := roleAgent(step, r, nil, cfg)
 	var previous string
 	if name := t.head.text("handoff"); name != "" {
-		if data, err := os.ReadFile(filepath.Join(filepath.Dir(t.path), name)); err == nil {
-			previous = string(data)
+		data, err := os.ReadFile(filepath.Join(filepath.Dir(t.path), name))
+		if err != nil {
+			return refuse("%s: recorded handoff %s cannot be read: %v", id, name, err)
 		}
+		previous = string(data)
 	}
 	prompt := stepPrompt(t, step, previous)
 	workspace := t.head.text("workspace")

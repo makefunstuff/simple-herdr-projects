@@ -439,6 +439,7 @@ var taskRules = []rule{
 	{"workflow", isStringOrNil, "a workflow name"},
 	{"stage", isStringOrNil, "a workflow stage"},
 	{"handoff", isStringOrNil, "a handoff file"},
+	{"pending_review", isStringOrNil, "a flag"},
 }
 
 var spaceRules = []rule{

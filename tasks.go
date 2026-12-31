@@ -326,6 +326,12 @@ func agentFlag(a *args) ([]any, error) {
 	if !ok || !isStrings(words) {
 		return nil, refuse(`--agent is JSON like ["claude"]`)
 	}
+	for _, w := range words {
+		word, ok := w.(string)
+		if !ok || strings.TrimSpace(word) == "" {
+			return nil, refuse(`--agent is JSON like ["claude"]`)
+		}
+	}
 	return words, nil
 }
 

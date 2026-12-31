@@ -57,7 +57,16 @@ in. shp always adds the task/space identity, lifecycle and review-gate
 instructions, so a custom prompt never drops them. `--agent` on `shp add`
 wins over a role's agent; a role's agent wins over `config.md`.
 
-Use a role on its own with `shp add "Title" --role planner`. A workflow is
+Use a role on its own with `shp add "Title" --role planner`. A role file:
+
+```
+---
+agent: ["pi", "--model", "plan"]
+---
+Read the brief and the repo rules. Write a scoped plan with proof steps.
+Do not edit code; hand it on with shp handoff.
+```
+ A workflow is
 `~/.herdr/simple/workflows/<name>.md`:
 
 ```
@@ -67,7 +76,7 @@ mode: separate
 ---
 ```
 
-`shp add "Title" --workflow plan-build` picks it (not with `--role`).
+`shp add "Title" --workflow plan-build` picks it (not with `--role`). A single-worker workflow uses `mode: single` and `steps: ["planner", "worker"]` the same way. To see which guide is active, `shp show <id>` names the `role`/`workflow`/`stage`, and the prompt itself starts with the identity and lifecycle contract.
 `mode: single` gives one worker every step's instructions in order;
 `mode: separate` launches a distinct agent per step, and each step hands off
 with `shp handoff <id> --file <output>`, which launches the next step (or the

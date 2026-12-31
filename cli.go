@@ -375,7 +375,8 @@ options:
 `
 
 const addHelp = `usage: shp add [-h] [--space SPACE] [--brief BRIEF] [--status {todo,queued}]
-               [--parent PARENT] [--after AFTER] [--agent AGENT]
+               [--parent PARENT] [--after AFTER] [--agent AGENT] [--role ROLE]
+               [--workflow WORKFLOW]
                title
 
 positional arguments:
@@ -533,7 +534,7 @@ options:
   --dry-run   print the report; write nothing
 `
 
-const handoffHelp = `usage: shp handoff [-h] --file FILE id
+const handoffHelp = `usage: shp handoff [-h] --stage STAGE --file FILE id
 
 Hands a separate-workflow step's output to the next agent: shp keeps the
 file beside the task and launches the next step, or the usual review when
@@ -544,6 +545,7 @@ positional arguments:
 
 options:
   -h, --help  show this help message and exit
+  --stage STAGE the current stage, as shp show reports it
   --file FILE the step's output
 `
 

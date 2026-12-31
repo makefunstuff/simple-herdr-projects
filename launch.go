@@ -38,36 +38,34 @@ func workerTerminal(id string) (string, error) {
 	return alive[0], nil
 }
 
-// currentTerminal is the terminal to talk to for a task: its workflow's
-// current stage, or its worker when there is no workflow.
+// currentTerminal is the terminal to talk to for a task: exactly one live
+// terminal for its current workflow stage, or the worker otherwise.
 func currentTerminal(id string) (string, error) {
-	reply, err := hcJSON("ls", "--label", "herdr.task="+id)
+	t, err := loadTask(id)
 	if err != nil {
 		return "", err
 	}
-	terminals, _ := reply["terminals"].([]any)
-	var stage, first string
-	if t, err := loadTask(id); err == nil {
-		stage = t.head.text("stage")
+	if stage := t.head.text("stage"); stage != "" && t.head.text("workflow") != "" {
+		reply, err := hcJSON("ls", "--label", "herdr.task="+id)
+		if err != nil {
+			return "", err
+		}
+		var found []string
+		for _, item := range reply["terminals"].([]any) {
+			terminal, _ := item.(map[string]any)
+			labels, _ := terminal["labels"].(map[string]any)
+			if terminal["state"] == "live" && labels["herdr.stage"] == stage {
+				if address, _ := terminal["address"].(string); address != "" {
+					found = append(found, address)
+				}
+			}
+		}
+		if len(found) != 1 {
+			return "", refuse("%s has %d live terminals for stage %s; say goes only to the current stage", id, len(found), stage)
+		}
+		return found[0], nil
 	}
-	for _, item := range terminals {
-		terminal, _ := item.(map[string]any)
-		if terminal["state"] != "live" {
-			continue
-		}
-		address, _ := terminal["address"].(string)
-		if address == "" {
-			continue
-		}
-		if first == "" {
-			first = address
-		}
-		labels, _ := terminal["labels"].(map[string]any)
-		if stage != "" && labels["herdr.stage"] == stage {
-			return address, nil
-		}
-	}
-	return first, nil
+	return workerTerminal(id)
 }
 
 // liveTerminals are the addresses of the live terminals with all these labels.
@@ -217,6 +215,15 @@ func start(id string, queued bool) (task, error) {
 	if err := startable(t); err != nil {
 		return task{}, err
 	}
+	if t.head.text("workflow") != "" {
+		if _, err := loadWorkflow(t.head.text("workflow")); err != nil {
+			return task{}, err
+		}
+	} else if t.head.text("role") != "" {
+		if _, err := loadRole(t.head.text("role"), true); err != nil {
+			return task{}, err
+		}
+	}
 	live, err := workerTerminal(id)
 	if err != nil {
 		return task{}, err
@@ -342,7 +349,15 @@ func launch(spaceHead header, t task) (string, error) {
 		if err != nil {
 			return "", err
 		}
-		if wfName := t.head.text("workflow"); wfName != "" {
+		if roleName := t.head.text("role"); roleName != "" && t.head.text("workflow") == "" {
+			if r, err := loadRole(roleName, true); err != nil {
+				return "", err
+			} else if len(r.agent) > 0 {
+				argv = r.agent
+			} else {
+				argv = roleAgent(roleName, r, nil, cfg)
+			}
+		} else if wfName := t.head.text("workflow"); wfName != "" {
 			wf, err := loadWorkflow(wfName)
 			if err != nil {
 				return "", err
@@ -404,6 +419,11 @@ func launch(spaceHead header, t task) (string, error) {
 				return nil
 			})
 		}
+	} else if roleName := t.head.text("role"); roleName != "" {
+		_, _ = update(t.id, func(cur *task) error {
+			cur.head.set("stage", roleName)
+			return nil
+		})
 	}
 	return workspace, nil
 }
@@ -415,6 +435,11 @@ func launch(spaceHead header, t task) (string, error) {
 func launchPrompt(t task, taskArgv []string) (string, []string, error) {
 	wfName := t.head.text("workflow")
 	if wfName == "" {
+		if roleName := t.head.text("role"); roleName != "" {
+			if r, err := loadRole(roleName, true); err == nil {
+				return workerContract(t) + "\n" + fillRole(r.body, t), []string{"herdr.role=" + roleName, "herdr.stage=" + roleName}, nil
+			}
+		}
 		return workerPrompt(t), []string{"herdr.role=worker"}, nil
 	}
 	wf, err := loadWorkflow(wfName)

@@ -102,6 +102,21 @@ func TestSingleAndSeparateWorkflows(t *testing.T) {
 		t.Errorf("header workflow: %v", got)
 	}
 
+	// Standalone --role: its prompt and agent reach the launch.
+	os.WriteFile(filepath.Join(roles, "solo.md"), []byte("---\nagent: [\"solo-agent\"]\n---\nSOLO-ROLE {{id}}\n"), 0o644)
+	idSolo := f.addTask("Solo role", "--role", "solo")
+	f.ok("start", idSolo)
+	found := false
+	for _, call := range f.calls("app.log") {
+		joined := strings.Join(call, " ")
+		if strings.Contains(joined, "SOLO-ROLE") && strings.Contains(joined, "solo-agent") {
+			found = true
+		}
+	}
+	if !found {
+		t.Errorf("standalone role not launched with its prompt/agent: %v", f.calls("app.log"))
+	}
+
 	// Separate: first step launches, handoff launches the second, then
 	// a final handoff runs the usual review.
 	id2 := f.addTask("Separate flow", "--workflow", "two")
@@ -111,7 +126,7 @@ func TestSingleAndSeparateWorkflows(t *testing.T) {
 	}
 	plan := filepath.Join(f.state, "plan.md")
 	os.WriteFile(plan, []byte("the plan\n"), 0o644)
-	f.ok("handoff", id2, "--file", plan)
+	f.ok("handoff", id2, "--stage", "planner", "--file", plan)
 	if got := f.header(id2); got["stage"] != "builder" {
 		t.Fatalf("stage after handoff: %v", got)
 	}
@@ -124,7 +139,7 @@ func TestSingleAndSeparateWorkflows(t *testing.T) {
 	os.WriteFile(filepath.Join(f.state, "review.md"), []byte("---\nblocker: 0\nmajor: 0\nminor: 0\n---\nClean.\n"), 0o644)
 	build := filepath.Join(f.state, "build.md")
 	os.WriteFile(build, []byte("built it\n"), 0o644)
-	f.ok("handoff", id2, "--file", build)
+	f.ok("handoff", id2, "--stage", "builder", "--file", build)
 	if got := f.header(id2); got["review"] == nil {
 		t.Errorf("final handoff did not run review: %v", got)
 	}

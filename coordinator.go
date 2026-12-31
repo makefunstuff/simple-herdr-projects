@@ -53,7 +53,8 @@ func coordinatorPrompt(name string, head header, path string) string {
 	}
 	folder := expand(head.text("folder"))
 	prompt := fmt.Sprintf("You are the Assistant for the space %s, working in %s.\n", name, tilde(folder)) +
-		"Read the space file " + tilde(path) + ": its body is the space's brief.\n\n" + body
+		"Read the space file " + tilde(path) + ": its body is the space's brief.\n" +
+		"You never write or edit code, and you never decide acceptance: only the person accepts, marks done, merges or removes a worktree.\n\n" + body
 	if !strings.Contains(body, "{{") {
 		prompt += fmt.Sprintf("\nYour space is %s at %s; its file is %s.\n", name, tilde(folder), tilde(path))
 	}
@@ -104,7 +105,11 @@ func startCoordinator(name string) error {
 		if err != nil {
 			return err
 		}
-		argv = cfg.words("coordinator")
+		if r, err := loadRole("assistant", false); err == nil && len(r.agent) > 0 {
+			argv = r.agent
+		} else {
+			argv = cfg.words("coordinator")
+		}
 	}
 	prompt := coordinatorPrompt(name, head, path)
 	reply, err := herdrApp("tab.new", map[string]any{

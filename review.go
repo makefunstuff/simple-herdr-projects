@@ -58,6 +58,9 @@ func reviewCmd(raw []string) error {
 	if err := reviewable(t); err != nil {
 		return err
 	}
+	if err := workflowGate(t); err != nil {
+		return err
+	}
 	cfg, err := config()
 	if err != nil {
 		return err
@@ -94,7 +97,11 @@ func reviewCmd(raw []string) error {
 		return err
 	}
 	prompt := reviewPrompt(t, spaceHead, head, report)
-	payload := map[string]any{"name": "Review", "folder": worktree, "argv": cfg.words("reviewer"), "task": prompt}
+	reviewerArgv := cfg.words("reviewer")
+	if r, err := loadRole("reviewer", false); err == nil && len(r.agent) > 0 {
+		reviewerArgv = r.agent
+	}
+	payload := map[string]any{"name": "Review", "folder": worktree, "argv": reviewerArgv, "task": prompt}
 	if workspace := t.head.text("workspace"); workspace != "" {
 		payload["space"] = workspace
 	}
@@ -159,6 +166,25 @@ func reviewerWait(terminal, report string) error {
 	return err
 }
 
+// workflowGate refuses review/ready for a separate workflow until the
+// final handoff has put it in review (stage reviewer or pending_review).
+func workflowGate(t task) error {
+	if t.head.text("workflow") == "" {
+		return nil
+	}
+	wf, err := loadWorkflow(t.head.text("workflow"))
+	if err != nil {
+		return err
+	}
+	if wf.mode != "separate" {
+		return nil
+	}
+	if t.head.text("stage") == "reviewer" || t.head.text("pending_review") == "1" {
+		return nil
+	}
+	return refuse("%s is at stage %q of workflow %s; finish the steps with shp handoff before review", t.id, t.head.text("stage"), wf.name)
+}
+
 func reviewedCmd(raw []string) error {
 	a, err := parseArgs(raw, []string{"report"}, nil)
 	if err != nil {
@@ -174,6 +200,9 @@ func reviewedCmd(raw []string) error {
 		return err
 	}
 	if err := reviewable(t); err != nil {
+		return err
+	}
+	if err := workflowGate(t); err != nil {
 		return err
 	}
 	worktree := expand(t.head.text("worktree"))
@@ -272,6 +301,9 @@ func readyCmd(raw []string) error {
 	t, err = update(t.id, func(cur *task) error {
 		if status := cur.head.text("status"); status != "working" {
 			return refuse("%s is %s; only working tasks get ready", cur.id, status)
+		}
+		if err := workflowGate(*cur); err != nil {
+			return err
 		}
 		if err := reviewedNow(*cur, head); err != nil {
 			return err
