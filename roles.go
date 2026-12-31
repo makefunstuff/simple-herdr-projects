@@ -243,9 +243,13 @@ func fillRole(body string, t task) string {
 // workerContract is the lifecycle every worker-shaped prompt carries, however
 // its instructions were written: shp's commands and the review gate stay
 // intact when a person replaces the guide.
-func workerContract(t task) string {
+func workerOpening(t task, launch string) string {
+	return fmt.Sprintf("You are the worker for task %s in space %s. Launch: %s.", t.id, t.space, launch)
+}
+
+func workerContract(t task, launch string) string {
 	return fmt.Sprintf(
-		"You are the worker for task %s in space %s.\n"+
+		workerOpening(t, launch)+"\n"+
 			"Work only in %s on branch %s; do not start other agents.\n"+
 			"Only the person accepts, merges, marks done or removes the worktree.\n"+
 			"The task file is %s: its header is the state, the Markdown below is the brief.\n"+
@@ -273,11 +277,13 @@ func dropLines(body string, drop func(string) bool) string {
 // ownInstructions is a role's body without the lifecycle lines shp gives
 // itself. An override copied from an earlier shipped guide still has them, and
 // they would contradict a separate workflow's handoff.
-func ownInstructions(r roleDef, t task) string {
-	contract := strings.Split(workerContract(t), "\n")
+func ownInstructions(r roleDef, t task, launch string) string {
+	contract := strings.Split(workerContract(t, launch), "\n")
 	var own []string
 	for _, line := range strings.Split(fillRole(r.body, t), "\n") {
-		if line == "" || !slices.Contains(contract, line) {
+		old := strings.HasPrefix(line, "You are the worker for task ") ||
+			(strings.HasPrefix(line, "Work only in ") && strings.HasSuffix(line, "do not start other agents."))
+		if line == "" || !slices.Contains(contract, line) && !old {
 			own = append(own, line)
 		}
 	}
@@ -312,7 +318,7 @@ func stepPrompt(t task, r roleDef, previous string, final bool, launchID string,
 		head += "After a successful handoff, stop: do not edit files again.\n"
 	}
 	head += "These stage instructions take precedence over anything below.\n"
-	body := ownInstructions(r, t)
+	body := ownInstructions(r, t, launchID)
 	if previous != "" {
 		body = "Previous step's handoff:\n" + previous + "\n\n" + body
 	}
@@ -615,7 +621,10 @@ func awaitStagePrompt(terminal string, argv []string) error {
 		if reply["state"] != "live" {
 			break
 		}
-		first, _ := reply["first_message"].(map[string]any)
+		first, ok := reply["first_message"].(map[string]any)
+		if !ok {
+			return refuse("%s: no first-message acknowledgement", terminal)
+		}
 		if first["sent"] == true {
 			if !agentForeground(reply, argv) {
 				return refuse("%s: first message went in but the agent is no longer running", terminal)

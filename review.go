@@ -134,12 +134,15 @@ func runReview(id string, again, finalHandoff bool, reviewer roleDef) error {
 	if _, err := hc("label", terminal, "herdr.task="+id, "herdr.role=reviewer"); err != nil {
 		return err
 	}
-	if err := deliver(terminal, id); err != nil {
+	if err := deliver(terminal, id, reviewerArgv); err != nil && !isFile(report) {
+		if strings.Contains(err.Error(), "exited right after launch") {
+			return refuse("the reviewer in %s ended without writing %s; no round recorded", terminal, report)
+		}
 		return err
 	}
 	kill(previous)
 	fmt.Printf("%s: round %d is with the reviewer in %s\n", id, round, terminal)
-	if err := awaitReport(terminal, report); err != nil {
+	if err := awaitReport(terminal, report, reviewerArgv); err != nil {
 		return err
 	}
 	now, err := gitHead(worktree)
@@ -159,13 +162,8 @@ func runReview(id string, again, finalHandoff bool, reviewer roleDef) error {
 // The previous shipped reviewer guide is still a local override in some
 // homes; its boilerplate conflicts with the fixed rules above it.
 func reviewerInstructions(t task, body string) string {
-	old := map[string]bool{
-		"You review one task's work before it can merge. Read only: never edit files, commit or push.":                                                                    true,
-		"- Read the task, then the diff of its branch against its base, and run the project's checks.":                                                                    true,
-		"- Report each finding with a level: blocker (wrong, breaks something, or unsafe), major (should be fixed before merging), minor (a nit or a later improvement).": true,
-		"- Be concrete: file, line, what is wrong and what to do instead. No praise, no summaries of the diff.":                                                           true,
-	}
-	return dropLines(body, func(line string) bool { return old[line] })
+	oldBan := "You review one task's work before it can merge. Read only: never edit files, commit or push."
+	return dropLines(body, func(line string) bool { return line == oldBan })
 }
 
 // reviewRole treats a reviewer named in a workflow as an explicit selection.
@@ -183,10 +181,10 @@ func reviewRole(t task) (roleDef, error) {
 
 // awaitReport waits for the reviewer's report however long it takes; it gives
 // up only when the reviewer has ended without writing one.
-func awaitReport(terminal, report string) error {
+func awaitReport(terminal, report string, argv []string) error {
 	for !isFile(report) {
 		started := time.Now()
-		err := reviewerWait(terminal, report)
+		err := reviewerWait(terminal, report, argv)
 		if isFile(report) { // written just before the reviewer ended
 			return nil
 		}
@@ -201,12 +199,15 @@ func awaitReport(terminal, report string) error {
 }
 
 // reviewerWait waits once on a reviewer, refusing one that has ended.
-func reviewerWait(terminal, report string) error {
+func reviewerWait(terminal, report string, argv []string) error {
 	reply, err := hcJSON("get", terminal)
 	if err != nil {
 		return err
 	}
-	if reply["state"] != "live" {
+	if reply["state"] != "live" || !agentForeground(reply, argv) {
+		if isFile(report) { // written just before the reviewer ended
+			return nil
+		}
 		return refuse("the reviewer in %s ended without writing %s; no round recorded", terminal, report)
 	}
 	_, err = hcJSON("wait", terminal, "--timeout", "60")

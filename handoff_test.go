@@ -332,8 +332,15 @@ func TestLegacyShippedGuidesAreNotRepeated(t *testing.T) {
 	if strings.Contains(review, "You review one task's work before it can merge") {
 		t.Errorf("legacy reviewer ban kept: %s", review)
 	}
-	wantIn(t, review, "Read only: never edit files except the requested report")
-	wantIn(t, review, "Check the API docs too.")
+	for _, want := range []string{
+		"Read only: never edit files except the requested report",
+		"Read the task, then the diff",
+		"blocker (wrong, breaks something, or unsafe)",
+		"Be concrete",
+		"Check the API docs too.",
+	} {
+		wantIn(t, review, want)
+	}
 }
 
 func TestResumeUsesSavedAssistantArgv(t *testing.T) {
@@ -356,4 +363,170 @@ func TestResumeUsesSavedAssistantArgv(t *testing.T) {
 	}})
 	wantIn(t, f.ok("resume"), "resumed session s-assistant in t20")
 	wantIn(t, f.sent("t20")[0], "claude --model role-model --resume s-assistant")
+}
+
+func TestMalformedLaunchIDCannotEscapeTheStore(t *testing.T) {
+	f := newFixture(t)
+	f.makeSpace("work")
+	secret := filepath.Join(f.store, ".assistant-work.argv.json")
+	if err := os.WriteFile(secret, []byte(`["claude","--token=placeholder"]`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	f.writeTask("WORK-1", "---\nid: WORK-1\ntitle: Bad id\nstatus: todo\nbranch: task/1-bad\nworktree: ~/.herdr/worktrees/work/task-1-bad\nlaunch_id: x/../.assistant-work\n---\nBad.\n")
+	for _, cmd := range [][]string{{"show", "WORK-1"}, {"done", "WORK-1"}} {
+		if got := f.refused(cmd...); !strings.Contains(got, "launch_id") {
+			t.Errorf("%v: %s", cmd, got)
+		}
+	}
+	if _, err := os.Stat(secret); err != nil {
+		t.Errorf("malformed launch_id removed another argv file: %v", err)
+	}
+}
+
+func TestOrphanedWorkerBlocksRestartUntilStopped(t *testing.T) {
+	f := newFixture(t)
+	f.makeSpace("work")
+	id := f.addTask("Orphan")
+	f.fact("label_fails", true)
+	f.fact("ls.json", map[string]any{"terminals": []any{map[string]any{"address": "t9", "state": "live"}}})
+	wantIn(t, f.refused("start", id), "still live")
+	if got := f.header(id); got["status"] != "working" || got["orphan"] != "t9" {
+		t.Fatalf("orphan not recorded: %v", got)
+	}
+	f.setStatus(id, "todo")
+	wantIn(t, f.refused("start", id), "unfinished launch left terminal")
+	f.fact("ls.json", map[string]any{"terminals": []any{}})
+	f.unset("label_fails")
+	f.ok("start", id)
+	if got := f.header(id); got["status"] != "working" || got["orphan"] != nil {
+		t.Errorf("restart did not clear the orphan: %v", got)
+	}
+}
+
+func TestFastReviewerReportStillRecords(t *testing.T) {
+	f := newFixture(t)
+	f.makeSpace("work")
+	id := f.addTask("Fast reviewer")
+	f.ok("start", id)
+	worktree := f.worktree(id)
+	if err := os.WriteFile(filepath.Join(worktree, "x.txt"), []byte("x\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	f.gitAt(worktree, "add", ".")
+	f.gitAt(worktree, "-c", "user.name=Test", "-c", "user.email=[EMAIL]", "commit", "-qm", "x")
+	if err := os.WriteFile(filepath.Join(f.state, "review.md"), []byte("---\nblocker: 0\nmajor: 0\nminor: 0\n---\nClean.\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	f.fact("reviewer_exited", true)
+	f.ok("review", id)
+	wantField(t, f.header(id), "review", float64(1))
+}
+
+func TestSingleWorkflowRequiresConfirmedAgentOnStart(t *testing.T) {
+	f := newFixture(t)
+	f.makeSpace("work")
+	f.writeStore("workflows/one.md", "---\nsteps: [\"worker\"]\nmode: single\n---\n")
+	id := f.addTask("Single shell", "--workflow", "one")
+	shellReply := shell("t9", nil)
+	shellReply["first_message"] = map[string]any{"sent": true}
+	f.fact("get.json", shellReply)
+	wantIn(t, f.refused("start", id), "no longer running")
+	if len(f.sent("t9")) != 0 || f.header(id)["status"] != "todo" {
+		t.Fatal("single worker prompt reached a shell or task was not restored")
+	}
+}
+
+func TestLegacyWorkerUsesConfigNotNewRoleOverride(t *testing.T) {
+	f := newFixture(t)
+	f.writeConfig("---\nworker: [\"pi\"]\n---\n")
+	f.makeSpace("work")
+	f.writeStore("roles/worker.md", "---\nagent: [\"claude\",\"--model\",\"other\"]\n---\nNew guide.\n")
+	id := f.addTask("Legacy worker")
+	f.setStatus(id, "working")
+	f.worker(id)
+	f.ok("ask", id, "Which check?")
+	f.fact("get.json", map[string]any{"state": "live", "pid": 1,
+		"foreground": map[string]any{"pid": 2, "name": "pi", "argv": []any{"pi"}}})
+	f.ok("say", id, "Use tests")
+	if !hasCall(f.calls("hc.log"), "send", "--", "t9", "Use tests") {
+		t.Error("legacy worker was not answered with its launch argv")
+	}
+}
+
+func TestLegacyAssistantUsesConfigNotNewRoleOverride(t *testing.T) {
+	f := newFixture(t)
+	f.writeConfig(claudeConfig)
+	f.makeSpace("work")
+	f.ok("space", "start", "work")
+	if err := os.Remove(filepath.Join(f.store, ".assistant-work.argv.json")); err != nil {
+		t.Fatal(err)
+	}
+	f.writeStore("roles/assistant.md", "---\nagent: [\"pi\"]\n---\nNew guide.\n")
+	spaceHead, _, err := parseFile(filepath.Join(f.store, "spaces", "work.md"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	workspace := spaceHead.text("herdr_space")
+	f.transcript(f.repo, "s-assistant", "You are the Assistant for the space work.", time.Hour)
+	f.fact("ls.json", map[string]any{"terminals": []any{
+		shell("t20", map[string]any{"herdr.role": "coordinator", "herdr.space": workspace}),
+	}})
+	wantIn(t, f.ok("resume"), "resumed session s-assistant in t20")
+	wantIn(t, f.sent("t20")[0], "claude --model opus --permission-mode auto --resume s-assistant")
+}
+
+func TestInvalidSingleStageRefusedBeforeLaunch(t *testing.T) {
+	f := newFixture(t)
+	f.makeSpace("work")
+	f.writeStore("workflows/one.md", "---\nsteps: [\"planner\", \"worker\"]\nmode: single\n---\n")
+	f.writeStore("roles/planner.md", "Plan it.\n")
+	id := f.addTask("Bad stage", "--workflow", "one")
+	data, err := os.ReadFile(f.taskPath(id))
+	if err != nil {
+		t.Fatal(err)
+	}
+	text := strings.Replace(string(data), "status: todo\n", "status: todo\nstage: ghost\n", 1)
+	if err := os.WriteFile(f.taskPath(id), []byte(text), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	wantIn(t, f.refused("start", id), "not a worker step")
+	if worktree := f.worktree(id); exists(worktree) {
+		t.Errorf("refused start created worktree %s", worktree)
+	}
+}
+
+func TestResumeSingleWorkflowMatchesLaunchID(t *testing.T) {
+	f := newFixture(t)
+	f.writeConfig(claudeConfig)
+	f.makeSpace("work")
+	f.writeStore("workflows/one.md", "---\nsteps: [\"planner\", \"worker\"]\nmode: single\n---\n")
+	f.writeStore("roles/planner.md", "Plan it.\n")
+	id := f.addTask("Single resume", "--workflow", "one")
+	f.ok("start", id)
+	_, prompts := f.agentLaunches(id)
+	firstLine, _, _ := strings.Cut(prompts[0], "\n")
+	f.transcript(f.worktree(id), "s-old", "You are the worker for task "+id+" in space work.", time.Minute)
+	f.transcript(f.worktree(id), "s-single", firstLine+".\n", time.Hour)
+	f.fact("ls.json", map[string]any{"terminals": []any{
+		shell("t9", map[string]any{"herdr.role": "worker", "herdr.task": id}),
+	}})
+	wantIn(t, f.ok("resume"), "resumed session s-single in t9")
+}
+
+func TestStandaloneRoleResumeMatchesLaunchID(t *testing.T) {
+	f := newFixture(t)
+	f.writeConfig(claudeConfig)
+	f.makeSpace("work")
+	f.writeStore("roles/builder.md", "---\nagent: [\"claude\",\"--model\",\"build-model\"]\n---\nBuild.\n")
+	id := f.addTask("Standalone resume", "--role", "builder")
+	f.ok("start", id)
+	_, prompts := f.agentLaunches(id)
+	firstLine, _, _ := strings.Cut(prompts[0], "\n")
+	f.transcript(f.worktree(id), "s-old", "You are the worker for task "+id+" in space work.", time.Minute)
+	f.transcript(f.worktree(id), "s-role", firstLine+".\n", time.Hour)
+	f.fact("ls.json", map[string]any{"terminals": []any{
+		shell("t9", map[string]any{"herdr.role": "worker", "herdr.task": id}),
+	}})
+	wantIn(t, f.ok("resume"), "resumed session s-role in t9")
+	wantIn(t, f.sent("t9")[0], "claude --model build-model --resume s-role")
 }

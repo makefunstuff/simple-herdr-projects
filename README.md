@@ -91,9 +91,10 @@ Select it with `shp add "Title" --workflow plan-build-one`. Neither workflow
 selector can be combined with `--role`. A workflow is copied into the task
 when it is added, so editing the file later does not change running tasks.
 
-`mode: single` gives one worker every step's instructions in order and launches
-no other agent; the worker reports its current step with
-`shp status <id> --stage <step>`. `mode: separate` launches a distinct agent
+`mode: single` gives one worker every step's instructions in order; that worker
+performs all the steps, reports each stage in order with
+`shp status <id> --stage <step>`, and runs `shp review <id>` to launch a
+separate reviewer before `shp ready`. `mode: separate` launches a distinct agent
 per step, using each role's `agent` or the config defaults, and each step hands off with
 `shp handoff <id> --stage <current-stage> --launch <launch-id> --file <output>`.
 That launches the next step as a fresh agent, and the final handoff runs the

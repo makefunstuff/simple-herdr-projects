@@ -10,6 +10,7 @@ import (
 	"maps"
 	"os"
 	"path/filepath"
+	"regexp"
 	"slices"
 	"strconv"
 	"strings"
@@ -469,6 +470,16 @@ type rule struct {
 	want string
 }
 
+var launchIDPattern = regexp.MustCompile(`^[0-9a-f]{6}$`)
+
+func isLaunchIDOrNil(value any) bool {
+	if value == nil {
+		return true
+	}
+	text, ok := value.(string)
+	return ok && launchIDPattern.MatchString(text)
+}
+
 var taskRules = []rule{
 	{"title", isString, "a string"},
 	{"branch", isStringOrNil, "a branch"},
@@ -493,10 +504,11 @@ var taskRules = []rule{
 	{"workflow", isStringOrNil, "a workflow name"},
 	{"stage", isStringOrNil, "a workflow stage"},
 	{"handoff", isStringOrNil, "a handoff file"},
-	{"launch_id", isStringOrNil, "an id"},
+	{"launch_id", isLaunchIDOrNil, "a hex launch id"},
 	{"successor", isStringOrNil, "a terminal"},
 	{"previous_stage", isStringOrNil, "a role name"},
-	{"previous_launch", isStringOrNil, "an id"},
+	{"previous_launch", isLaunchIDOrNil, "a hex launch id"},
+	{"orphan", isStringOrNil, "a terminal"},
 	{"reviewed", isStringOrNil, "a flag"},
 	{"workflow_steps", isStringsOrNil, "a list of role names"},
 	{"workflow_mode", isStringOrNil, "single or separate"},

@@ -164,8 +164,21 @@ func fakeHC(state string, args []string) int {
 func fakeTerminal(state, address string) map[string]any {
 	reply := map[string]any{"state": "live", "first_message": map[string]any{"sent": true}}
 	if argv, _ := fact(state, "argv-"+address).([]any); len(argv) > 0 {
-		reply["pid"] = 1
-		reply["foreground"] = map[string]any{"pid": 2, "name": argv[0], "argv": argv}
+		words, _ := asStrings(argv)
+		for len(words) > 0 && filepath.Base(words[0]) == "env" {
+			words = words[1:]
+			for len(words) > 0 && (strings.Contains(words[0], "=") || strings.HasPrefix(words[0], "-")) {
+				words = words[1:]
+			}
+		}
+		if len(words) > 0 {
+			reply["pid"] = 1
+			reply["foreground"] = map[string]any{"pid": 2, "name": filepath.Base(words[0]), "argv": words}
+		}
+	}
+	if address == "t10" && exists(filepath.Join(state, "reviewer_exited")) {
+		reply["state"] = "finished"
+		reply["first_message"] = map[string]any{"sent": true}
 	}
 	listed, _ := fact(state, "ls.json").(map[string]any)
 	all, _ := listed["terminals"].([]any)
@@ -216,8 +229,10 @@ func fakeApp(state string, args []string) int {
 	}
 	switch {
 	case args[1] == "tab.new" && strings.Contains(args[2], `"name":"Assistant"`):
+		fakeLaunch(state, "t20", args[2])
 		fmt.Println(`{"space": "sp-repo", "tab": "tb-assistant", "terminal": "t20"}`)
 	case args[1] == "tab.new" && strings.Contains(args[2], `"name":"Review"`):
+		fakeLaunch(state, "t10", args[2])
 		return fakeReviewer(state, args[2])
 	case args[1] == "tab.new" && exists(filepath.Join(state, "tabs_fail")):
 		fmt.Println(`{"error": "no such space"}`)
@@ -1322,7 +1337,9 @@ worktree: %s
 		f.makeSpace("work")
 		id := f.addTask("Add a search box")
 		f.fact("get.json", map[string]any{"state": "live", "first_message": map[string]any{"sent": false, "reason": "timeout"}})
-		f.fact("get_after_wait.json", map[string]any{"state": "live", "first_message": map[string]any{"sent": true}})
+		f.fact("get_after_wait.json", map[string]any{"state": "live", "pid": 1,
+			"foreground":    map[string]any{"pid": 2, "name": "pi", "argv": []any{"pi"}},
+			"first_message": map[string]any{"sent": true}})
 		f.ok("start", id)
 		if calls := f.calls("hc.log"); !hasCall(calls, "read", "t9") || !hasCall(calls, "wait", "t9", "--timeout", "1") {
 			t.Errorf("first-message checks: %v", calls)
@@ -1332,16 +1349,21 @@ worktree: %s
 		}
 	})
 
-	t.Run("a null first message is not resent", func(t *testing.T) {
+	t.Run("a missing first-message acknowledgement fails safely", func(t *testing.T) {
 		f := newFixture(t)
 		f.makeSpace("work")
 		id := f.addTask("Add a search box")
 		f.fact("get.json", map[string]any{"state": "live", "first_message": nil})
-		f.ok("start", id)
+		if got := f.refused("start", id); !strings.Contains(got, "no first-message acknowledgement") {
+			t.Errorf("%q", got)
+		}
 		for _, call := range f.calls("hc.log") {
 			if call[0] == "send" {
 				t.Errorf("unexpected send %v", call)
 			}
+		}
+		if status := f.header(id)["status"]; status != "todo" {
+			t.Errorf("status %v", status)
 		}
 	})
 

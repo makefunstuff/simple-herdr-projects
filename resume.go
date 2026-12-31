@@ -153,13 +153,11 @@ func agentTabs() (tabs []agentTab, failed bool, err error) {
 			continue
 		}
 		if !ok {
-			r, err := loadRole("assistant", false)
-			if err != nil {
-				fmt.Printf("space %s's Assistant: could not: %v\n", s.name, err)
-				failed = true
-				continue
+			// Legacy Assistant: its space override or the coordinator config.
+			argv = s.head.words("coordinator")
+			if len(argv) == 0 {
+				argv = cfg.words("coordinator")
 			}
-			argv = roleAgent("assistant", r, s.head.words("coordinator"), cfg)
 		}
 		for _, terminal := range alive {
 			tabs = append(tabs, agentTab{
@@ -184,6 +182,9 @@ func agentTabs() (tabs []agentTab, failed bool, err error) {
 		}
 		labels := []string{"herdr.role=worker", "herdr.task=" + t.id}
 		opening := "You are the worker for task " + t.id + " "
+		if launch := t.head.text("launch_id"); launch != "" {
+			opening = workerOpening(t, launch)
+		}
 		separate, err := taskSeparate(t)
 		if err != nil {
 			fmt.Printf("%s: could not: %v\n", t.id, err)

@@ -138,7 +138,7 @@ func startCoordinator(name string) error {
 	if _, err := hc("label", terminal, "herdr.role=coordinator"); err != nil {
 		return failedAssistant(terminal, name, err)
 	}
-	if err := deliver(terminal, name); err != nil {
+	if err := deliver(terminal, name, argv); err != nil {
 		return failedAssistant(terminal, name, err)
 	}
 

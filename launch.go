@@ -175,19 +175,30 @@ func makeWorktree(spaceHead header, t task) error {
 	return err
 }
 
-// deliver waits for native delivery to settle. It never types a task into the terminal.
-func deliver(terminal, id string) error {
+// deliver waits for native delivery to settle, checking that the agent shp
+// launched is running. It never types a task into a terminal.
+func deliver(terminal, id string, argv []string) error {
 	var first map[string]any
 	for check := range 4 {
 		reply, err := hcJSON("get", terminal)
 		if err != nil {
 			return err
 		}
-		first, _ = reply["first_message"].(map[string]any)
-		if sent, _ := first["sent"].(bool); first == nil || sent {
+		if reply["state"] != "live" {
+			return refuse("%s: the agent exited right after launch", id)
+		}
+		ack, ok := reply["first_message"].(map[string]any)
+		if !ok {
+			return refuse("%s: no first-message acknowledgement from %s", id, terminal)
+		}
+		first = ack
+		if sent, _ := first["sent"].(bool); sent {
+			if !agentForeground(reply, argv) {
+				return refuse("%s: the first message went in but the agent is no longer running", id)
+			}
 			return nil
 		}
-		if check == 3 || reply["state"] != "live" || foreground(reply) == "" {
+		if check == 3 || foreground(reply) == "" {
 			break
 		}
 		if _, err := hc("read", terminal); err != nil {
@@ -233,6 +244,9 @@ func start(id string, queued bool) (task, error) {
 		return task{}, err
 	}
 	if err := noSuccessor(t); err != nil {
+		return task{}, err
+	}
+	if err := noOrphan(t); err != nil {
 		return task{}, err
 	}
 	if plan.separate {
@@ -395,6 +409,15 @@ func taskArgv(t task, cfg header) ([]string, error) {
 			return argv, checkArgv(t.id, argv)
 		}
 	}
+	// Tasks launched before argv snapshots keep the agent they were launched
+	// with: their own override or the worker config, never a newer role file.
+	if t.head.text("launch_id") == "" && t.head.text("workflow") == "" && t.head.text("role") == "" {
+		argv := t.head.words("agent")
+		if len(argv) == 0 {
+			argv = cfg.words("worker")
+		}
+		return argv, checkArgv(t.id, argv)
+	}
 	r, err := taskRole(t)
 	if err != nil {
 		return nil, err
@@ -422,11 +445,11 @@ func workerStage(t task, wf workflow) (string, error) {
 	if wf.mode == "separate" && len(t.head.words("agent")) != 0 {
 		return "", refuse("%s: separate workflows use per-role argv, not a task agent override", t.id)
 	}
-	if stage == "" || wf.mode == "single" {
-		stage = wf.steps[0]
-	}
-	if !slices.Contains(wf.steps, stage) || stage == "reviewer" {
+	if stage != "" && (!slices.Contains(wf.steps, stage) || stage == "reviewer") {
 		return "", refuse("%s: saved stage %q is not a worker step of %s", t.id, stage, wf.name)
+	}
+	if stage == "" {
+		stage = wf.steps[0]
 	}
 	return stage, nil
 }
@@ -453,7 +476,7 @@ func prepareLaunch(t task) (workerLaunch, error) {
 		if err != nil {
 			return p, err
 		}
-		p.prompt = workerContract(t) + "\n" + ownInstructions(selected, t)
+		p.prompt = workerContract(t, p.launchID) + "\n" + ownInstructions(selected, t, p.launchID)
 	} else {
 		wf, err := workflowForTask(t)
 		if err != nil {
@@ -474,7 +497,7 @@ func prepareLaunch(t task) (workerLaunch, error) {
 				selected = r
 			}
 			if !p.separate {
-				parts = append(parts, "Step "+name+":\n"+ownInstructions(r, t))
+				parts = append(parts, "Step "+name+":\n"+ownInstructions(r, t, p.launchID))
 			}
 		}
 		if p.separate {
@@ -492,7 +515,7 @@ func prepareLaunch(t task) (workerLaunch, error) {
 			p.prompt = stepPrompt(t, selected, previous, stage == lastWorkingStep(wf), p.launchID, "")
 			p.labels = []string{"herdr.role=" + stage, "herdr.stage=" + stage, "herdr.launch=" + p.launchID}
 		} else {
-			p.prompt = workerContract(t) + "\nFollow these steps in order. As you begin each one, run: shp status " + t.id + " --stage <step>\n"
+			p.prompt = workerContract(t, p.launchID) + "\nFollow these steps in order. As you begin each one, run: shp status " + t.id + " --stage <step>\n"
 			if saved := t.head.text("stage"); saved != "" {
 				p.prompt += "An earlier session had reached " + saved + "; check its work and continue from there.\n"
 			}
@@ -569,6 +592,7 @@ func launch(spaceHead header, t task, plan workerLaunch) (string, string, error)
 			recorded = workspace
 		}
 		cur.head.set("workspace", recorded)
+		cur.head.set("orphan", nil)
 		return nil
 	}); err != nil {
 		return workspace, terminal, err
@@ -577,7 +601,7 @@ func launch(spaceHead header, t task, plan workerLaunch) (string, string, error)
 		if err := awaitStagePrompt(terminal, plan.argv); err != nil {
 			return workspace, terminal, err
 		}
-	} else if err := deliver(terminal, t.id); err != nil {
+	} else if err := deliver(terminal, t.id, plan.argv); err != nil {
 		return workspace, terminal, err
 	}
 	reply, err = hcJSON("get", terminal)
@@ -604,6 +628,29 @@ func launch(spaceHead header, t task, plan workerLaunch) (string, string, error)
 		removeLaunchArgv(t.id, old)
 	}
 	return workspace, terminal, nil
+}
+
+// markOrphan names a terminal a failed launch could not stop, so no retry
+// starts another writer while it may still be live.
+func markOrphan(id, terminal string) error {
+	_, err := update(id, func(cur *task) error {
+		if cur.head.text("status") == "working" {
+			cur.head.set("orphan", terminal)
+		}
+		return nil
+	})
+	return err
+}
+
+func noOrphan(t task) error {
+	terminal := t.head.text("orphan")
+	if terminal == "" {
+		return nil
+	}
+	if err := confirmStopped(terminal); err != nil {
+		return refuse("%s: an unfinished launch left terminal %s: %v", t.id, terminal, err)
+	}
+	return nil
 }
 
 // stopTerminal kills a terminal and confirms it is gone, so nothing else is
@@ -644,6 +691,11 @@ func release(before task, previous, workspace, terminal, launchID string) error 
 		}
 	}
 	if err != nil {
+		if terminal != "" {
+			if orphanErr := markOrphan(before.id, terminal); orphanErr != nil {
+				return errors.Join(err, orphanErr)
+			}
+		}
 		return err
 	}
 	unlock, err := lock()
@@ -658,7 +710,7 @@ func release(before task, previous, workspace, terminal, launchID string) error 
 	if t.head.text("status") != "working" {
 		return nil
 	}
-	for _, key := range []string{"workspace", "role", "stage", "launch_id"} {
+	for _, key := range []string{"workspace", "role", "stage", "launch_id", "orphan"} {
 		if before.head.has(key) {
 			t.head.set(key, before.head.val(key))
 			continue
