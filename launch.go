@@ -612,20 +612,22 @@ func launch(spaceHead header, t task, plan workerLaunch) (string, string, error)
 	}); err != nil {
 		return workspace, terminal, err
 	}
+	worker := agent{argv: plan.argv, folder: expand(t.head.text("worktree"))}
 	var ackPID int
 	if plan.separate {
-		ackPID, err = awaitMessage(terminal, t.id, plan.argv, plan.prompt, successorAttempts, reply)
+		ackPID, err = awaitMessage(terminal, t.id, worker, plan.prompt, successorAttempts, reply)
 		if err != nil {
 			return workspace, terminal, err
 		}
-	} else if ackPID, err = awaitMessage(terminal, t.id, plan.argv, plan.prompt, deliveryAttempts, reply); err != nil {
+	} else if ackPID, err = awaitMessage(terminal, t.id, worker, plan.prompt, deliveryAttempts, reply); err != nil {
 		return workspace, terminal, err
 	}
 	reply, err = hcJSON("get", terminal)
 	if err != nil {
 		return workspace, terminal, err
 	}
-	if reply["state"] != "live" || !agentForegroundFor(reply, plan.argv, textHash(plan.prompt), "", "", "", ackPID) {
+	worker.promptHash, worker.pid = textHash(plan.prompt), ackPID
+	if !worker.runsIn(reply) {
 		return workspace, terminal, refuse("%s: the worker is not running the acknowledged agent", t.id)
 	}
 	if len(t.head.list("asks")) > 0 {

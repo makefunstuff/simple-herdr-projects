@@ -70,6 +70,16 @@ func coordinatorPrompt(name string, head header, path, body string) string {
 // startCoordinator opens a space's Assistant in its Herdr space, in the
 // Assistant tab, and points it at the space file.
 func startCoordinator(name string) error {
+	// One start at a time per space: the live check, the argv snapshot, the
+	// launch and any cleanup belong together.
+	if !spaceName.MatchString(name) {
+		return refuse("invalid space name %q", name)
+	}
+	unlock, err := lockStoreFile(".assistant-"+name+".lock", "space "+name, true)
+	if err != nil {
+		return err
+	}
+	defer unlock()
 	path, head, _, err := loadSpace(name)
 	if err != nil {
 		return err
@@ -155,7 +165,7 @@ func startCoordinator(name string) error {
 	if _, err := hc("label", terminal, "herdr.role=coordinator", "herdr.space_name="+name); err != nil {
 		return failedAssistant(terminal, name, err)
 	}
-	if _, err := awaitMessage(terminal, name, argv, prompt, deliveryAttempts, reply); err != nil {
+	if _, err := awaitMessage(terminal, name, agent{argv: argv, folder: folder}, prompt, deliveryAttempts, reply); err != nil {
 		return failedAssistant(terminal, name, err)
 	}
 

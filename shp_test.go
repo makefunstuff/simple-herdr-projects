@@ -120,14 +120,16 @@ func fakeHC(state string, args []string) int {
 			}
 		}
 		terminals := []any{}
+		var all []any
 		if listed := fact(state, "ls.json"); listed != nil {
-			all, _ := listed.(map[string]any)["terminals"].([]any)
-			for _, item := range all {
-				terminal, _ := item.(map[string]any)
-				address, _ := terminal["address"].(string)
-				if matchesLabels(terminal, wanted) && !exists(filepath.Join(state, "killed-"+address)) {
-					terminals = append(terminals, map[string]any{"address": terminal["address"], "state": terminal["state"]})
-				}
+			all, _ = listed.(map[string]any)["terminals"].([]any)
+		}
+		all = append(all, labelledTerminals(state)...)
+		for _, item := range all {
+			terminal, _ := item.(map[string]any)
+			address, _ := terminal["address"].(string)
+			if matchesLabels(terminal, wanted) && !exists(filepath.Join(state, "killed-"+address)) {
+				terminals = append(terminals, map[string]any{"address": terminal["address"], "state": terminal["state"]})
 			}
 		}
 		printJSON(map[string]any{"terminals": terminals})
@@ -138,6 +140,19 @@ func fakeHC(state string, args []string) int {
 		if exists(filepath.Join(state, "label_fails")) {
 			fmt.Fprintln(os.Stderr, "no such terminal")
 			return 1
+		}
+		if exists(filepath.Join(state, "track_labels")) {
+			// hc ls and get then list the terminal with its labels.
+			labels := map[string]any{}
+			for _, pair := range args[2:] {
+				key, value, _ := strings.Cut(pair, "=")
+				labels[key] = value
+			}
+			if strings.HasPrefix(fmt.Sprint(labels["herdr.role"]), "coordinator") {
+				labels["herdr.space"] = "sp-repo"
+			}
+			data, _ := json.Marshal(map[string]any{"address": args[1], "state": "live", "labels": labels})
+			_ = os.WriteFile(filepath.Join(state, "labelled-"+args[1]), data, 0o644)
 		}
 		fmt.Println("{}")
 	case "kill":
@@ -172,6 +187,20 @@ func fakeHC(state string, args []string) int {
 
 // fakeTerminal is what hc get says of a terminal: its ls.json entry, if it
 // has one, running Claude once a claude command was sent to it.
+// labelledTerminals are the terminals the fake hc label recorded.
+func labelledTerminals(state string) []any {
+	var terminals []any
+	paths, _ := filepath.Glob(filepath.Join(state, "labelled-*"))
+	for _, path := range paths {
+		var terminal map[string]any
+		data, _ := os.ReadFile(path)
+		if json.Unmarshal(data, &terminal) == nil {
+			terminals = append(terminals, terminal)
+		}
+	}
+	return terminals
+}
+
 func fakeTerminal(state, address string) map[string]any {
 	reply := map[string]any{"state": "live"}
 	if argv, _ := fact(state, "argv-"+address).([]any); len(argv) > 0 {
@@ -202,7 +231,7 @@ func fakeTerminal(state, address string) map[string]any {
 	}
 	listed, _ := fact(state, "ls.json").(map[string]any)
 	all, _ := listed["terminals"].([]any)
-	for _, item := range all {
+	for _, item := range append(labelledTerminals(state), all...) {
 		if terminal, _ := item.(map[string]any); terminal["address"] == address {
 			for key, value := range terminal {
 				reply[key] = value
@@ -278,6 +307,9 @@ func fakeApp(state string, args []string) int {
 	}
 	switch {
 	case args[1] == "tab.new" && strings.Contains(args[2], `"name":"Assistant"`):
+		if exists(filepath.Join(state, "app_slow")) {
+			time.Sleep(time.Second)
+		}
 		address := "t20"
 		if exists(filepath.Join(state, "assistant_started")) {
 			address = "t21"

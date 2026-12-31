@@ -8,6 +8,7 @@ import (
 	"os"
 	"path/filepath"
 	"regexp"
+	"slices"
 	"strconv"
 	"strings"
 )
@@ -367,12 +368,12 @@ func workerContract(t task, launch string) string {
 			"Work only in %s on branch %s; do not start other agents.\n"+
 			"Only the person accepts, merges, marks done or removes the worktree.\n"+
 			"The task file is %s: its header is the state, the Markdown below is the brief.\n"+
-			"Report with: shp status %s --progress <0-100> --step \"<what you are doing>\" --left <e.g. 20m>\n"+
-			"If you need the person, run: shp ask %s \"<your question>\" and wait for the answer here.\n"+
+			"Report with: shp status %s --launch %s --progress <0-100> --step \"<what you are doing>\" --left <e.g. 20m>\n"+
+			"If you need the person, run: shp ask %s --launch %s \"<your question>\" and wait for the answer here.\n"+
 			"When your work is committed, run: shp review %s. Its \"to fix\" count (findings at or above must_fix, stored as blocking in shp show %s --json) is what to fix; commit and review again until it is 0, then run: shp ready %s --summary \"<what the person can now do, with verification evidence and outstanding limitations>\".\n"+
 			"Review refuses past the rounds limit; then ask the person: only a person passes --again.\n",
 		expand(t.head.text("worktree")), t.head.text("branch"), tilde(t.path),
-		t.id, t.id, t.id, t.id, t.id)
+		t.id, launch, t.id, launch, t.id, t.id, t.id)
 }
 
 // dropLines removes boilerplate lines from a guide; blank runs are kept short.
@@ -400,10 +401,12 @@ func ownInstructions(r roleDef, t task, launch string) string {
 		expand(t.head.text("worktree")), t.head.text("branch"))
 	oldReview := fmt.Sprintf("When your work is committed, run: shp review %s. Fix what a round finds, commit and review again.", t.id)
 	oldReady := fmt.Sprintf("Once a round leaves nothing to fix, run: shp ready %s --summary \"<what the person can now do>\".", t.id)
+	oldStatus := fmt.Sprintf("Report with: shp status %s --progress <0-100> --step \"<what you are doing>\" --left <e.g. 20m>", t.id)
+	oldAsk := fmt.Sprintf("If you need the person, run: shp ask %s \"<your question>\" and wait for the answer here.", t.id)
 	var own []string
 	for _, line := range strings.Split(fillRole(r.body, t), "\n") {
 		trimmed := strings.TrimSpace(line)
-		old := trimmed == oldOpening || trimmed == oldWork || trimmed == oldReview || trimmed == oldReady
+		old := slices.Contains([]string{oldOpening, oldWork, oldReview, oldReady, oldStatus, oldAsk}, trimmed)
 		if trimmed == "" || !contract[trimmed] && !old {
 			own = append(own, line)
 		}
@@ -694,7 +697,8 @@ func launchNext(t task, wf workflow, r roleDef, argv []string, previous string) 
 	if _, err := hc("label", terminal, "herdr.task="+t.id, "herdr.role="+step, "herdr.stage="+step, "herdr.launch="+launchID); err != nil {
 		return fail(err)
 	}
-	ackPID, err := awaitMessage(terminal, id, argv, prompt, successorAttempts, tabReply)
+	successor := agent{argv: argv, folder: expand(t.head.text("worktree"))}
+	ackPID, err := awaitMessage(terminal, id, successor, prompt, successorAttempts, tabReply)
 	if err != nil {
 		return fail(err)
 	}
@@ -702,7 +706,8 @@ func launchNext(t task, wf workflow, r roleDef, argv []string, previous string) 
 	if err != nil {
 		return fail(err)
 	}
-	if live["state"] != "live" || !agentForegroundFor(live, argv, textHash(prompt), "", "", "", ackPID) {
+	successor.promptHash, successor.pid = textHash(prompt), ackPID
+	if !successor.runsIn(live) {
 		return fail(refuse("%s: the successor is not running the acknowledged agent", id))
 	}
 	pid := ackPID

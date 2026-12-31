@@ -30,10 +30,10 @@ func reviewPrompt(t task, spaceHead header, head, report, reviewer string, final
 		handoff = "Read the implementer's handoff alongside the task: " + tilde(filepath.Join(filepath.Dir(t.path), t.id+".handoff-"+t.head.text("stage")+".md")) + "\n"
 	}
 	return fmt.Sprintf(
-		"You review task %s, %q. Read only: never edit files except the requested report; never commit or push.\n"+
+		"You review task %s, %q. Read only: never edit files except the requested report and its temporary file; never commit or push.\n"+
 			"%s\n"+
 			"The task file is %s. Review commit %s in %s: git diff %s...HEAD. Checks: %s.\n%s"+
-			"Write your report to %s: first a header of counts,\n"+
+			"Write the whole report to %[10]s.tmp, then rename it to %[10]s in one step (mv): shp takes the report the moment that name appears. First a header of counts,\n"+
 			"---\nblocker: <n>\nmajor: <n>\nminor: <n>\n---\n"+
 			"then each finding with its level, file, line and what to do. The counts must match the listed findings. Then stop.",
 		t.id, t.head.text("title"), fillRole(reviewer, t), tilde(t.path), head, expand(t.head.text("worktree")),
@@ -144,7 +144,7 @@ func runReview(id string, again, finalHandoff bool, reviewer roleDef, cfg header
 	if _, err := hc("label", terminal, "herdr.task="+id, "herdr.role=reviewer"); err != nil {
 		return cleanupTerminal(terminal, err)
 	}
-	if _, err := awaitMessage(terminal, id, reviewerArgv, prompt, deliveryAttempts, reply); err != nil {
+	if _, err := awaitMessage(terminal, id, agent{argv: reviewerArgv, folder: worktree}, prompt, deliveryAttempts, reply); err != nil {
 		if isFile(report) && reviewerExitedAfterDelivery(terminal, reply) {
 			// A fast reviewer wrote its report and exited; that delivery is confirmed.
 		} else if strings.Contains(err.Error(), "exited right after launch") && !isFile(report) {
@@ -155,7 +155,7 @@ func runReview(id string, again, finalHandoff bool, reviewer roleDef, cfg header
 	}
 	kill(previous)
 	fmt.Printf("%s: round %d is with the reviewer in %s\n", id, round, terminal)
-	if err := awaitReport(terminal, report, reviewerArgv, prompt); err != nil {
+	if err := awaitReport(terminal, report, agent{argv: reviewerArgv, folder: worktree, promptHash: textHash(prompt)}); err != nil {
 		return err
 	}
 	now, err := gitHead(worktree)
@@ -194,10 +194,10 @@ func reviewRole(t task) (roleDef, error) {
 
 // awaitReport waits for the reviewer's report however long it takes; it gives
 // up only when the reviewer has ended without writing one.
-func awaitReport(terminal, report string, argv []string, prompt string) error {
+func awaitReport(terminal, report string, reviewer agent) error {
 	for !isFile(report) {
 		started := time.Now()
-		err := reviewerWait(terminal, report, argv, textHash(prompt))
+		err := reviewerWait(terminal, report, reviewer)
 		if isFile(report) { // written just before the reviewer ended
 			return nil
 		}
@@ -233,12 +233,12 @@ func reviewerExitedAfterDelivery(terminal string, launchReply map[string]any) bo
 }
 
 // reviewerWait waits once on a reviewer, refusing one that has ended.
-func reviewerWait(terminal, report string, argv []string, promptHash string) error {
+func reviewerWait(terminal, report string, reviewer agent) error {
 	reply, err := hcJSON("get", terminal)
 	if err != nil {
 		return err
 	}
-	if reply["state"] != "live" || !agentForegroundFor(reply, argv, promptHash, "", "", "", 0) {
+	if reply["state"] != "live" || !reviewer.runsIn(reply) {
 		if isFile(report) { // written just before the reviewer ended
 			return nil
 		}

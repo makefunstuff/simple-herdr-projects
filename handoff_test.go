@@ -575,8 +575,8 @@ func TestWorkerPromptSubstitutesEveryValueOnce(t *testing.T) {
 			"You are the worker for task " + id + " in space work. Launch: " + fmt.Sprint(header["launch_id"]) + ".",
 			"Work only in " + f.worktree(id) + " on branch " + fmt.Sprint(header["branch"]) + "; do not start other agents.",
 			"The task file is " + task + ": its header is the state, the Markdown below is the brief.",
-			"Report with: shp status " + id + " --progress <0-100> --step \"<what you are doing>\" --left <e.g. 20m>",
-			"If you need the person, run: shp ask " + id + " \"<your question>\" and wait for the answer here.",
+			"Report with: shp status " + id + " --launch " + fmt.Sprint(header["launch_id"]) + " --progress <0-100> --step \"<what you are doing>\" --left <e.g. 20m>",
+			"If you need the person, run: shp ask " + id + " --launch " + fmt.Sprint(header["launch_id"]) + " \"<your question>\" and wait for the answer here.",
 			"When your work is committed, run: shp review " + id + ".",
 			"Its \"to fix\" count (findings at or above must_fix, stored as blocking in shp show " + id + " --json) is what to fix; commit and review again until it is 0, then run: shp ready " + id + " --summary",
 		} {
@@ -991,7 +991,9 @@ func TestReviewerOverrideUsesArgvAndPlaceholders(t *testing.T) {
 			t.Errorf("review %d argv: %v", reviews, payload.Argv)
 		}
 		wantIn(t, payload.Task, "CUSTOM REVIEW "+id)
-		wantIn(t, payload.Task, "first a header of counts")
+		wantIn(t, payload.Task, "First a header of counts")
+		wantIn(t, payload.Task, ".md.tmp, then rename it to ")
+		wantIn(t, payload.Task, "except the requested report and its temporary file")
 		if strings.Contains(payload.Task, "{{") {
 			t.Errorf("reviewer placeholders left literal: %s", payload.Task)
 		}
@@ -2280,5 +2282,114 @@ func TestImplementerSkillKnowsSeparateStageOwners(t *testing.T) {
 	text := string(mustRead(t, filepath.Join("skills", "implementer-mode", "SKILL.md")))
 	for _, want := range []string{"herdr.stage=<stage>", "herdr.launch=<launch_id>", "shp handoff", "--launch <launch_id>"} {
 		wantIn(t, text, want)
+	}
+}
+
+func TestInterpreterStdinAndClusteredOperandsAreRefused(t *testing.T) {
+	f := newFixture(t)
+	f.makeSpace("work")
+	for _, argv := range []string{`["python3","-","agent.py"]`, `["python3","-uX","agent.py"]`, `["python3","-i","agent.py"]`, `["node","-pe","1","agent.js"]`} {
+		f.refused("add", "Stdin", "--space", "work", "--agent", argv)
+	}
+	for _, argv := range []string{`["python3","-u","agent.py"]`, `["python3","-Xdev","agent.py"]`, `["python3","-m","agent"]`, `["node","--require","x","agent.js"]`} {
+		f.ok("add", "Script "+argv, "--space", "work", "--agent", argv)
+	}
+	f.writeTask("WORK-9", "---\nid: WORK-9\ntitle: Stdin\nstatus: todo\nbranch: task/9-stdin\nworktree: ~/.herdr/worktrees/work/task-9-stdin\nagent: [\"python3\", \"-\", \"agent.py\"]\n---\n")
+	f.refused("start", "WORK-9")
+	f.writeTask("WORK-9", "---\nid: WORK-9\ntitle: Stdin\nstatus: working\nbranch: task/9-stdin\nworktree: ~/.herdr/worktrees/work/task-9-stdin\nagent: [\"python3\", \"-uX\", \"agent.py\"]\nasks:\n  - id: 1\n    text: Which?\n---\n")
+	f.fact("ls.json", map[string]any{"terminals": []any{map[string]any{
+		"address": "t9", "state": "live", "pid": 1, "labels": map[string]any{"herdr.task": "WORK-9", "herdr.role": "worker"},
+		"foreground": map[string]any{"pid": 2, "name": "python3", "argv": []any{"python3", "-uX", "agent.py"}},
+	}}})
+	f.refused("say", "WORK-9", "print(1)")
+	if len(f.sent("t9")) != 0 {
+		t.Error("text was sent to a python reading stdin")
+	}
+	if countLaunches(f.calls("app.log")) != 0 {
+		t.Error("an interpreter reading stdin launched")
+	}
+}
+
+func TestSayWaitsForResumedDialog(t *testing.T) {
+	f := newFixture(t)
+	f.writeConfig(claudeConfig)
+	f.makeSpace("work")
+	id := f.addTask("Dialog answer")
+	f.setStatus(id, "working")
+	worktree := f.worktree(id)
+	if err := os.MkdirAll(worktree, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	f.transcript(worktree, "s-worker", "You are the worker for task "+id+" in space work.", time.Hour)
+	f.fact("ls.json", map[string]any{"terminals": []any{
+		shell("t6", map[string]any{"herdr.role": "worker", "herdr.task": id}),
+	}})
+	f.fact("claude_blocked", true)
+	f.shp("", "resume")
+	f.ok("ask", id, "Which check?")
+	wantIn(t, f.refused("say", id, "Use tests"), "dialog")
+	if hasCall(f.calls("hc.log"), "send", "--", "t6", "Use tests") {
+		t.Error("an answer was typed into a dialog")
+	}
+	if asks := f.header(id)["asks"]; asks == nil || len(asks.([]any)) != 1 {
+		t.Errorf("the ask was closed: %v", asks)
+	}
+	f.unset("claude_blocked")
+	f.ok("say", id, "Use tests")
+}
+
+func TestRelativeShebangAgentResolvesInWorktree(t *testing.T) {
+	f := newFixture(t)
+	f.makeSpace("work")
+	f.writeStore("roles/scripted.md", "---\nagent: [\"./tools/agent\"]\n---\nDo it.\n")
+	// A tracked script: the worktree has its own copy.
+	if err := os.MkdirAll(filepath.Join(f.repo, "tools"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(f.repo, "tools", "agent"), []byte("#!/usr/bin/env python3\n"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	f.gitAt(f.repo, "add", "tools/agent")
+	f.gitAt(f.repo, "commit", "-qm", "agent")
+	id := f.addTask("Relative script", "--role", "scripted")
+	under := map[string]any{"state": "live", "pid": 1,
+		"foreground":    map[string]any{"pid": 2, "name": "python3", "argv": []any{"python3", "./tools/agent"}},
+		"first_message": map[string]any{"sent": true}}
+	f.fact("get.json", under)
+	f.ok("start", id) // shp runs from the test's own folder, not the worktree
+	f.worker(id)
+	f.ok("ask", id, "Which check?")
+	f.fact("get.json", under)
+	f.ok("say", id, "Use tests")
+	if !hasCall(f.calls("hc.log"), "send", "--", "t9", "Use tests") {
+		t.Error("answer did not reach the relative shebang agent")
+	}
+}
+
+func TestConcurrentAssistantStartsLaunchOne(t *testing.T) {
+	f := newFixture(t)
+	f.makeSpace("work")
+	f.fact("track_labels", true)
+	f.fact("app_slow", true)
+	first := f.startBackground("space", "start", "work")
+	time.Sleep(200 * time.Millisecond)
+	second := f.shp("", "space", "start", "work")
+	if got := f.waitBackground(first); got.code != 0 {
+		t.Fatalf("first start: %+v", got)
+	}
+	if second.code != 0 || !strings.Contains(second.stdout, "already live") {
+		t.Fatalf("second start: %+v", second)
+	}
+	count := 0
+	for _, call := range f.calls("app.log") {
+		if len(call) == 3 && call[1] == "tab.new" && strings.Contains(call[2], `"name":"Assistant"`) {
+			count++
+		}
+	}
+	if count != 1 {
+		t.Errorf("concurrent starts launched %d Assistants", count)
+	}
+	if !exists(filepath.Join(f.store, ".assistant-work.argv.json")) {
+		t.Error("the Assistant's argv snapshot is gone")
 	}
 }

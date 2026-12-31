@@ -526,7 +526,7 @@ func verifyResumedForeground(tab agentTab, session string, startedBare bool, pid
 	if pid > 0 && foregroundPID(reply) != pid {
 		return nil, refuse("%s is no longer running the resumed session; it was not told of the restart", tab.terminal)
 	}
-	ok := reply["state"] == "live" && agentForegroundFor(reply, tab.argv, "", session, "", "", 0)
+	ok := agent{argv: tab.argv, folder: tab.folder, resumedSession: session}.runsIn(reply)
 	if !ok && startedBare && reply["state"] == "live" {
 		front, _ := reply["foreground"].(map[string]any)
 		status, _ := reply["status"].(map[string]any)

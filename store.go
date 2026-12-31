@@ -128,10 +128,16 @@ func lockTaskFile(id, kind string, wait bool) (func(), error) {
 	if !taskID.MatchString(id) {
 		return nil, refuse("%s is not a task id", id)
 	}
+	return lockStoreFile("."+id+"."+kind+".lock", id, wait)
+}
+
+// lockStoreFile holds an exclusive lock on a file in the store until the
+// returned func runs; without wait, a held lock is refused for what.
+func lockStoreFile(name, what string, wait bool) (func(), error) {
 	if err := os.MkdirAll(store(), 0o755); err != nil {
 		return nil, wrap(store(), err)
 	}
-	path := filepath.Join(store(), "."+id+"."+kind+".lock")
+	path := filepath.Join(store(), name)
 	file, err := os.OpenFile(path, os.O_CREATE|os.O_RDWR, 0o600)
 	if err != nil {
 		return nil, wrap(path, err)
@@ -143,7 +149,7 @@ func lockTaskFile(id, kind string, wait bool) (func(), error) {
 	if err := syscall.Flock(int(file.Fd()), flags); err != nil {
 		file.Close()
 		if errors.Is(err, syscall.EWOULDBLOCK) {
-			return nil, refuse("%s has a launch, handoff or review operation in progress", id)
+			return nil, refuse("%s has a launch, handoff or review operation in progress", what)
 		}
 		return nil, wrap(path, err)
 	}

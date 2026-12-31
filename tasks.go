@@ -673,7 +673,8 @@ func foregroundPID(reply map[string]any) int {
 	return 0
 }
 
-func awaitMessage(terminal, id string, argv []string, text string, attempts int, launchReply map[string]any) (int, error) {
+func awaitMessage(terminal, id string, who agent, text string, attempts int, launchReply map[string]any) (int, error) {
+	who.promptHash = textHash(text)
 	var lastReason string
 	var last map[string]any
 	var firstSent bool
@@ -706,7 +707,7 @@ func awaitMessage(terminal, id string, argv []string, text string, attempts int,
 			// hc keeps first_message only when delivery failed. With none, the
 			// launch itself must show the prompt reached the agent: herdr-app
 			// passes it in the terminal's argv.
-			if agentForegroundFor(reply, argv, textHash(text), "", "", "", 0) && launchCarries(reply, launchReply, text) {
+			if who.runsIn(reply) && launchCarries(reply, launchReply, text) {
 				return foregroundPID(reply), nil
 			}
 			if check == attempts-1 {
@@ -732,7 +733,7 @@ func awaitMessage(terminal, id string, argv []string, text string, attempts int,
 			lastReason = r
 		}
 		if sent {
-			if !agentForegroundFor(reply, argv, textHash(text), "", "", "", 0) {
+			if !who.runsIn(reply) {
 				return 0, refuse("%s: the first message went in but the agent is no longer running", id)
 			}
 			return foregroundPID(reply), nil
@@ -750,7 +751,7 @@ func awaitMessage(terminal, id string, argv []string, text string, attempts int,
 	if !ackSeen {
 		return 0, refuse("%s: no evidence the agent in %s received its first message", id, terminal)
 	}
-	if !firstSent && last != nil && agentForegroundFor(last, argv, textHash(text), "", "", "", 0) && text != "" {
+	if !firstSent && last != nil && who.runsIn(last) && text != "" {
 		retryPID := foregroundPID(last)
 		if retryPID <= 0 {
 			return 0, refuse("%s: the agent's PID is unknown; not retrying delivery", id)
@@ -758,7 +759,8 @@ func awaitMessage(terminal, id string, argv []string, text string, attempts int,
 		if stdout, stderr, err := run("hc", "send", "--", terminal, text); err != nil {
 			return 0, refuse("%s: the agent's first message was not sent: %s", id, reason(stderr, stdout))
 		}
-		if reply, err := hcJSON("get", terminal); err == nil && agentForegroundFor(reply, argv, textHash(text), "", "", "", retryPID) {
+		who.pid = retryPID
+		if reply, err := hcJSON("get", terminal); err == nil && who.runsIn(reply) {
 			return retryPID, nil
 		}
 		return 0, refuse("%s: the agent took the first message but is no longer running", id)
@@ -849,19 +851,24 @@ func agentEntry(name string, argv []string) error {
 	return nil
 }
 
-// scriptEntry allows an interpreter with a script or python's -m module and
-// rejects interpreter options that hide where the entry point is.
-// operandOptions are each runtime's options whose value is the next word,
-// so that word is never the script.
-var operandOptions = map[string][]string{
-	"python": {"-X", "-W", "--check-hash-based-pycs"},
-	"node":   {"-r", "--require", "--import", "--loader", "--experimental-loader", "-C", "--conditions", "--input-type", "--env-file"},
-	"ruby":   {"-I", "-r", "-E", "-C"},
-	"perl":   {"-I", "-M", "-m"},
+// Each runtime's options, by how they affect where the entry point is.
+// Short options are single letters; a cluster such as -uX is read letter by
+// letter, as the runtimes' own option parsers do.
+type runtimeOptions struct {
+	operand     []string // the value is the next word, or the rest of a cluster
+	inline      []string // run code from the command line: no script
+	interactive []string // keep or open a prompt shp could type into
+	module      string   // runs a module named by its operand (python -m)
 }
 
-// inlineCode are options that run code given on the command line.
-var inlineCode = []string{"-c", "-e", "-E", "--eval", "-p", "--print", "-r"}
+var runtimes = map[string]runtimeOptions{
+	"python": {operand: []string{"X", "W", "--check-hash-based-pycs"}, inline: []string{"c"}, interactive: []string{"i"}, module: "m"},
+	"node": {operand: []string{"r", "C", "--require", "--import", "--loader", "--experimental-loader", "--conditions", "--input-type", "--env-file"},
+		inline: []string{"e", "p", "--eval", "--print"}, interactive: []string{"i", "--interactive"}},
+	"ruby": {operand: []string{"I", "r", "E", "C"}, inline: []string{"e"}},
+	"perl": {operand: []string{"I", "M", "m"}, inline: []string{"e", "E"}},
+	"php":  {operand: []string{"c", "d"}, inline: []string{"r"}, interactive: []string{"a"}},
+}
 
 func runtimeFamily(exe string) string {
 	switch {
@@ -875,28 +882,64 @@ func runtimeFamily(exe string) string {
 
 // scriptEntry requires an interpreter to name what it runs: the first word
 // after its options, once their operands are consumed, must be a script file
-// (by its extension) or python's -m module. Anything else would leave an
-// interactive prompt, or run inline code, where shp could type.
+// (by its extension) or python's -m module. Reading the program from stdin,
+// inline code or an interactive mode would leave a prompt where shp could
+// type, and an option it cannot read leaves the entry point unknown.
 func scriptEntry(exe string, eff []string) error {
-	family := runtimeFamily(exe)
+	opts := runtimes[runtimeFamily(exe)]
+	unknown := refuse("agent %s: cannot tell its script from its options; pass the script file or module directly", exe)
 	for i := 1; i < len(eff); i++ {
 		arg := eff[i]
 		switch {
-		case arg == "-m" && family == "python":
-			if i+1 < len(eff) && !strings.HasPrefix(eff[i+1], "-") {
+		case arg == "-":
+			return refuse("agent %s reads its program from stdin, not a script file or module", exe)
+		case arg == "--":
+			if i+1 < len(eff) && scriptFile(eff[i+1]) {
 				return nil
 			}
-		case slices.Contains(operandOptions[family], arg):
-			i++ // its operand
-			continue
-		case slices.Contains(inlineCode, arg) && !(family == "python" && arg == "-E"):
-			return refuse("agent %s runs inline code, not a script file or module", exe)
+			return unknown
+		case strings.HasPrefix(arg, "--"):
+			name, _, attached := strings.Cut(arg, "=")
+			switch {
+			case slices.Contains(opts.inline, name):
+				return refuse("agent %s runs inline code, not a script file or module", exe)
+			case slices.Contains(opts.interactive, name):
+				return refuse("agent %s runs interactively", exe)
+			case slices.Contains(opts.operand, name) && !attached:
+				i++ // its operand
+			}
 		case strings.HasPrefix(arg, "-"):
-			continue
+			letters := arg[1:]
+			for j, r := range letters {
+				letter := string(r)
+				last := j == len(letters)-1
+				switch {
+				case slices.Contains(opts.inline, letter):
+					return refuse("agent %s runs inline code, not a script file or module", exe)
+				case slices.Contains(opts.interactive, letter):
+					return refuse("agent %s runs interactively", exe)
+				case letter == opts.module && opts.module != "":
+					if !last {
+						return nil // -mname
+					}
+					if i+1 < len(eff) && !strings.HasPrefix(eff[i+1], "-") {
+						return nil
+					}
+					return unknown
+				case slices.Contains(opts.operand, letter):
+					if last {
+						i++ // the next word is its operand
+					}
+				default:
+					continue
+				}
+				break // the rest of the cluster was this option's operand
+			}
 		case scriptFile(arg):
 			return nil
+		default:
+			return unknown
 		}
-		break
 	}
 	return refuse("agent %s needs a script file or module to run, not an interactive prompt", exe)
 }
@@ -925,9 +968,23 @@ func textHash(text string) string {
 	return hex.EncodeToString(sum[:])
 }
 
-// agentForegroundFor accepts a foreground matching argv's executable and
-// prefix, followed only by the known prompt or a resumed session.
-func agentForegroundFor(reply map[string]any, argv []string, promptHash, resumedSession, legacyOpening, legacySession string, expectedPID int) bool {
+// agent is what a terminal must be running before shp types into it: the
+// launched argv (relative scripts resolved in folder), and what may follow it
+// (the prompt, a resumed session, or a legacy worker's opening or session).
+type agent struct {
+	argv           []string
+	folder         string
+	promptHash     string
+	resumedSession string
+	legacyOpening  string
+	legacySession  string
+	pid            int
+}
+
+// runsIn reports whether a terminal reply shows this agent in front.
+func (a agent) runsIn(reply map[string]any) bool {
+	argv, promptHash, resumedSession, legacyOpening, legacySession, expectedPID :=
+		a.argv, a.promptHash, a.resumedSession, a.legacyOpening, a.legacySession, a.pid
 	front, _ := reply["foreground"].(map[string]any)
 	program, _ := front["name"].(string)
 	if reply["state"] != "live" || front["pid"] == nil || front["pid"] == reply["pid"] || program == "" || len(argv) == 0 {
@@ -953,7 +1010,7 @@ func agentForegroundFor(reply map[string]any, argv []string, promptHash, resumed
 	// An executable script with an interpreter shebang runs under the
 	// interpreter's name; argv must then name the configured script.
 	viaInterpreter := program != name && scriptRuntime(program) && ok && len(actual) >= 2 &&
-		filepath.Base(actual[0]) == program && sameScript(eff[0], actual[1])
+		filepath.Base(actual[0]) == program && sameScript(eff[0], actual[1], a.folder)
 	if program != name && !viaInterpreter {
 		return false
 	}
@@ -976,7 +1033,7 @@ func agentForegroundFor(reply map[string]any, argv []string, promptHash, resumed
 	restAt := 0
 	if filepath.Base(actual[0]) != name {
 		// An executable script may appear as interpreter + script path.
-		if !scriptRuntime(filepath.Base(actual[0])) || len(actual) < len(eff)+1 || !sameScript(eff[0], actual[1]) ||
+		if !scriptRuntime(filepath.Base(actual[0])) || len(actual) < len(eff)+1 || !sameScript(eff[0], actual[1], a.folder) ||
 			!slices.Equal(actual[2:len(eff)+1], eff[1:]) {
 			return false
 		}
@@ -1014,18 +1071,29 @@ func agentForegroundFor(reply map[string]any, argv []string, promptHash, resumed
 }
 
 // sameScript reports whether an interpreter's script argument is the
-// configured executable: both resolve to the same file, the configured name
-// looked up on PATH as the launcher would.
-func sameScript(configured, actual string) bool {
-	want, err := exec.LookPath(configured)
-	if err != nil {
-		return false
+// configured executable: both resolve to the same file. A bare name is
+// looked up on PATH as the launcher would; a relative path, and the script
+// argument, are taken from folder, where the agent started.
+func sameScript(configured, actual, folder string) bool {
+	inFolder := func(path string) string {
+		if filepath.IsAbs(path) || folder == "" {
+			return path
+		}
+		return filepath.Join(folder, path)
+	}
+	want := inFolder(configured)
+	if !strings.ContainsRune(configured, filepath.Separator) {
+		found, err := exec.LookPath(configured)
+		if err != nil {
+			return false
+		}
+		want = found
 	}
 	wantInfo, err := os.Stat(want)
 	if err != nil {
 		return false
 	}
-	gotInfo, err := os.Stat(actual)
+	gotInfo, err := os.Stat(inFolder(actual))
 	return err == nil && os.SameFile(wantInfo, gotInfo)
 }
 
@@ -1114,8 +1182,13 @@ func sayCmd(raw []string) error {
 		}
 	}
 	expectedPID, _ := t.head.number("agent_pid")
-	if !agentForegroundFor(reply, argv, t.head.text("prompt_sha"), t.head.text("resumed_session"), legacyOpening, legacySession, expectedPID) {
+	who := agent{argv: argv, folder: expand(t.head.text("worktree")), promptHash: t.head.text("prompt_sha"),
+		resumedSession: t.head.text("resumed_session"), legacyOpening: legacyOpening, legacySession: legacySession, pid: expectedPID}
+	if !who.runsIn(reply) {
 		return refuse("%s has no confirmed agent running in %s; run shp resume or restart the task before sending an answer", id, terminal)
+	}
+	if status, _ := reply["status"].(map[string]any); status["state"] == "blocked" {
+		return refuse("%s waits on a dialog in %s; answer it there, then send again", id, terminal)
 	}
 	stdout, stderr, err := run("hc", "send", "--", terminal, text)
 	if err != nil {
