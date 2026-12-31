@@ -321,6 +321,7 @@ func launch(spaceHead header, t task) (string, error) {
 		"tab":    "Chat",
 		"argv":   argv,
 		"task":   prompt,
+		"focus":  false,
 	})
 	if err != nil {
 		return "", err
@@ -340,7 +341,7 @@ func launch(spaceHead header, t task) (string, error) {
 	if err != nil {
 		return workspace, err
 	}
-	if reply["state"] != "live" {
+	if reply["state"] != "live" || bareShell(reply) {
 		return workspace, refuse("%s: the worker exited right after launch", t.id)
 	}
 	if workspace != "" {

@@ -6,6 +6,7 @@ import (
 	"os"
 	"path/filepath"
 	"slices"
+	"strconv"
 	"strings"
 	"testing"
 )
@@ -137,7 +138,9 @@ func TestTaskTabs(t *testing.T) {
 		launch := f.launch()
 		wantField(t, launch, "folder", worktree)
 		wantField(t, launch, "tab", "Chat")
-		repo := f.order("herdr-app", "do", "space.new", fmt.Sprintf(`{"folder":%q,"name":"work"}`, f.repo))
+		repo := slices.IndexFunc(f.calls("all.log"), func(call []string) bool {
+			return len(call) == 4 && call[2] == "space.new" && strings.Contains(call[3], `"folder":`+strconv.Quote(f.repo)) && strings.Contains(call[3], `"name":"work"`)
+		})
 		launched := slices.IndexFunc(f.calls("all.log"), func(call []string) bool { return isLaunch(call[1:]) })
 		if repo < 0 || repo > launched {
 			t.Errorf("the repo's space at %d, the launch at %d: %v", repo, launched, f.calls("all.log"))
@@ -228,6 +231,7 @@ func TestRemoval(t *testing.T) {
 		f := newFixture(t)
 		f.makeSpace("work")
 		id, _ := f.working("Search box")
+		f.fact("spaces.json", map[string]any{"spaces": []any{}})
 		got := f.shp("", "done", id)
 		if got.code != 0 || got.stderr != "" {
 			t.Errorf("exit %d: %s", got.code, got.stderr)

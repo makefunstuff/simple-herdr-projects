@@ -10,6 +10,7 @@ import (
 	"slices"
 	"strconv"
 	"strings"
+	"syscall"
 	"time"
 )
 
@@ -51,6 +52,11 @@ func reviewCmd(raw []string) error {
 	if err != nil {
 		return err
 	}
+	unlock, err := reviewLock(id)
+	if err != nil {
+		return err
+	}
+	defer unlock()
 	if err := reviewable(t); err != nil {
 		return err
 	}
@@ -90,9 +96,13 @@ func reviewCmd(raw []string) error {
 		return err
 	}
 	prompt := reviewPrompt(t, spaceHead, head, report)
-	payload := map[string]any{"name": "Review", "folder": worktree, "argv": cfg.words("reviewer"), "task": prompt}
+	payload := map[string]any{"name": "Review", "folder": worktree, "argv": cfg.words("reviewer"), "task": prompt, "focus": false}
 	if workspace := t.head.text("workspace"); workspace != "" {
-		payload["space"] = workspace
+		if open, err := openSpace(workspace); err != nil {
+			return err
+		} else if open != nil {
+			payload["space"] = workspace
+		}
 	}
 	reply, err := herdrApp("tab.new", payload)
 	if err != nil {
@@ -103,9 +113,11 @@ func reviewCmd(raw []string) error {
 		return refuse("herdr-app made no reviewer terminal for %s", id)
 	}
 	if _, err := hc("label", terminal, "herdr.task="+id, "herdr.role=reviewer"); err != nil {
+		kill([]string{terminal})
 		return err
 	}
 	if err := deliver(terminal, prompt, id); err != nil {
+		kill([]string{terminal})
 		return err
 	}
 	kill(previous)
@@ -124,13 +136,34 @@ func reviewCmd(raw []string) error {
 }
 
 // awaitReport waits for the reviewer's report however long it takes; it gives
-// up only when the reviewer has ended without writing one.
+// up only when the reviewer has ended without writing one. A file that has
+// just appeared may still be being written, so it must parse cleanly before
+// it counts.
 func awaitReport(terminal, report string) error {
-	for !isFile(report) {
+	for attempts := 0; ; attempts++ {
+		if isFile(report) {
+			if _, _, err := reportCounts(report); err == nil {
+				return nil
+			}
+			if attempts >= 3 { // not just appearing: recordRound reports it
+				return nil
+			}
+			ended, err := reviewerWait(terminal, report)
+			if err != nil {
+				return err
+			}
+			if ended {
+				return nil // recordRound reports the unparsable report
+			}
+			continue
+		}
 		started := time.Now()
-		err := reviewerWait(terminal, report)
+		ended, err := reviewerWait(terminal, report)
 		if isFile(report) { // written just before the reviewer ended
-			return nil
+			continue
+		}
+		if ended {
+			return refuse("the reviewer in %s ended without writing %s; no round recorded", terminal, report)
 		}
 		if err != nil {
 			return err
@@ -139,20 +172,59 @@ func awaitReport(terminal, report string) error {
 			time.Sleep(5 * time.Second) // an idle reviewer ends a wait at once
 		}
 	}
-	return nil
 }
 
-// reviewerWait waits once on a reviewer, refusing one that has ended.
-func reviewerWait(terminal, report string) error {
+// reviewerWait waits once on a reviewer, reporting whether it has ended:
+// not live, back at a bare shell, or settled (done/idle/blocked/error) on a
+// turn it already started. A settle seen only after the wait returns also
+// ends it, so a first turn cannot be mistaken for a finished one.
+func reviewerWait(terminal, report string) (bool, error) {
+	ended := func(reply map[string]any, afterWait bool) bool {
+		if reply["state"] != "live" || bareShell(reply) {
+			return true
+		}
+		status, _ := reply["status"].(map[string]any)
+		switch status["state"] {
+		case "done", "idle", "blocked", "error":
+			turn, _ := reply["turn"].(float64)
+			return afterWait || turn > 0
+		}
+		return false
+	}
 	reply, err := hcJSON("get", terminal)
 	if err != nil {
-		return err
+		return false, err
 	}
-	if reply["state"] != "live" {
-		return refuse("the reviewer in %s ended without writing %s; no round recorded", terminal, report)
+	if ended(reply, false) {
+		return true, nil
 	}
-	_, err = hcJSON("wait", terminal, "--timeout", "60")
-	return err
+	if _, err := hcJSON("wait", terminal, "--timeout", "60"); err != nil {
+		return false, err
+	}
+	reply, err = hcJSON("get", terminal)
+	if err != nil {
+		return false, err
+	}
+	return ended(reply, true), nil
+}
+
+// reviewLock lets one review of a task run at a time, so two never race on
+// the same round number or report file.
+func reviewLock(id string) (func(), error) {
+	dir := store()
+	if err := os.MkdirAll(dir, 0o755); err != nil {
+		return nil, wrap(dir, err)
+	}
+	path := filepath.Join(dir, ".review-"+id+".lock")
+	file, err := os.OpenFile(path, os.O_CREATE|os.O_RDWR, 0o644)
+	if err != nil {
+		return nil, wrap(path, err)
+	}
+	if err := syscall.Flock(int(file.Fd()), syscall.LOCK_EX|syscall.LOCK_NB); err != nil {
+		file.Close()
+		return nil, refuse("another shp review of %s is already running", id)
+	}
+	return func() { file.Close() }, nil
 }
 
 func reviewedCmd(raw []string) error {

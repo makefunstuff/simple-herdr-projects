@@ -108,6 +108,7 @@ func startCoordinator(name string) error {
 		"folder": folder,
 		"argv":   argv,
 		"task":   prompt,
+		"focus":  false,
 	})
 	if err != nil {
 		return err
@@ -117,9 +118,11 @@ func startCoordinator(name string) error {
 		return refuse("herdr-app made no Assistant terminal for space %s", name)
 	}
 	if _, err := hc("label", terminal, "herdr.role=coordinator"); err != nil {
+		kill([]string{terminal})
 		return err
 	}
 	if err := deliver(terminal, prompt, name); err != nil {
+		kill([]string{terminal})
 		return err
 	}
 	fmt.Printf("space %s: its Assistant is in %s\n", name, terminal)

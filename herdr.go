@@ -69,7 +69,7 @@ func repoSpace(name, repo string) (string, error) {
 			return s.ID, nil
 		}
 	}
-	reply, err := herdrApp("space.new", map[string]any{"name": name, "folder": repo})
+	reply, err := herdrApp("space.new", map[string]any{"name": name, "folder": repo, "focus": false})
 	if err != nil {
 		return "", err
 	}
@@ -81,17 +81,26 @@ func repoSpace(name, repo string) (string, error) {
 }
 
 // openTab adds a tab to a task's space: the mod when it is installed, else a
-// shell in the worktree.
-func openTab(workspace, worktree, name, mod string) error {
-	payload := map[string]any{"name": name, "space": workspace}
+// shell in the worktree. The terminal is labelled with the task so
+// killTerminals cleans it up too.
+func openTab(workspace, worktree, name, mod string, id string) error {
+	payload := map[string]any{"name": name, "space": workspace, "focus": false}
 	if mod != "" && isFile(filepath.Join(appHome(), "mods", mod, "main.js")) {
 		payload["mod"] = mod
 		payload["props"] = map[string]any{"folder": worktree} // px-pr reads it; the others follow the space
 	} else {
 		payload["folder"] = worktree
 	}
-	_, err := herdrApp("tab.new", payload)
-	return err
+	reply, err := herdrApp("tab.new", payload)
+	if err != nil {
+		return err
+	}
+	if terminal, _ := reply["terminal"].(string); terminal != "" {
+		if _, err := hc("label", terminal, "herdr.task="+id); err != nil {
+			return err
+		}
+	}
+	return nil
 }
 
 // appHome is herdr-app's own folder, where its mods are installed.
@@ -106,7 +115,7 @@ func appHome() string {
 // open is named and left out.
 func openTaskTabs(t task, workspace string) {
 	for _, tab := range taskTabs {
-		if err := openTab(workspace, expand(t.head.text("worktree")), tab.name, tab.mod); err != nil {
+		if err := openTab(workspace, expand(t.head.text("worktree")), tab.name, tab.mod, t.id); err != nil {
 			fmt.Fprintf(os.Stderr, "shp: %v; %s has no %s tab\n", err, t.id, tab.name)
 		}
 	}
@@ -127,7 +136,7 @@ func openPRTab(t task) error {
 			return nil
 		}
 	}
-	return openTab(workspace, expand(t.head.text("worktree")), "PR", "px-pr")
+	return openTab(workspace, expand(t.head.text("worktree")), "PR", "px-pr", t.id)
 }
 
 // closeSpace closes a task's Herdr space, if it is still open, ending

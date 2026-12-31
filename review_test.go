@@ -9,6 +9,7 @@ import (
 	"regexp"
 	"strings"
 	"testing"
+	"time"
 )
 
 var reportPath = regexp.MustCompile(`\S*shp-review-\S+\.md`)
@@ -30,7 +31,14 @@ func fakeReviewer(state, payload string) int {
 			return 1
 		}
 	}
-	if !exists(filepath.Join(state, "review_late")) {
+	if exists(filepath.Join(state, "review_hold")) {
+		time.Sleep(2 * time.Second)
+	}
+	if exists(filepath.Join(state, "review_partial")) {
+		if p, _ := os.ReadFile(filepath.Join(state, "report_path")); len(p) > 0 {
+			_ = os.WriteFile(string(p), []byte("partial\n"), 0o644)
+		}
+	} else if !exists(filepath.Join(state, "review_late")) {
 		writeReport(state)
 	}
 	printJSON(map[string]any{"space": args["space"], "tab": "tb-review", "terminal": "t10"})
@@ -40,7 +48,7 @@ func fakeReviewer(state, payload string) int {
 // writeReport is the fake reviewer finishing: review.md lands where the report goes.
 func writeReport(state string) {
 	path, err := os.ReadFile(filepath.Join(state, "report_path"))
-	if err != nil || len(path) == 0 || exists(string(path)) {
+	if err != nil || len(path) == 0 || (!exists(filepath.Join(state, "review_partial")) && exists(string(path))) {
 		return
 	}
 	if report, err := os.ReadFile(filepath.Join(state, "review.md")); err == nil {
@@ -258,6 +266,117 @@ func TestReview(t *testing.T) {
 		f.fact("review_late", true)
 		f.fact("get.json", map[string]any{"state": "finished", "first_message": map[string]any{"sent": true}})
 		wantIn(t, f.refused("review", id), "ended without writing")
+	})
+
+	t.Run("a reviewer back at a bare shell or settled without a report fails", func(t *testing.T) {
+		for _, get := range []map[string]any{
+			{"state": "live", "pid": 1, "foreground": map[string]any{"pid": 1, "name": "bash"}, "first_message": map[string]any{"sent": true}},
+			{"state": "live", "status": map[string]any{"state": "done"}, "turn": 1, "first_message": map[string]any{"sent": true}},
+		} {
+			f := newFixture(t)
+			f.makeSpace("work")
+			id, _ := f.working("Search box")
+			f.report(0, 0, 0)
+			f.fact("review_late", true)
+			f.fact("get.json", get)
+			wantIn(t, f.refused("review", id), "ended without writing")
+		}
+	})
+
+	t.Run("a report written incrementally is not raced into a parse error", func(t *testing.T) {
+		f := newFixture(t)
+		f.makeSpace("work")
+		id, _ := f.working("Search box")
+		f.report(0, 0, 0)
+		f.fact("review_partial", true)
+		f.ok("review", id)
+		wantField(t, f.header(id), "review", 1)
+	})
+
+	t.Run("space.new and tab.new do not take focus", func(t *testing.T) {
+		f := newFixture(t)
+		f.makeSpace("work")
+		id, _ := f.working("Search box")
+		f.report(0, 0, 0)
+		f.ok("review", id)
+		seen := 0
+		for _, call := range f.calls("app.log") {
+			if len(call) == 3 && (call[1] == "space.new" || call[1] == "tab.new") {
+				seen++
+				if !strings.Contains(call[2], `"focus":false`) {
+					t.Errorf("%s without focus:false: %s", call[1], call[2])
+				}
+			}
+		}
+		if seen == 0 {
+			t.Fatal("no space.new/tab.new calls")
+		}
+	})
+
+	t.Run("a concurrent review is refused", func(t *testing.T) {
+		f := newFixture(t)
+		f.makeSpace("work")
+		id, _ := f.working("Search box")
+		f.report(0, 0, 0)
+		f.fact("review_hold", true)
+		first := f.startBackground("review", id)
+		time.Sleep(300 * time.Millisecond)
+		wantIn(t, f.refused("review", id), "already running")
+		f.waitBackground(first)
+		wantField(t, f.header(id), "review", 1)
+	})
+
+	t.Run("a failed deliver kills the reviewer", func(t *testing.T) {
+		f := newFixture(t)
+		f.makeSpace("work")
+		id, _ := f.working("Search box")
+		f.report(0, 0, 0)
+		f.fact("send_fails", true)
+		f.fact("get.json", map[string]any{"state": "live", "first_message": map[string]any{"sent": false}})
+		_ = f.refused("review", id)
+		if !hasCall(f.calls("hc.log"), "kill", "t10") {
+			t.Errorf("reviewer not killed: %v", f.calls("hc.log"))
+		}
+	})
+
+	t.Run("a closed workspace does not break review", func(t *testing.T) {
+		f := newFixture(t)
+		f.makeSpace("work")
+		id, _ := f.working("Search box")
+		f.report(0, 0, 0)
+		f.fact("spaces.json", map[string]any{"spaces": []any{}})
+		f.ok("review", id)
+		for _, call := range f.calls("app.log") {
+			if len(call) == 3 && call[1] == "tab.new" && strings.Contains(call[2], `"name":"Review"`) && strings.Contains(call[2], `"space"`) {
+				t.Errorf("review used a closed space: %s", call[2])
+			}
+		}
+	})
+
+	t.Run("the Terminal tab is labelled and killed on done", func(t *testing.T) {
+		f := newFixture(t)
+		f.makeSpace("work")
+		id, _ := f.working("Search box")
+		if !hasCall(f.calls("hc.log"), "label", "t-Terminal", "herdr.task="+id) {
+			t.Fatalf("Terminal not labelled: %v", f.calls("hc.log"))
+		}
+		f.fact("ls.json", map[string]any{"terminals": []any{map[string]any{
+			"address": "t-Terminal", "state": "live",
+			"labels": map[string]any{"herdr.task": id},
+		}}})
+		f.ok("done", id)
+		if !hasCall(f.calls("hc.log"), "kill", "t-Terminal") {
+			t.Errorf("Terminal not killed: %v", f.calls("hc.log"))
+		}
+	})
+
+	t.Run("a worker back at a bare shell right after launch is released", func(t *testing.T) {
+		f := newFixture(t)
+		f.makeSpace("work")
+		id := f.addTask("Search box")
+		f.fact("get.json", map[string]any{"state": "live", "pid": 1, "foreground": map[string]any{"pid": 1, "name": "bash"}, "first_message": map[string]any{"sent": true}})
+		wantIn(t, f.refused("start", id), "exited right after launch")
+		wantField(t, f.header(id), "status", "todo")
 	})
 
 	t.Run("a report without counts records no round until reviewed records it", func(t *testing.T) {

@@ -175,7 +175,7 @@ func fakeApp(state string, args []string) int {
 	if args[0] == "ls" {
 		listed := fact(state, "spaces.json")
 		if listed == nil {
-			listed = map[string]any{"spaces": []any{}}
+			listed = map[string]any{"spaces": []any{map[string]any{"id": "sp-test"}}}
 		}
 		printJSON(listed)
 		return 0
@@ -192,6 +192,10 @@ func fakeApp(state string, args []string) int {
 	case args[1] == "tab.new" && exists(filepath.Join(state, "tabs_fail")):
 		fmt.Println(`{"error": "no such space"}`)
 		return 1
+	case args[1] == "tab.new" && (strings.Contains(args[2], `"name":"Terminal"`) || strings.Contains(args[2], `"name":"Files"`) || strings.Contains(args[2], `"name":"Changes"`) || strings.Contains(args[2], `"name":"PR"`)):
+		var named struct{ Name string }
+		_ = json.Unmarshal([]byte(args[2]), &named)
+		fmt.Printf(`{"space": "sp-test", "tab": "tb-%s", "terminal": "t-%s"}`, named.Name, named.Name)
 	case args[1] == "space.new" && strings.Contains(args[2], `"argv"`):
 		if exists(filepath.Join(state, "app_slow")) {
 			time.Sleep(2 * time.Second)
@@ -1434,6 +1438,7 @@ func TestQueue(t *testing.T) {
 			t.Errorf("second tick started %q", got)
 		}
 		f.setStatus(first, "done")
+		f.fact("spaces.json", map[string]any{"spaces": []any{}})
 		if got := strings.TrimSpace(f.ok("tick")); got != second {
 			t.Errorf("third tick started %q, want %s", got, second)
 		}
