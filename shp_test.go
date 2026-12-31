@@ -257,6 +257,14 @@ func fakeTerminal(state, address string) map[string]any {
 		}
 		_ = os.WriteFile(seen, nil, 0o644)
 	}
+	if address == "t10" && exists(filepath.Join(state, "reviewer_then_empty")) {
+		// The first read shows the reviewer; later ones an empty reply.
+		seen := filepath.Join(state, "reviewer-read")
+		if exists(seen) {
+			return map[string]any{}
+		}
+		_ = os.WriteFile(seen, nil, 0o644)
+	}
 	if address == "t10" && exists(filepath.Join(state, "reviewer_exited")) {
 		reply["state"] = "finished"
 	}
@@ -286,7 +294,11 @@ func fakeTerminal(state, address string) map[string]any {
 			reply["foreground"] = map[string]any{"pid": 2, "name": "nu"}
 		} else {
 			front := map[string]any{"pid": 2, "name": "claude"}
-			if cmd, err := os.ReadFile(filepath.Join(state, "claude-cmd-"+address)); err == nil {
+			// claude_pid.json: an older hc's reply, with no argv and this pid.
+			if pid, ok := fact(state, "claude_pid.json").(map[string]any); ok {
+				front["pid"] = pid["pid"]
+				reply["foreground"] = front
+			} else if cmd, err := os.ReadFile(filepath.Join(state, "claude-cmd-"+address)); err == nil {
 				words := strings.Fields(string(cmd))
 				argv := make([]any, len(words))
 				for i, w := range words {

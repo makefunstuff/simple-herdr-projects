@@ -1,14 +1,12 @@
 package main
 
 import (
-	"encoding/json"
 	"errors"
 	"fmt"
 	"os"
 	"os/signal"
 	"path/filepath"
 	"slices"
-	"strconv"
 	"strings"
 	"syscall"
 )
@@ -665,9 +663,7 @@ func launch(spaceHead header, t task, plan workerLaunch) (string, string, error)
 	if _, err := update(t.id, func(cur *task) error {
 		cur.head.set("pending_launch", nil)
 		cur.head.set("uncertain", nil)
-		if delivered.pid > 0 {
-			cur.head.set("agent_pid", json.Number(strconv.Itoa(delivered.pid)))
-		}
+		setAgent(&cur.head, delivered.pid, delivered.program)
 		return nil
 	}); err != nil {
 		return workspace, terminal, err
@@ -844,7 +840,7 @@ func release(before task, previous, workspace, terminal, launchID string) error 
 		}
 		return nil
 	}
-	for _, key := range []string{"workspace", "role", "stage", "launch_id", "orphan", "orphan_workspace", "pending_launch", "prompt_sha", "resumed_session", "agent_pid"} {
+	for _, key := range []string{"workspace", "role", "stage", "launch_id", "orphan", "orphan_workspace", "pending_launch", "prompt_sha", "resumed_session", "agent_pid", "agent_program"} {
 		if before.head.has(key) {
 			t.head.set(key, before.head.val(key))
 			continue

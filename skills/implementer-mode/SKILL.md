@@ -32,7 +32,7 @@ Read the task header and brief, the space brief, and the repo's `AGENTS.md` or `
 - Do not start another worker, agent or subagent (`shp start`, `shp tick` or equivalent). You are the one worker for this task.
 - Respect the task state. Implement only when `status` is `working` and it is not paused with `PAUSED:` or `STOPPED:`. If it is `todo`, `queued`, `needs`, `ready`, `merging` or `done`, do not edit code or the task header; report the state and wait for the person or coordinator. Never change `status`, `review`, `reviewed_commit`, `blocking`, `summary` or other header fields by hand.
 - Report progress with: `shp status <ID> --progress <0-100> --step "<what you are doing>" --left <e.g. 20m>`. When your prompt gives a launch id, add `--launch <launch_id>` to `shp status` and `shp ask` as it shows, so a stale session cannot report for you; a separate workflow's stages must.
-- If you need the person, run `shp ask <ID> "<your question>"` and wait for the answer here. Do not guess at a blocking decision.
+- If you need the person, run `shp ask <ID> --launch <launch_id> "<your question>"` (just `shp ask <ID> "<your question>"` when your prompt gives no launch id) and wait for the answer here. Do not guess at a blocking decision.
 - In a separate workflow, your stage prompt's lifecycle takes precedence over the steps below: an earlier stage writes its handoff and runs the prompt's `shp handoff` command, then stops; the final stage commits and hands off, and that handoff runs the first independent review. Use `shp review` only for rounds after the first verdict.
 - Keep to the brief and the repo rules. Run the project's checks before calling work committed.
 - Commit your work on the task branch.

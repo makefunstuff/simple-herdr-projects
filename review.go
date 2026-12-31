@@ -226,11 +226,13 @@ func reportStands(terminal string, reviewer agent, delivered delivery) error {
 		return err
 	}
 	unconfirmed := refuse("the reviewer in %s did not get its first message; no round recorded", terminal)
-	if reply["state"] == "live" && !bareShell(reply) {
-		if !delivered.holds(reviewer, reply) {
-			return unconfirmed
-		}
+	switch {
+	case reply["state"] == "finished" || bareShell(reply):
+		// Done: only its acknowledgement is left to check.
+	case delivered.holds(reviewer, reply):
 		return nil
+	default:
+		return unconfirmed
 	}
 	if ackVal, present := reply["first_message"]; present && !delivered.retried {
 		if sent, _, ok := readAck(ackVal); !ok || !sent {

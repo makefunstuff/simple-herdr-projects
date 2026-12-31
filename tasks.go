@@ -692,14 +692,33 @@ type quietExit struct{ error }
 // whether shp typed it after hc reported it unsent.
 type delivery struct {
 	pid     int
+	program string
 	retried bool
+}
+
+// deliveredTo is the agent in a reply's foreground, as a delivery.
+func deliveredTo(reply map[string]any) delivery {
+	front, _ := reply["foreground"].(map[string]any)
+	program, _ := front["name"].(string)
+	return delivery{pid: foregroundPID(reply), program: program}
+}
+
+// setAgent records the process a task's agent runs as, or forgets it.
+func setAgent(h *header, pid int, program string) {
+	if pid <= 0 {
+		h.set("agent_pid", nil)
+		h.set("agent_program", nil)
+		return
+	}
+	h.set("agent_pid", json.Number(strconv.Itoa(pid)))
+	h.set("agent_program", program)
 }
 
 // holds reports whether a later read still shows the delivered agent: the
 // same process, and no new report of a failed first message (one shp's own
 // retry answered stays in hc's record).
 func (d delivery) holds(who agent, reply map[string]any) bool {
-	who.pid = d.pid
+	who.pid, who.program = d.pid, d.program
 	if !who.runsIn(reply) {
 		return false
 	}
@@ -748,7 +767,8 @@ func awaitMessage(terminal, id string, who agent, text string, attempts int, lau
 		}
 		// The first process seen as the agent is the one to deliver to.
 		if who.pid == 0 && who.runsIn(reply) {
-			who.pid = foregroundPID(reply)
+			pinned := deliveredTo(reply)
+			who.pid, who.program = pinned.pid, pinned.program
 		}
 		switch {
 		case sent:
@@ -759,12 +779,12 @@ func awaitMessage(terminal, id string, who agent, text string, attempts int, lau
 			if !who.runsIn(reply) {
 				return delivery{}, refuse("%s: the first message went in but the agent is no longer running", id)
 			}
-			return delivery{pid: foregroundPID(reply)}, nil
+			return deliveredTo(reply), nil
 		case !present && !failed && who.runsIn(reply) && launchCarries(reply, launchReply, text):
 			// hc keeps first_message only when delivery failed. With none, the
 			// launch itself must show the prompt reached the agent: herdr-app
 			// passes it in the terminal's argv.
-			return delivery{pid: foregroundPID(reply)}, nil
+			return deliveredTo(reply), nil
 		}
 		if check == attempts-1 {
 			break
@@ -796,7 +816,7 @@ func awaitMessage(terminal, id string, who agent, text string, attempts int, lau
 			return delivery{}, refuse("%s: malformed first-message acknowledgement from %s", id, terminal)
 		}
 		if sent && who.runsIn(last) {
-			return delivery{pid: foregroundPID(last)}, nil
+			return deliveredTo(last), nil
 		}
 	}
 	if last["state"] == "live" && who.runsIn(last) && text != "" {
@@ -815,7 +835,9 @@ func awaitMessage(terminal, id string, who agent, text string, attempts int, lau
 		}
 		who.pid = retryPID
 		if reply, err := hcJSON("get", terminal); err == nil && who.runsIn(reply) {
-			return delivery{pid: retryPID, retried: true}, nil
+			retried := deliveredTo(reply)
+			retried.retried = true
+			return retried, nil
 		}
 		return delivery{}, refuse("%s: the agent took the first message but is no longer running", id)
 	}
@@ -934,6 +956,12 @@ func typeSafe(argv []string) error {
 	if !scriptRuntime(exe) {
 		return nil
 	}
+	// Python drops into its prompt when the script ends if asked to inspect.
+	for _, word := range argv[:len(argv)-len(eff)] {
+		if name, value, _ := strings.Cut(word, "="); name == "PYTHONINSPECT" && value != "" {
+			return refuse("shp does not type into %s run with PYTHONINSPECT, which can leave it at its prompt", exe)
+		}
+	}
 	rest := eff[1:]
 	switch {
 	case pythonName.MatchString(exe) && len(rest) > 1 && rest[0] == "-m":
@@ -978,6 +1006,7 @@ type agent struct {
 	resumedSession string
 	legacyOpening  string
 	legacyPrompt   string
+	program        string // the foreground name seen at delivery, when known
 	legacySession  string
 	pid            int
 }
@@ -991,7 +1020,7 @@ func (a agent) runsIn(reply map[string]any) bool {
 	if reply["state"] != "live" || foregroundPID(reply) == 0 || front["pid"] == reply["pid"] || program == "" || len(argv) == 0 {
 		return false
 	}
-	if expectedPID > 0 && foregroundPID(reply) != expectedPID {
+	if expectedPID > 0 && foregroundPID(reply) != expectedPID || a.program != "" && program != a.program {
 		return false
 	}
 	eff, err := unwrapEnv(argv)
@@ -1079,7 +1108,12 @@ func (a agent) wrapped(reply map[string]any, program string, actual []string) bo
 	record, _ := asStrings(reply["argv"])
 	for i := 0; i+len(a.argv) < len(record); i++ {
 		if slices.Equal(record[i:i+len(a.argv)], a.argv) && textHash(record[i+len(a.argv)]) == a.promptHash {
-			return len(actual) > 0 && textHash(actual[len(actual)-1]) == a.promptHash
+			if len(actual) > 0 && textHash(actual[len(actual)-1]) == a.promptHash {
+				return true
+			}
+			// Pi drops its arguments from its process title: then only the
+			// process and program pinned at delivery can vouch for it.
+			return a.pid > 0 && a.program == program && slices.Equal(actual, []string{program})
 		}
 	}
 	return false
@@ -1241,7 +1275,7 @@ func sayCmd(raw []string) error {
 	expectedPID, _ := t.head.number("agent_pid")
 	who := agent{argv: argv, folder: expand(t.head.text("worktree")), promptHash: t.head.text("prompt_sha"),
 		resumedSession: t.head.text("resumed_session"), legacyOpening: legacyOpening, legacySession: legacySession,
-		legacyPrompt: legacyPrompt, pid: expectedPID}
+		legacyPrompt: legacyPrompt, pid: expectedPID, program: t.head.text("agent_program")}
 	if !who.runsIn(reply) {
 		return refuse("%s has no confirmed agent running in %s; run shp resume or restart the task before sending an answer", id, terminal)
 	}

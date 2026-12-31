@@ -1,7 +1,6 @@
 package main
 
 import (
-	"encoding/json"
 	"errors"
 	"fmt"
 	"io/fs"
@@ -9,7 +8,6 @@ import (
 	"path/filepath"
 	"regexp"
 	"slices"
-	"strconv"
 	"strings"
 )
 
@@ -711,7 +709,6 @@ func launchNext(t task, wf workflow, r roleDef, argv []string, previous string) 
 	if !delivered.holds(successor, live) {
 		return fail(refuse("%s: the successor is not running the acknowledged agent", id))
 	}
-	pid := delivered.pid
 	if err := writeArgvFile(launchArgvPath(id, launchID), argv); err != nil {
 		return fail(err)
 	}
@@ -730,9 +727,7 @@ func launchNext(t task, wf workflow, r roleDef, argv []string, previous string) 
 		cur.head.set("step", "workflow "+wf.name+": "+step)
 		cur.head.set("prompt_sha", textHash(prompt))
 		cur.head.set("resumed_session", nil)
-		if pid > 0 {
-			cur.head.set("agent_pid", json.Number(strconv.Itoa(pid)))
-		}
+		setAgent(&cur.head, delivered.pid, delivered.program)
 		return nil
 	}); err != nil {
 		return fail(err)

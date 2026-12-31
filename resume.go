@@ -10,7 +10,6 @@ import (
 	"path/filepath"
 	"regexp"
 	"slices"
-	"strconv"
 	"strings"
 	"syscall"
 	"time"
@@ -132,10 +131,6 @@ func resumeCmd(raw []string) error {
 // of the tasks that resume, by the labels shp gave them. A task that should
 // resume but has no terminal is named, and failed reports it.
 func agentTabs() (tabs []agentTab, failed bool, err error) {
-	cfg, err := config()
-	if err != nil {
-		return nil, false, err
-	}
 	found, err := spaces()
 	if err != nil {
 		return nil, false, err
@@ -195,6 +190,12 @@ func agentTabs() (tabs []agentTab, failed bool, err error) {
 			// Legacy Assistant: its space override or the coordinator config.
 			argv = s.head.words("coordinator")
 			if len(argv) == 0 {
+				cfg, err := config()
+				if err != nil {
+					fmt.Printf("space %s's Assistant: could not: %v\n", s.name, err)
+					failed = true
+					continue
+				}
 				argv = cfg.words("coordinator")
 			}
 		}
@@ -484,9 +485,8 @@ func resume(tab agentTab, session string) error {
 			}
 			message = resumeMessage(*cur)
 			cur.head.set("resumed_session", session)
-			if pid > 0 {
-				cur.head.set("agent_pid", json.Number(strconv.Itoa(pid)))
-			}
+			name, _ := shellIdentity(resumed)
+			setAgent(&cur.head, pid, name)
 			return nil
 		}); err != nil {
 			return refuse("it is back on %s, but its session could not be recorded: %v", session, err)
@@ -537,8 +537,10 @@ func verifyResumedForeground(tab agentTab, session string, startedBare bool, pid
 		name, _ := front["name"].(string)
 		_, hasArgv := front["argv"]
 		// Older hc replies may omit argv; a verified shell-to-Claude transition
-		// of our own typed command is positive evidence.
-		ok = !hasArgv && name == filepath.Base(tab.argv[0]) && status["app"] == "claude-code"
+		// of our own typed command is positive evidence, from a real process
+		// other than the shell.
+		ok = !hasArgv && name == filepath.Base(tab.argv[0]) && status["app"] == "claude-code" &&
+			foregroundPID(reply) > 0 && front["pid"] != reply["pid"]
 	}
 	if !ok {
 		return nil, refuse("typed the resume of %s, but %s is not running the resumed session; it was not told of the restart", session, tab.terminal)

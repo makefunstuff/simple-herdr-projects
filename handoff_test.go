@@ -3096,3 +3096,115 @@ func TestSayReadsTheSnapshotFirst(t *testing.T) {
 	f.writeConfig("---\nworker: [\"pi\"]\nreviewer: []\n---\n")
 	f.ok("say", id, "This")
 }
+
+func TestPythonInspectIsNeverTypedInto(t *testing.T) {
+	argv := []any{"env", "A=1", "env", "PYTHONINSPECT=1", "python3", "-m", "agent"}
+	front := map[string]any{"pid": 2, "name": "python3", "argv": []any{"python3", "-m", "agent"}}
+	f := newFixture(t)
+	f.makeSpace("work")
+	f.writeConfig("---\nworker: [\"env\", \"PYTHONINSPECT=1\", \"python3\", \"-m\", \"agent\"]\n---\n")
+	id := f.addTask("Inspect")
+	f.fact("get.json", map[string]any{"state": "live", "pid": 1, "first_message": map[string]any{"sent": false}, "foreground": front})
+	wantIn(t, f.refused("start", id), "PYTHONINSPECT")
+	if len(f.sent("t9")) != 0 {
+		t.Errorf("the first message was typed into an inspecting python: %v", f.sent("t9"))
+	}
+	f.unset("get.json")
+	f.ok("start", id)
+	f.worker(id)
+	f.ok("ask", id, "Which?")
+	f.setLaunchArgv(id, argv)
+	f.fact("get.json", map[string]any{"state": "live", "pid": 1, "foreground": front})
+	wantIn(t, f.refused("say", id, "print(1)"), "PYTHONINSPECT")
+	if len(f.sent("t9")) != 0 || f.header(id)["status"] != "needs" {
+		t.Error("an answer was typed into an inspecting python")
+	}
+}
+
+func TestResumeWithoutArgvNeedsARealPID(t *testing.T) {
+	for _, pid := range []any{0, 1, 2.5} {
+		f := newFixture(t)
+		f.writeConfig(claudeConfig)
+		f.makeSpace("work")
+		id := f.addTask("Old hc")
+		f.setStatus(id, "working")
+		worktree := f.worktree(id)
+		if err := os.MkdirAll(worktree, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		f.transcript(worktree, "s-worker", "You are the worker for task "+id+" in space work.", time.Hour)
+		f.fact("ls.json", map[string]any{"terminals": []any{
+			shell("t6", map[string]any{"herdr.role": "worker", "herdr.task": id}),
+		}})
+		f.fact("claude_pid.json", map[string]any{"pid": pid})
+		got := f.shp("", "resume")
+		if got.code == 0 {
+			t.Errorf("pid %v: resume succeeded: %s", pid, got.stdout)
+		}
+		if f.header(id)["resumed_session"] != nil {
+			t.Errorf("pid %v: an unverified process was recorded as the owner", pid)
+		}
+		if sent := f.sent("t6"); len(sent) > 1 {
+			t.Errorf("pid %v: the restart message was sent: %q", pid, sent)
+		}
+	}
+}
+
+func TestReportBesideAnUnknownReviewerStateRecordsNoRound(t *testing.T) {
+	f := newFixture(t)
+	f.makeSpace("work")
+	id := f.addTask("Unknown state")
+	f.ok("start", id)
+	worktree := f.worktree(id)
+	if err := os.WriteFile(filepath.Join(worktree, "x.txt"), []byte("x\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	f.gitAt(worktree, "add", ".")
+	f.gitAt(worktree, "-c", "user.name=Test", "-c", "user.email=[EMAIL]", "commit", "-qm", "x")
+	if err := os.WriteFile(filepath.Join(f.state, "review.md"), []byte("---\nblocker: 0\nmajor: 0\nminor: 0\n---\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	f.fact("reviewer_then_empty", true)
+	wantIn(t, f.refused("review", id), "did not get its first message")
+	if got := f.header(id); got["review"] != nil {
+		t.Fatalf("a round was recorded: %v", got)
+	}
+}
+
+func TestWrappedPiTitleRewriteAndProgramSwitch(t *testing.T) {
+	f := newFixture(t)
+	f.makeSpace("work")
+	f.writeConfig("---\nworker: [\"pi-wrapper\"]\n---\n")
+	f.fact("wrapper_execs_pi", true)
+	id := f.addTask("Title rewrite")
+	f.ok("start", id)
+	f.ok("ask", id, "Which?")
+	record := fakeTerminal(f.state, "t9")
+	record["address"] = "t9"
+	record["labels"] = map[string]any{"herdr.role": "worker", "herdr.task": id}
+	front := record["foreground"].(map[string]any)
+	prompt := front["argv"].([]string)[1]
+	record["foreground"] = map[string]any{"pid": 2, "name": "pi", "argv": []any{"pi"}}
+	f.fact("ls.json", map[string]any{"terminals": []any{record}})
+	f.ok("say", id, "This")
+	f.ok("ask", id, "Again?")
+	record["foreground"] = map[string]any{"pid": 2, "name": "claude", "argv": []any{"claude", prompt}}
+	f.fact("ls.json", map[string]any{"terminals": []any{record}})
+	wantIn(t, f.refused("say", id, "That"), "no confirmed agent")
+}
+
+func TestResumeIgnoresUnrelatedConfigTrouble(t *testing.T) {
+	f := newFixture(t)
+	f.writeConfig(claudeConfig)
+	f.makeSpace("work")
+	id := f.addTask("Unrelated config")
+	f.ok("start", id)
+	_, prompts := f.agentLaunches(id)
+	firstLine, _, _ := strings.Cut(prompts[0], "\n")
+	f.transcript(f.worktree(id), "s-worker", firstLine+"\n", time.Hour)
+	f.fact("ls.json", map[string]any{"terminals": []any{
+		shell("t9", map[string]any{"herdr.role": "worker", "herdr.task": id}),
+	}})
+	f.writeConfig(claudeConfig[:len(claudeConfig)-4] + "reviewer: []\n---\n")
+	wantIn(t, f.ok("resume"), "resumed session s-worker in t9")
+}
