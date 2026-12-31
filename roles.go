@@ -8,6 +8,7 @@ import (
 	"path/filepath"
 	"regexp"
 	"strings"
+	"time"
 )
 
 // Roles and workflows are plain files, read on every use and never rewritten:
@@ -390,18 +391,20 @@ func handoffCmd(raw []string) error {
 	}
 	retry := false
 	if claim := t.head.text("handoff_claim"); claim != "" {
-		// A live claim means another handoff is advancing. An abandoned
-		// claim (no next-stage terminal, no review in flight) may retry.
+		// A claim is live while it is young. An older claim with no
+		// next-stage terminal and no review in flight is abandoned.
+		age := time.Since(claimTime(t.head.text("handoff_claim_at")))
 		next := ""
 		if index+1 < len(wf.steps) {
 			next = wf.steps[index+1]
 		}
 		live, _ := liveTerminals("herdr.task="+t.id, "herdr.stage="+next)
-		if len(live) > 0 || t.head.text("pending_review") == "1" {
+		if age < time.Minute || len(live) > 0 || t.head.text("pending_review") == "1" {
 			return refuse("%s already has a handoff in flight for %s; wait for it to finish", t.id, claim)
 		}
 		retry = hash == t.head.text("last_handoff_sha")
 		t.head.set("handoff_claim", nil)
+		t.head.set("handoff_claim_at", nil)
 		if !retry {
 			t.head.set("handoff", nil)
 		}
@@ -412,13 +415,16 @@ func handoffCmd(raw []string) error {
 			return err
 		}
 		t.head.set("handoff", filepath.Base(kept))
-		t.head.set("last_handoff_sha", hash)
+		if index+1 < len(wf.steps) && wf.steps[index+1] != "reviewer" {
+			t.head.set("last_handoff_sha", hash)
+		}
 	}
 	token, err := newAskID()
 	if err != nil {
 		return err
 	}
 	t.head.set("handoff_claim", wantStage+"@"+token)
+	t.head.set("handoff_claim_at", time.Now().UTC().Format(time.RFC3339))
 	if err := writeText(t.path, render(t.head, t.body)); err != nil {
 		return err
 	}
@@ -429,6 +435,7 @@ func handoffCmd(raw []string) error {
 		_, _ = update(t.id, func(cur *task) error {
 			if cur.head.text("handoff_claim") == wantStage+"@"+token {
 				cur.head.set("handoff_claim", nil)
+				cur.head.set("handoff_claim_at", nil)
 				cur.head.set("pending_review", nil)
 			}
 			return nil
@@ -472,6 +479,10 @@ func advance(id string, wf workflow, index int, token string) error {
 		_, err = update(id, func(cur *task) error {
 			if cur.head.text("handoff_claim") != claim {
 				return refuse("%s: handoff claim lost during review", id)
+			}
+			if data, rerr := os.ReadFile(filepath.Join(filepath.Dir(cur.path), cur.head.text("handoff"))); rerr == nil {
+				sum := sha256.Sum256(data)
+				cur.head.set("last_handoff_sha", hex.EncodeToString(sum[:]))
 			}
 			cur.head.set("reviewed", "1")
 			cur.head.set("pending_review", nil)
@@ -546,15 +557,32 @@ func launchNext(id string, wf workflow, index int, token string) error {
 	}); err != nil {
 		return fail(err)
 	}
+	rollback := func(err error) error {
+		kill([]string{terminal})
+		_, _ = update(id, func(cur *task) error {
+			if cur.head.text("stage") == step {
+				cur.head.set("stage", wf.steps[index-1])
+				cur.head.set("handoff_claim", nil)
+				cur.head.set("handoff_claim_at", nil)
+			}
+			return nil
+		})
+		return err
+	}
 	if err := deliver(terminal, prompt, t.id); err != nil {
-		return fail(err)
+		return rollback(err)
 	}
 	if reply, err := hcJSON("get", terminal); err != nil || reply["state"] != "live" {
-		return fail(refuse("%s: the %s step exited right after launch", t.id, step))
+		return rollback(refuse("%s: the %s step exited right after launch", t.id, step))
 	}
 	// Retire the outgoing owner only once the successor is live.
-	if prev, err := liveTerminals("herdr.task="+t.id, "herdr.stage="+wf.steps[index-1]); err == nil {
-		kill(prev)
+	prev, err := liveTerminals("herdr.task="+t.id, "herdr.stage="+wf.steps[index-1])
+	if err != nil {
+		return err
+	}
+	kill(prev)
+	if still, err := liveTerminals("herdr.task="+t.id, "herdr.stage="+wf.steps[index-1]); err == nil && len(still) > 0 {
+		return refuse("%s: the previous %s agent is still live in %s; the task has two owners", t.id, wf.steps[index-1], strings.Join(still, ", "))
 	}
 	return nil
 }
@@ -575,4 +603,30 @@ func openStepTab(t task, step string, argv []string, prompt, workspace string) (
 		return "", refuse("herdr-app made no terminal for %s's %s step", t.id, step)
 	}
 	return terminal, nil
+}
+
+// claimTime parses a handoff claim's timestamp; a missing or bad one is old.
+func claimTime(text string) time.Time {
+	t, err := time.Parse(time.RFC3339, text)
+	if err != nil {
+		return time.Time{}
+	}
+	return t
+}
+
+// reconcilePending clears a pending_review whose reviewer is gone, so a
+// process killed mid-review does not strand the task forever.
+func reconcilePending(id string) {
+	t, err := loadTask(id)
+	if err != nil || t.head.text("pending_review") != "1" {
+		return
+	}
+	if live, err := liveTerminals("herdr.task="+id, "herdr.role=reviewer"); err == nil && len(live) == 0 {
+		_, _ = update(id, func(cur *task) error {
+			cur.head.set("pending_review", nil)
+			cur.head.set("handoff_claim", nil)
+			cur.head.set("handoff_claim_at", nil)
+			return nil
+		})
+	}
 }

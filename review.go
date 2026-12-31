@@ -42,7 +42,12 @@ func reviewPrompt(t task, spaceHead header, head, report string) string {
 		spaceHead.text("base"), checks, report)
 }
 
-func reviewCmd(raw []string) error { return runReview(raw, false) }
+func reviewCmd(raw []string) error {
+	if len(raw) == 1 {
+		reconcilePending(raw[0])
+	}
+	return runReview(raw, false)
+}
 
 func runReview(raw []string, bypassGate bool) error {
 	a, err := parseArgs(raw, nil, []string{"again"})
@@ -220,6 +225,11 @@ func reviewedCmd(raw []string) error {
 	head, err := gitHead(worktree)
 	if err != nil {
 		return err
+	}
+	// A separate workflow's manual report may only recover the same HEAD a
+	// round already reviewed; new commits need an independent review.
+	if wf, err := workflowForTask(t); err == nil && wf.mode == "separate" && t.head.text("reviewed") == "1" && head != t.head.text("reviewed_commit") {
+		return refuse("%s has new commits since round %d; run shp review %s, not a manual report", t.id, func() int { n, _ := t.head.number("review"); return n }(), t.id)
 	}
 	done, _ := t.head.number("review")
 	return recordRound(t, done+1, head, expand(report))

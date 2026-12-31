@@ -436,7 +436,7 @@ func launch(spaceHead header, t task) (string, error) {
 		openTaskTabs(t, workspace)
 	}
 	if wfName := t.head.text("workflow"); wfName != "" {
-		if wf, err := loadWorkflow(wfName); err == nil {
+		if wf, err := workflowForTask(t); err == nil {
 			_, _ = update(t.id, func(cur *task) error {
 				if cur.head.text("stage") == "" {
 					cur.head.set("stage", wf.steps[0])
