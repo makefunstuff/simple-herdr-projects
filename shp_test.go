@@ -126,6 +126,9 @@ func fakeHC(state string, args []string) int {
 		writeReport(state)
 		printJSON(map[string]any{"ended": false, "reason": "timeout", "turn": 0, "children": []any{}})
 	case "ls":
+		if exists(filepath.Join(state, "ls_slow")) {
+			time.Sleep(2 * time.Second)
+		}
 		wanted := map[string]string{}
 		for i, arg := range args {
 			if arg == "--label" && i+1 < len(args) {
@@ -282,6 +285,20 @@ func fakeTerminal(state, address string) map[string]any {
 			return map[string]any{}
 		}
 		_ = os.WriteFile(seen, nil, 0o644)
+	}
+	if address == "t10" && exists(filepath.Join(state, "reviewer_fail_then_quiet")) {
+		// Delivered; then finished with a failed message as the report lands;
+		// then finished with no record of the failure.
+		reads := filepath.Join(state, "reviewer-reads")
+		data, _ := os.ReadFile(reads)
+		_ = os.WriteFile(reads, append(data, '.'), 0o644)
+		switch {
+		case len(data) == 1:
+			writeReport(state)
+			return map[string]any{"state": "finished", "first_message": map[string]any{"sent": false}}
+		case len(data) > 1:
+			return map[string]any{"state": "finished"}
+		}
 	}
 	if address == "t10" && exists(filepath.Join(state, "reviewer_exited")) {
 		reply["state"] = "finished"

@@ -230,7 +230,7 @@ func checkArgv(name string, argv []string) error {
 		return refuse("role %s: agent %q is an interactive shell, not an agent", name, exe)
 	case scriptRuntime(exe):
 		for _, word := range eff[1:] {
-			if readsTerminal(word) {
+			if readsTerminal(word, "") {
 				return refuse("role %s: agent %s reads its program from stdin", name, exe)
 			}
 			if !strings.HasPrefix(word, "-") {
@@ -396,9 +396,18 @@ func workerContract(t task, launch string) string {
 			"If you need the person, run: shp ask %s --launch %s \"<your question>\" and wait for the answer here.\n"+
 			"When your work is committed, run: shp review %s. Its \"to fix\" count (findings at or above must_fix, stored as blocking in shp show %s --json) is what to fix; commit and review again until it is 0, then run: shp ready %s --summary \"<what the person can now do, with verification evidence and outstanding limitations>\".\n"+
 			"Review refuses past the rounds limit; then ask the person: only a person passes --again.\n"+
-			"Never write, edit or record a review report yourself (shp reviewed is the person's); if a round fails, run shp review again or ask the person.\n",
+			"Never write, edit or record a review report yourself; if a round fails, run shp review again or ask the person.%s\n",
 		expand(t.head.text("worktree")), t.head.text("branch"), tilde(t.path),
-		t.id, launch, t.id, launch, t.id, t.id, t.id)
+		t.id, launch, t.id, launch, t.id, t.id, t.id, manualRecovery(t))
+}
+
+// manualRecovery names who may record a report by hand: on an ordinary task
+// the person may; a role's or workflow's verdicts come from shp review only.
+func manualRecovery(t task) string {
+	if t.head.text("role") != "" || t.head.text("workflow") != "" {
+		return ""
+	}
+	return " Only the person records one by hand, with shp reviewed."
 }
 
 // dropLines removes boilerplate lines from a guide; blank runs are kept short.

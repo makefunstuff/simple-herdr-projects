@@ -394,14 +394,31 @@ func removeLaunchArgv(id, launch string) {
 	}
 }
 
-// pruneLaunchArgv removes every argv a task's launches left but keep's,
-// including those of launches whose outcome was never settled.
-func pruneLaunchArgv(id, keep string) {
+// launchArgvFiles lists the argv every launch of a task left, including
+// launches whose outcome was never settled.
+func launchArgvFiles(id string) []string {
+	if !taskID.MatchString(id) {
+		return nil
+	}
 	paths, _ := filepath.Glob(filepath.Join(store(), "."+id+".launch-*.argv.json"))
-	for _, path := range paths {
-		if keep == "" || path != launchArgvPath(id, keep) {
+	return paths
+}
+
+// pruneLaunchArgv removes every argv a task's launches left but keep's.
+func pruneLaunchArgv(id, keep string) {
+	for _, path := range launchArgvFiles(id) {
+		if path != launchArgvPath(id, keep) {
 			_ = os.Remove(path)
 		}
+	}
+}
+
+// removeFiles removes files listed earlier, such as the argv of a finished
+// task's launches taken before it was marked done: a reopen may launch again
+// meanwhile, and its argv must stay.
+func removeFiles(paths []string) {
+	for _, path := range paths {
+		_ = os.Remove(path)
 	}
 }
 
@@ -579,7 +596,7 @@ func launch(spaceHead header, t task, plan workerLaunch) (string, string, error)
 	}
 	if _, err := update(t.id, func(cur *task) error {
 		stage := plan.role
-		if saved := cur.head.text("stage"); saved != "" && !plan.separate {
+		if saved := cur.head.text("stage"); saved != "" && cur.head.text("workflow") != "" && !plan.separate {
 			stage = saved // one session does every step, and reports which
 		}
 		if cur.head.text("workflow") != "" || cur.head.text("role") != "" {

@@ -76,11 +76,12 @@ func acceptCmd(raw []string) error {
 	if spaceHead.text("merge") == "pr" {
 		return openPR(t, spaceHead)
 	}
+	stale := launchArgvFiles(id)
 	merged, err := mergeLocal(t, spaceHead)
 	if err != nil {
 		return err
 	}
-	cleanUp(merged, expand(spaceHead.text("folder")))
+	cleanUp(merged, expand(spaceHead.text("folder")), stale)
 	return nil
 }
 
@@ -193,9 +194,9 @@ func stillAccepted(t task, reviewed string) error {
 // cleanUp ends a merged task's terminals, removes its worktree and branch,
 // then closes its space; whatever will not go is kept and named. The space
 // goes last: an accept run from its Terminal tab ends with it.
-func cleanUp(t task, repo string) {
+func cleanUp(t task, repo string, stale []string) {
 	killTerminals(t.id)
-	pruneLaunchArgv(t.id, "")
+	removeFiles(stale)
 	defer closeSpace(t.id, t.head.text("workspace"))
 	// A branch on just the reviewed commit is merged, even by a squash git
 	// cannot see; one with newer commits goes only if git agrees.
@@ -325,6 +326,7 @@ func followMerge(t task) error {
 
 // finishPR marks a task whose pull request merged as done and cleans up after it.
 func finishPR(t task, repo, merged string) error {
+	stale := launchArgvFiles(t.id)
 	t, err := update(t.id, func(cur *task) error {
 		if err := move(cur, "merging", "done"); err != nil {
 			return err
@@ -338,7 +340,7 @@ func finishPR(t task, repo, merged string) error {
 		return err
 	}
 	fmt.Printf("%s: merged as %.7s\n", t.id, merged)
-	cleanUp(t, repo)
+	cleanUp(t, repo, stale)
 	return nil
 }
 
@@ -367,6 +369,7 @@ func doneCmd(raw []string) error {
 		return usage("done takes one task id")
 	}
 	id := a.words[0]
+	stale := launchArgvFiles(id)
 	t, err := update(id, func(cur *task) error {
 		switch status := cur.head.text("status"); status {
 		case "done":
@@ -381,7 +384,7 @@ func doneCmd(raw []string) error {
 		return err
 	}
 	killTerminals(id)
-	pruneLaunchArgv(id, "")
+	removeFiles(stale)
 	// Printed first: closing the space may end the shell this runs in.
 	fmt.Printf("%s: done; its branch and worktree are kept\n", id)
 	closeSpace(id, t.head.text("workspace"))

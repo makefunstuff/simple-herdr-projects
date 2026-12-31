@@ -719,16 +719,18 @@ func setAgent(h *header, pid int, program string) {
 // retry answered stays in hc's record).
 func (d delivery) holds(who agent, reply map[string]any) bool {
 	who.pid, who.program = d.pid, d.program
-	if !who.runsIn(reply) {
-		return false
-	}
+	return who.runsIn(reply) && !d.ackFailed(reply)
+}
+
+// ackFailed reports a failed or malformed acknowledgement in reply that
+// shp's own retry did not answer.
+func (d delivery) ackFailed(reply map[string]any) bool {
 	ackVal, present := reply["first_message"]
 	if !present || d.retried {
-		return true
+		return false
 	}
-	ack, _ := ackVal.(map[string]any)
-	sent, _ := ack["sent"].(bool)
-	return sent
+	sent, _, ok := readAck(ackVal)
+	return !ok || !sent
 }
 
 func awaitMessage(terminal, id string, who agent, text string, attempts int, launchReply map[string]any) (delivery, error) {
@@ -820,7 +822,7 @@ func awaitMessage(terminal, id string, who agent, text string, attempts int, lau
 		}
 	}
 	if last["state"] == "live" && who.runsIn(last) && text != "" {
-		if err := typeSafe(who.argv); err != nil {
+		if err := typeSafe(who.argv, who.folder); err != nil {
 			return delivery{}, refuse("%s: its first message was not sent, and %v", id, err)
 		}
 		if status, _ := last["status"].(map[string]any); status["state"] == "blocked" {
@@ -917,10 +919,32 @@ func unwrapEnv(argv []string) ([]string, error) {
 }
 
 // readsTerminal reports whether an interpreter's script argument is its
-// standard input or a terminal: "-", or a device or process file such as
-// /dev/stdin, /dev/tty or /proc/self/fd/0.
-func readsTerminal(word string) bool {
-	return word == "-" || strings.HasPrefix(word, "/dev/") || strings.HasPrefix(word, "/proc/")
+// standard input or a terminal: "-", or a path that is, or leads to, a
+// device, process or other non-regular file, such as /dev/stdin or
+// /proc/self/fd/0. A relative path is taken from folder, where the agent
+// runs, when it is known.
+func readsTerminal(word, folder string) bool {
+	if word == "-" {
+		return true
+	}
+	path := word
+	if !filepath.IsAbs(path) {
+		if folder == "" {
+			return false // nowhere to look it up yet; typeSafe looks again
+		}
+		path = filepath.Join(folder, path)
+	}
+	path = filepath.Clean(path)
+	if resolved, err := filepath.EvalSymlinks(path); err == nil {
+		path = resolved
+	}
+	for _, special := range []string{"/dev", "/proc"} {
+		if path == special || strings.HasPrefix(path, special+"/") {
+			return true
+		}
+	}
+	info, err := os.Stat(path)
+	return err == nil && !info.Mode().IsRegular()
 }
 
 // typeSafe allows typing into an interpreter only when its argv plainly
@@ -928,7 +952,7 @@ func readsTerminal(word string) bool {
 // deno or bun run) comes right after the interpreter. An option there could
 // make it read typed text as code, and shp does not learn each runtime's
 // options: they belong in the environment.
-func typeSafe(argv []string) error {
+func typeSafe(argv []string, folder string) error {
 	eff, err := unwrapEnv(argv)
 	if err != nil {
 		return err
@@ -956,7 +980,7 @@ func typeSafe(argv []string) error {
 	case exe == "deno":
 		rest = nil // deno runs a script only with run
 	}
-	if len(rest) > 0 && readsTerminal(rest[0]) {
+	if len(rest) > 0 && readsTerminal(rest[0], folder) {
 		return refuse("shp does not type into %s reading its program from the terminal", exe)
 	}
 	if len(rest) == 0 || strings.HasPrefix(rest[0], "-") || exe == "bun" && !strings.ContainsAny(rest[0], "./") {
@@ -1249,7 +1273,7 @@ func sayCmd(raw []string) error {
 			}
 		}
 	}
-	if err := typeSafe(argv); err != nil {
+	if err := typeSafe(argv, expand(t.head.text("worktree"))); err != nil {
 		return refuse("%s: %v. Then close its terminal, set its status to todo and run shp start %s: the question stays open for shp say", id, err, id)
 	}
 	// Everything is resolved: this read, just before typing, decides.

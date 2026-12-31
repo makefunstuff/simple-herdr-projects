@@ -234,10 +234,8 @@ func reportStands(terminal string, reviewer agent, delivered delivery) error {
 	default:
 		return unconfirmed
 	}
-	if ackVal, present := reply["first_message"]; present && !delivered.retried {
-		if sent, _, ok := readAck(ackVal); !ok || !sent {
-			return unconfirmed
-		}
+	if delivered.ackFailed(reply) {
+		return unconfirmed
 	}
 	return nil
 }
@@ -273,7 +271,10 @@ func reviewerWait(terminal, report string, reviewer agent, delivered delivery) e
 	pinned := reviewer
 	pinned.pid, pinned.program = delivered.pid, delivered.program
 	if reply["state"] != "live" || !pinned.runsIn(reply) {
-		if isFile(report) { // written just before the reviewer ended
+		switch {
+		case delivered.ackFailed(reply):
+			return cleanupTerminal(terminal, refuse("the reviewer in %s did not get its first message; no round recorded", terminal))
+		case isFile(report): // written just before the reviewer ended
 			return nil
 		}
 		return refuse("the reviewer in %s ended without writing %s; no round recorded", terminal, report)

@@ -3349,3 +3349,107 @@ func TestWrappedReviewerKeepsItsIdentityWhileWorking(t *testing.T) {
 	f.ok("review", id)
 	wantField(t, f.header(id), "review", float64(1))
 }
+
+func TestTerminalPathSpellingsAndSymlinks(t *testing.T) {
+	f := newFixture(t)
+	f.makeSpace("work")
+	wantIn(t, f.refused("add", "Stdin", "--space", "work", "--agent", `["python3","/./dev/stdin"]`), "stdin")
+	// A tracked symlink to the terminal, found from the worktree.
+	if err := os.MkdirAll(filepath.Join(f.repo, "tools"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink("/dev/stdin", filepath.Join(f.repo, "tools", "in")); err != nil {
+		t.Fatal(err)
+	}
+	f.gitAt(f.repo, "add", "tools/in")
+	f.gitAt(f.repo, "commit", "-qm", "link")
+	argv := []any{"python3", "tools/in"}
+	id := f.addTask("Linked", "--agent", `["python3","tools/in"]`)
+	f.ok("start", id)
+	f.worker(id)
+	f.ok("ask", id, "Which?")
+	f.fact("get.json", map[string]any{"state": "live", "pid": 1, "foreground": map[string]any{"pid": 2, "name": "python3", "argv": argv}})
+	wantIn(t, f.refused("say", id, "print(1)"), "from the terminal")
+	if len(f.sent("t9")) != 0 || f.header(id)["status"] != "needs" {
+		t.Error("an answer was typed into python reading the terminal")
+	}
+}
+
+func TestReportDuringAFailingPollRecordsNoRound(t *testing.T) {
+	f := newFixture(t)
+	f.makeSpace("work")
+	id := f.addTask("Failing poll")
+	f.ok("start", id)
+	worktree := f.worktree(id)
+	if err := os.WriteFile(filepath.Join(worktree, "x.txt"), []byte("x\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	f.gitAt(worktree, "add", ".")
+	f.gitAt(worktree, "-c", "user.name=Test", "-c", "user.email=[EMAIL]", "commit", "-qm", "x")
+	if err := os.WriteFile(filepath.Join(f.state, "review.md"), []byte("---\nblocker: 0\nmajor: 0\nminor: 0\n---\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	f.fact("review_late", true)
+	f.fact("reviewer_fail_then_quiet", true)
+	wantIn(t, f.refused("review", id), "did not get its first message")
+	if got := f.header(id); got["review"] != nil {
+		t.Fatalf("a round was recorded: %v", got)
+	}
+}
+
+func TestDoneKeepsArgvOfALaterLaunch(t *testing.T) {
+	f := newFixture(t)
+	f.makeSpace("work")
+	id := f.addTask("Done then reopened")
+	f.ok("start", id)
+	old := filepath.Join(f.store, "."+id+".launch-"+fmt.Sprint(f.header(id)["launch_id"])+".argv.json")
+	f.fact("ls_slow", true)
+	finishing := f.startBackground("done", id)
+	time.Sleep(500 * time.Millisecond)
+	// Meanwhile the task is reopened and started: its launch writes argv.
+	later := filepath.Join(f.store, "."+id+".launch-abc123.argv.json")
+	if err := os.WriteFile(later, []byte(`["pi"]`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if got := f.waitBackground(finishing); got.code != 0 {
+		t.Fatalf("done: %+v", got)
+	}
+	if exists(old) {
+		t.Error("done kept the finished launch's argv")
+	}
+	if !exists(later) {
+		t.Error("done removed the argv of a launch made after it")
+	}
+}
+
+func TestStandaloneRoleChangeTakesItsOwnStage(t *testing.T) {
+	f := newFixture(t)
+	f.makeSpace("work")
+	f.writeStore("roles/planner.md", "Plan it.\n")
+	f.writeStore("roles/builder.md", "Build it.\n")
+	id := f.addTask("Changed role", "--role", "planner")
+	f.ok("start", id)
+	f.fact("ls.json", map[string]any{"terminals": []any{}})
+	f.setHeader(id, map[string]any{"role": "builder", "status": "todo"})
+	f.ok("start", id)
+	if got := f.header(id); got["role"] != "builder" || got["stage"] != "builder" {
+		t.Fatalf("the restart kept the old role's stage: %v", got)
+	}
+}
+
+func TestManualRecoveryNamedOnlyForOrdinaryTasks(t *testing.T) {
+	f := newFixture(t)
+	f.makeSpace("work")
+	f.writeStore("roles/solo.md", "Solo it.\n")
+	plain := f.addTask("Plain")
+	solo := f.addTask("Solo", "--role", "solo")
+	f.ok("start", plain)
+	f.ok("start", solo)
+	_, plainPrompts := f.agentLaunches(plain)
+	_, soloPrompts := f.agentLaunches(solo)
+	wantIn(t, plainPrompts[0], "Only the person records one by hand, with shp reviewed.")
+	wantIn(t, soloPrompts[0], "Never write, edit or record a review report yourself")
+	if strings.Contains(soloPrompts[0], "shp reviewed") {
+		t.Error("a role's prompt offers manual verdicts")
+	}
+}
