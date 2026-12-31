@@ -419,12 +419,21 @@ func resume(tab agentTab, session string) error {
 		if err := launchConfirmed(current); err != nil {
 			return err
 		}
-		message = resumeMessage(current)
 		pid, err := verifyResumedForeground(tab, session, startedBare)
 		if err != nil {
 			return err
 		}
 		if _, err := update(tab.taskID, func(cur *task) error {
+			if tab.launchID != "" && cur.head.text("launch_id") != tab.launchID {
+				return refuse("task %s changed owner while resuming; %s was not told to rerun", tab.taskID, tab.terminal)
+			}
+			if err := launchConfirmed(*cur); err != nil {
+				return err
+			}
+			if !resumeStatuses[cur.head.text("status")] {
+				return refuse("task %s is now %s; %s was not told to rerun", tab.taskID, cur.head.text("status"), tab.terminal)
+			}
+			message = resumeMessage(*cur)
 			cur.head.set("resumed_session", session)
 			if pid > 0 {
 				cur.head.set("agent_pid", json.Number(strconv.Itoa(pid)))

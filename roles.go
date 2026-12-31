@@ -171,11 +171,26 @@ func validArgvShape(value any) bool {
 // validateWorkflowAgents checks the argv every launched step (and the
 // reviewer) will really use.
 func validateWorkflowAgents(wf workflow, override []string, cfg header) error {
-	for i, step := range wf.steps {
-		r, err := loadRole(step, true)
-		if err != nil {
-			return err
+	roles := wf.roles
+	if roles == nil {
+		roles = map[string]roleDef{}
+		for _, step := range wf.steps {
+			r, err := loadRole(step, true)
+			if err != nil {
+				return err
+			}
+			roles[step] = r
 		}
+		explicitReviewer := wf.steps[len(wf.steps)-1] == "reviewer"
+		if !explicitReviewer {
+			r, err := loadRole("reviewer", false)
+			if err != nil {
+				return err
+			}
+			roles["reviewer"] = r
+		}
+	}
+	for i, step := range wf.steps {
 		if wf.mode == "single" && i > 0 && step != "reviewer" {
 			continue
 		}
@@ -183,16 +198,12 @@ func validateWorkflowAgents(wf workflow, override []string, cfg header) error {
 		if wf.mode == "single" && i == 0 {
 			ov = override
 		}
-		if err := checkArgv(step, roleAgent(step, r, ov, cfg)); err != nil {
+		if err := checkArgv(step, roleAgent(step, roles[step], ov, cfg)); err != nil {
 			return err
 		}
 	}
 	if wf.steps[len(wf.steps)-1] != "reviewer" {
-		r, err := loadRole("reviewer", false)
-		if err != nil {
-			return err
-		}
-		if err := checkArgv("reviewer", roleAgent("reviewer", r, nil, cfg)); err != nil {
+		if err := checkArgv("reviewer", roleAgent("reviewer", roles["reviewer"], nil, cfg)); err != nil {
 			return err
 		}
 	}
@@ -239,6 +250,7 @@ type workflow struct {
 	name  string
 	steps []string
 	mode  string // "single" or "separate"
+	roles map[string]roleDef
 }
 
 func loadWorkflow(name string) (workflow, error) {
@@ -269,14 +281,21 @@ func loadWorkflow(name string) (workflow, error) {
 	if err != nil {
 		return workflow{}, err
 	}
+	wf.roles = map[string]roleDef{}
 	for _, step := range wf.steps {
-		if _, err := loadRole(step, true); err != nil {
+		r, err := loadRole(step, true)
+		if err != nil {
 			return workflow{}, wrap(path, err)
 		}
+		wf.roles[step] = r
 	}
 	explicitReviewer := steps[len(steps)-1] == "reviewer"
-	if _, err := loadRole("reviewer", explicitReviewer); err != nil {
-		return workflow{}, wrap(path, err)
+	if !explicitReviewer {
+		r, err := loadRole("reviewer", false)
+		if err != nil {
+			return workflow{}, wrap(path, err)
+		}
+		wf.roles["reviewer"] = r
 	}
 	return wf, nil
 }

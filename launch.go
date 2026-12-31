@@ -469,11 +469,13 @@ func prepareLaunch(t task) (workerLaunch, error) {
 		p.separate = wf.mode == "separate"
 		var parts []string
 		var firstRole roleDef
+		roles := map[string]roleDef{}
 		for _, name := range wf.steps {
 			r, err := loadRole(name, true)
 			if err != nil {
 				return p, err
 			}
+			roles[name] = r
 			if name == wf.steps[0] {
 				firstRole = r
 			}
@@ -484,10 +486,21 @@ func prepareLaunch(t task) (workerLaunch, error) {
 				parts = append(parts, "Step "+name+":\n"+ownInstructions(r, t, p.launchID))
 			}
 		}
+		if wf.steps[len(wf.steps)-1] != "reviewer" {
+			rev, err := loadRole("reviewer", false)
+			if err != nil {
+				return p, err
+			}
+			roles["reviewer"] = rev
+		}
+		wf.roles = roles
 		if !p.separate {
 			selected = firstRole
 		}
 		if err := validateWorkflowAgents(wf, t.head.words("agent"), cfg); err != nil {
+			return p, err
+		}
+		if err := checkArgv("reviewer", roleAgent("reviewer", wf.roles["reviewer"], nil, cfg)); err != nil {
 			return p, err
 		}
 		if p.separate {
@@ -516,8 +529,10 @@ func prepareLaunch(t task) (workerLaunch, error) {
 		opening, rest, _ := strings.Cut(p.prompt, "\n")
 		p.prompt = opening + "\nThis task is paused or waiting for an answer. Do not work or hand off until the person tells you to continue.\n" + rest
 	}
-	if err := validateReviewerFor(t, cfg); err != nil {
-		return p, err
+	if t.head.text("workflow") == "" {
+		if err := validateReviewerFor(t, cfg); err != nil {
+			return p, err
+		}
 	}
 	p.role = selected.name
 	p.argv = roleAgent(p.role, selected, t.head.words("agent"), cfg)

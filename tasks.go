@@ -283,6 +283,27 @@ func addCmd(raw []string) error {
 	if err != nil {
 		return err
 	}
+	if head.text("base") != "" && !hasRole && !hasWorkflow {
+		cfg, err := config()
+		if err != nil {
+			return err
+		}
+		words, _ := asStrings(agent)
+		worker, err := loadRole("worker", false)
+		if err != nil {
+			return err
+		}
+		if err := checkArgv(worker.name, roleAgent(worker.name, worker, words, cfg)); err != nil {
+			return err
+		}
+		reviewer, err := loadRole("reviewer", false)
+		if err != nil {
+			return err
+		}
+		if err := checkArgv("reviewer", roleAgent("reviewer", reviewer, nil, cfg)); err != nil {
+			return err
+		}
+	}
 	if parent != "" {
 		if _, err := loadTask(parent); err != nil {
 			return err
@@ -506,6 +527,11 @@ func reportCmd(raw []string) error {
 		}
 		progress = n
 	}
+	routing, err := lockTaskFile(a.words[0], "routing", true)
+	if err != nil {
+		return err
+	}
+	defer routing()
 	unlock, err := lock()
 	if err != nil {
 		return err
@@ -603,6 +629,11 @@ func askCmd(raw []string) error {
 	if err != nil {
 		return err
 	}
+	routing, err := lockTaskFile(id, "routing", true)
+	if err != nil {
+		return err
+	}
+	defer routing()
 	unlock, err := lock()
 	if err != nil {
 		return err

@@ -128,6 +128,9 @@ func lockTaskFile(id, kind string, wait bool) (func(), error) {
 	if !taskID.MatchString(id) {
 		return nil, refuse("%s is not a task id", id)
 	}
+	if err := os.MkdirAll(store(), 0o755); err != nil {
+		return nil, wrap(store(), err)
+	}
 	path := filepath.Join(store(), "."+id+"."+kind+".lock")
 	file, err := os.OpenFile(path, os.O_CREATE|os.O_RDWR, 0o600)
 	if err != nil {
