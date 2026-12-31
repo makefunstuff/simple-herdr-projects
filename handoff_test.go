@@ -1612,7 +1612,7 @@ func TestPythonModuleEntryAndAnswer(t *testing.T) {
 func TestLegacySuffixIdentity(t *testing.T) {
 	f := newFixture(t)
 	f.makeSpace("work")
-	f.writeConfig("---\nworker: [\"pi\"]\n---\n")
+	f.writeConfig("---\nworker: [\"claude\"]\n---\n")
 	id := f.addTask("Legacy suffix")
 	f.setStatus(id, "working")
 	f.worker(id)
@@ -1624,13 +1624,13 @@ func TestLegacySuffixIdentity(t *testing.T) {
 	f.ok("ask", id, "Which check?")
 	opening := "You are the worker for task " + id + " in space work."
 	f.fact("get.json", map[string]any{"state": "live", "pid": 1,
-		"foreground": map[string]any{"pid": 2, "name": "pi", "argv": []any{"pi", opening + "\nThe brief."}}})
+		"foreground": map[string]any{"pid": 2, "name": "claude", "argv": []any{"claude", opening + "\nThe brief."}}})
 	f.ok("say", id, "Use tests")
 	f.fact("get.json", map[string]any{"state": "live", "pid": 1,
-		"foreground": map[string]any{"pid": 2, "name": "pi", "argv": []any{"pi", "--resume", "other-task-session"}}})
+		"foreground": map[string]any{"pid": 2, "name": "claude", "argv": []any{"claude", "--resume", "other-task-session"}}})
 	wantIn(t, f.refused("say", id, "Again"), "no confirmed agent")
 	f.fact("get.json", map[string]any{"state": "live", "pid": 1,
-		"foreground": map[string]any{"pid": 2, "name": "pi", "argv": []any{"pi", "--resume", "s-legacy"}}})
+		"foreground": map[string]any{"pid": 2, "name": "claude", "argv": []any{"claude", "--resume", "s-legacy"}}})
 	f.ok("say", id, "Again")
 }
 
@@ -2474,4 +2474,93 @@ func TestIncompleteTerminalListingRefuses(t *testing.T) {
 	wantIn(t, f.refused("retire", id, "planner", launch), "without a state")
 	f.fact("ls.json", map[string]any{"terminals": []any{}})
 	f.ok("retire", id, "planner", launch)
+}
+
+func TestUnknownLongOptionHidesTheScript(t *testing.T) {
+	for _, argv := range [][]any{{"node", "--report-filename", "agent.js"}, {"node", "--env-file-if-exists", "agent.js"}} {
+		f := newFixture(t)
+		f.makeSpace("work")
+		data, _ := json.Marshal(argv)
+		wantIn(t, f.refused("add", "Hidden", "--space", "work", "--agent", string(data)), "cannot tell its script")
+		f.writeTask("WORK-1", "---\nid: WORK-1\ntitle: Hidden\nstatus: todo\nbranch: task/1-hidden\nworktree: ~/.herdr/worktrees/work/task-1-hidden\nagent: "+string(data)+"\n---\n")
+		wantIn(t, f.refused("start", "WORK-1"), "cannot tell its script")
+		if countLaunches(f.calls("app.log")) != 0 {
+			t.Errorf("%v launched", argv)
+		}
+		id := f.addTask("Waiting", "--agent", `["node","agent.js"]`)
+		f.setStatus(id, "working")
+		f.worker(id)
+		f.ok("ask", id, "Which check?")
+		f.setHeader(id, map[string]any{"agent": argv})
+		f.fact("get.json", map[string]any{"state": "live", "pid": 1,
+			"foreground": map[string]any{"pid": 2, "name": "node", "argv": argv}})
+		wantIn(t, f.refused("say", id, "console.log(1)"), "cannot tell its script")
+		if len(f.sent("t9")) != 0 || f.header(id)["status"] != "needs" {
+			t.Errorf("%v: text was sent or the ask closed", argv)
+		}
+	}
+	f := newFixture(t)
+	f.makeSpace("work")
+	f.ok("add", "Attached", "--space", "work", "--agent", `["node","--report-filename=r.json","agent.js"]`)
+}
+
+func TestFastReviewerAfterFailedAckIsNotRecorded(t *testing.T) {
+	f := newFixture(t)
+	f.makeSpace("work")
+	id := f.addTask("Fast after failure")
+	f.ok("start", id)
+	worktree := f.worktree(id)
+	if err := os.WriteFile(filepath.Join(worktree, "x.txt"), []byte("x\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	f.gitAt(worktree, "add", ".")
+	f.gitAt(worktree, "-c", "user.name=Test", "-c", "user.email=[EMAIL]", "commit", "-qm", "x")
+	if err := os.WriteFile(filepath.Join(f.state, "review.md"), []byte("---\nblocker: 0\nmajor: 0\nminor: 0\n---\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	_ = os.Remove(filepath.Join(f.state, "waited"))
+	f.fact("get.json", map[string]any{"state": "live", "pid": 1,
+		"first_message": map[string]any{"sent": false, "reason": "not ready"},
+		"foreground":    map[string]any{"pid": 2, "name": "claude"}})
+	f.fact("get_after_wait.json", map[string]any{"state": "finished"})
+	f.refused("review", id)
+	if got := f.header(id); got["review"] != nil || got["reviewed_commit"] != nil {
+		t.Fatalf("a reviewer whose first message failed recorded a round: %v", got)
+	}
+}
+
+func TestAssistantListingWithoutAddressRefuses(t *testing.T) {
+	f := newFixture(t)
+	f.makeSpace("work")
+	f.ok("space", "start", "work")
+	snapshot := string(mustRead(t, filepath.Join(f.store, ".assistant-work.argv.json")))
+	f.writeConfig("---\ncoordinator: [\"claude\"]\n---\n")
+	f.fact("ls.json", map[string]any{"terminals": []any{map[string]any{"state": "live",
+		"labels": map[string]any{"herdr.role": "coordinator", "herdr.space": "sp-repo", "herdr.space_name": "work"}}}})
+	wantIn(t, f.refused("space", "start", "work"), "without an address")
+	count := 0
+	for _, call := range f.calls("app.log") {
+		if len(call) == 3 && call[1] == "tab.new" && strings.Contains(call[2], `"name":"Assistant"`) {
+			count++
+		}
+	}
+	if count != 1 {
+		t.Errorf("an incomplete listing launched another Assistant: %d", count)
+	}
+	if got := string(mustRead(t, filepath.Join(f.store, ".assistant-work.argv.json"))); got != snapshot {
+		t.Errorf("the Assistant snapshot changed: %s", got)
+	}
+}
+
+func TestReviewedFinalStageRestartKnowsCleanVerdict(t *testing.T) {
+	f := newFixture(t)
+	f.makeSpace("work")
+	f.writeStore("roles/planner.md", "Plan it.\n")
+	f.writeStore("workflows/two.md", "---\nsteps: [\"planner\", \"worker\"]\n---\n")
+	id := f.addTask("Clean verdict", "--workflow", "two")
+	f.setHeader(id, map[string]any{"stage": "worker", "reviewed": "1", "review": 1})
+	f.writeStore("spaces/work/"+id+".handoff-planner.md", "Plan.\n")
+	f.ok("start", id)
+	_, prompts := f.agentLaunches(id)
+	wantIn(t, prompts[len(prompts)-1], "If blocking is 0 and reviewed_commit is still HEAD")
 }

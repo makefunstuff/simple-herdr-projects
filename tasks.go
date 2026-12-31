@@ -673,6 +673,11 @@ func foregroundPID(reply map[string]any) int {
 	return 0
 }
 
+// failedDelivery is a first message the terminal reported as not sent, or
+// whose acknowledgement shp could not read. Unlike a mere lack of evidence,
+// it rules out taking a quick exit as a delivered message.
+type failedDelivery struct{ error }
+
 func awaitMessage(terminal, id string, who agent, text string, attempts int, launchReply map[string]any) (int, error) {
 	who.promptHash = textHash(text)
 	var lastReason string
@@ -685,6 +690,9 @@ func awaitMessage(terminal, id string, who agent, text string, attempts int, lau
 			return 0, err
 		}
 		if reply["state"] != "live" {
+			if ackSeen {
+				return 0, failedDelivery{refuse("%s: the agent exited after its first message was not sent", id)}
+			}
 			return 0, refuse("%s: the agent exited right after launch", id)
 		}
 		last = reply
@@ -720,12 +728,12 @@ func awaitMessage(terminal, id string, who agent, text string, attempts int, lau
 		}
 		ack, ok := ackVal.(map[string]any)
 		if !ok {
-			return 0, refuse("%s: malformed first-message acknowledgement from %s", id, terminal)
+			return 0, failedDelivery{refuse("%s: malformed first-message acknowledgement from %s", id, terminal)}
 		}
 		sentValue, hasSent := ack["sent"]
 		sent, boolOK := sentValue.(bool)
 		if !hasSent || !boolOK {
-			return 0, refuse("%s: malformed first-message acknowledgement from %s", id, terminal)
+			return 0, failedDelivery{refuse("%s: malformed first-message acknowledgement from %s", id, terminal)}
 		}
 		ackSeen = true
 		firstSent = sent
@@ -753,26 +761,26 @@ func awaitMessage(terminal, id string, who agent, text string, attempts int, lau
 	}
 	if !firstSent && last != nil && who.runsIn(last) && text != "" {
 		if status, _ := last["status"].(map[string]any); status["state"] == "blocked" {
-			return 0, refuse("%s: the agent in %s waits on a dialog; its first message was not sent", id, terminal)
+			return 0, failedDelivery{refuse("%s: the agent in %s waits on a dialog; its first message was not sent", id, terminal)}
 		}
 		retryPID := foregroundPID(last)
 		if retryPID <= 0 {
-			return 0, refuse("%s: the agent's PID is unknown; not retrying delivery", id)
+			return 0, failedDelivery{refuse("%s: the agent's PID is unknown; not retrying delivery", id)}
 		}
 		if stdout, stderr, err := run("hc", "send", "--", terminal, text); err != nil {
-			return 0, refuse("%s: the agent's first message was not sent: %s", id, reason(stderr, stdout))
+			return 0, failedDelivery{refuse("%s: the agent's first message was not sent: %s", id, reason(stderr, stdout))}
 		}
 		who.pid = retryPID
 		if reply, err := hcJSON("get", terminal); err == nil && who.runsIn(reply) {
 			return retryPID, nil
 		}
-		return 0, refuse("%s: the agent took the first message but is no longer running", id)
+		return 0, failedDelivery{refuse("%s: the agent took the first message but is no longer running", id)}
 	}
 	why := ""
 	if lastReason != "" {
 		why = " (" + lastReason + ")"
 	}
-	return 0, refuse("%s: the agent's first message was not sent%s", id, why)
+	return 0, failedDelivery{refuse("%s: the agent's first message was not sent%s", id, why)}
 }
 
 func shellProgram(name string) bool {
@@ -857,7 +865,10 @@ func agentEntry(name string, argv []string) error {
 // Each runtime's options, by how they affect where the entry point is.
 // Short options are single letters; a cluster such as -uX is read letter by
 // letter, as the runtimes' own option parsers do.
+// Anything else is refused unless its value is attached (--name=value): an
+// unknown option might take the next word, the script, as its value.
 type runtimeOptions struct {
+	flags       []string // take no value
 	operand     []string // the value is the next word, or the rest of a cluster
 	inline      []string // run code from the command line: no script
 	interactive []string // keep or open a prompt shp could type into
@@ -865,15 +876,20 @@ type runtimeOptions struct {
 }
 
 var runtimes = map[string]runtimeOptions{
-	"python": {operand: []string{"X", "W", "--check-hash-based-pycs"}, inline: []string{"c"}, interactive: []string{"i"}, module: "m"},
-	"node": {operand: []string{"r", "C", "--require", "--import", "--loader", "--experimental-loader", "--conditions", "--input-type", "--env-file"},
-		inline: []string{"e", "p", "--eval", "--print"}, interactive: []string{"i", "--interactive"}},
-	"ruby": {operand: []string{"I", "r", "E", "C"}, inline: []string{"e"}},
-	"perl": {operand: []string{"I", "M", "m"}, inline: []string{"e", "E"}},
-	"php":  {operand: []string{"c", "d"}, inline: []string{"r"}, interactive: []string{"a"}},
-	"lua":  {operand: []string{"l"}, inline: []string{"e"}, interactive: []string{"i"}},
-	"deno": {operand: []string{"c", "--config", "--import-map", "--lock", "--cert", "--location", "--seed", "--env-file"}},
-	"bun":  {operand: []string{"r", "--preload", "--cwd", "--env-file", "-c", "--config"}, inline: []string{"e", "p", "--eval", "--print"}},
+	"python": {flags: []string{"b", "B", "d", "E", "I", "O", "P", "q", "R", "s", "S", "u", "v", "x"},
+		operand: []string{"X", "W", "--check-hash-based-pycs"}, inline: []string{"c"}, interactive: []string{"i"}, module: "m"},
+	"node": {flags: []string{"--no-warnings", "--no-deprecation", "--enable-source-maps", "--trace-warnings", "--trace-uncaught", "--experimental-strip-types"},
+		operand: []string{"r", "C", "--require", "--import", "--loader", "--experimental-loader", "--conditions", "--input-type", "--env-file"},
+		inline:  []string{"e", "p", "--eval", "--print"}, interactive: []string{"i", "--interactive"}},
+	"ruby": {flags: []string{"d", "v", "w", "W", "U"}, operand: []string{"I", "r", "E", "C"}, inline: []string{"e"}},
+	"perl": {flags: []string{"t", "T", "w", "W", "X"}, operand: []string{"I", "M", "m"}, inline: []string{"e", "E"}},
+	"php":  {flags: []string{"n", "q", "H"}, operand: []string{"c", "d"}, inline: []string{"r"}, interactive: []string{"a"}},
+	"lua":  {flags: []string{"E", "W"}, operand: []string{"l"}, inline: []string{"e"}, interactive: []string{"i"}},
+	"deno": {flags: []string{"A", "q", "--quiet", "--no-check", "--no-prompt", "--watch", "--reload", "--allow-all", "--allow-read", "--allow-write",
+		"--allow-net", "--allow-env", "--allow-run", "--allow-sys", "--allow-ffi", "--unstable"},
+		operand: []string{"c", "--config", "--import-map", "--lock", "--cert", "--location", "--seed", "--env-file"}},
+	"bun": {flags: []string{"--watch", "--hot", "--smol", "--bun", "--silent", "--no-install"},
+		operand: []string{"r", "--preload", "--cwd", "--env-file", "c", "--config"}, inline: []string{"e", "p", "--eval", "--print"}},
 }
 
 // subcommands are the words a runtime needs before its script: deno must
@@ -934,8 +950,11 @@ func scriptEntry(exe string, eff []string) error {
 				return refuse("agent %s runs inline code, not a script file or module", exe)
 			case slices.Contains(opts.interactive, name):
 				return refuse("agent %s runs interactively", exe)
-			case slices.Contains(opts.operand, name) && !attached:
+			case attached || slices.Contains(opts.flags, name):
+			case slices.Contains(opts.operand, name):
 				i++ // its operand
+			default:
+				return unknown
 			}
 		case strings.HasPrefix(arg, "-"):
 			letters := arg[1:]
@@ -959,8 +978,10 @@ func scriptEntry(exe string, eff []string) error {
 					if last {
 						i++ // the next word is its operand
 					}
-				default:
+				case slices.Contains(opts.flags, letter):
 					continue
+				default:
+					return unknown
 				}
 				break // the rest of the cluster was this option's operand
 			}
@@ -1205,10 +1226,6 @@ func sayCmd(raw []string) error {
 	if terminal == "" {
 		return refuse("%s has no live worker; edit its status to todo or queued and start it", id)
 	}
-	reply, err := hcJSON("get", terminal)
-	if err != nil {
-		return err
-	}
 	cfg, err := config()
 	if err != nil {
 		return err
@@ -1221,12 +1238,23 @@ func sayCmd(raw []string) error {
 	if err != nil {
 		return err
 	}
-	legacyOpening, legacySession, legacyPrompt := "", "", ""
-	if t.head.text("prompt_sha") == "" && t.head.text("launch_id") == "" {
+	legacy := t.head.text("prompt_sha") == "" && t.head.text("launch_id") == ""
+	legacyOpening, legacySession := "", ""
+	if legacy {
 		legacyOpening = "You are the worker for task " + id + " "
-		if session, err := sessionFor(expand(t.head.text("worktree")), legacyOpening); err == nil {
-			legacySession = session
+		if eff, err := unwrapEnv(argv); err == nil && filepath.Base(eff[0]) == "claude" {
+			if session, err := sessionFor(expand(t.head.text("worktree")), legacyOpening); err == nil {
+				legacySession = session
+			}
 		}
+	}
+	// Everything is resolved: this read, just before typing, decides.
+	reply, err := hcJSON("get", terminal)
+	if err != nil {
+		return err
+	}
+	legacyPrompt := ""
+	if legacy {
 		legacyPrompt = launchedPrompt(reply, id)
 	}
 	expectedPID, _ := t.head.number("agent_pid")

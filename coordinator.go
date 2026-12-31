@@ -176,20 +176,11 @@ func startCoordinator(name string) error {
 // coordinatorTerminals splits a Herdr space's live Assistants into those
 // labelled for this shp space and legacy unlabelled ones.
 func coordinatorTerminals(workspace, space string) (labelled, legacy []string, err error) {
-	reply, err := hcJSON("ls", "--label", "herdr.role=coordinator", "--label", "herdr.space="+workspace)
+	alive, err := liveTerminals("herdr.role=coordinator", "herdr.space="+workspace)
 	if err != nil {
 		return nil, nil, err
 	}
-	terminals, ok := reply["terminals"].([]any)
-	if !ok {
-		return nil, nil, refuse("hc ls returned no terminal list")
-	}
-	for _, item := range terminals {
-		terminal, _ := item.(map[string]any)
-		address, _ := terminal["address"].(string)
-		if terminal["state"] != "live" || address == "" {
-			continue
-		}
+	for _, address := range alive {
 		detail, err := hcJSON("get", address)
 		if err != nil {
 			return nil, nil, err

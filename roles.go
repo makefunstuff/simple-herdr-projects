@@ -435,7 +435,7 @@ func stepPrompt(t task, r roleDef, previous string, final bool, launchID string,
 	if final && t.head.text("reviewed") == "1" {
 		round, _ := t.head.number("review")
 		report := filepath.Join(filepath.Dir(t.path), fmt.Sprintf("%s.review-%d.md", t.id, round))
-		head += fmt.Sprintf("The final handoff is already recorded. Read %s. Fix blocking findings, commit and run shp review %s, not another handoff. Only the person authorizes extra rounds. After a clean round on your commit, run shp ready %s --summary SUMMARY.\n", tilde(report), t.id, t.id)
+		head += fmt.Sprintf("The final handoff is already recorded. Read %s and shp show %s --json. If blocking is 0 and reviewed_commit is still HEAD, the verdict is current and clean: verify and run shp ready %s --summary SUMMARY with evidence and outstanding limitations. Otherwise fix the blocking findings or finish the changed work, commit and run shp review %s, not another handoff. Only the person authorizes extra rounds.\n", tilde(report), t.id, t.id, t.id)
 	} else if final {
 		head += fmt.Sprintf("Verify and commit before handing off. The handoff runs the independent review. Use the command's \"to fix\" count (findings at or above must_fix, stored as blocking in shp show %s --json): fix those, commit and run shp review %s. Only the person can authorize extra rounds. Once blocking is 0, run shp ready %s --summary SUMMARY with evidence and outstanding limitations.\n", t.id, t.id, t.id)
 	} else {

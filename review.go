@@ -2,6 +2,7 @@ package main
 
 import (
 	"encoding/json"
+	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -145,9 +146,11 @@ func runReview(id string, again, finalHandoff bool, reviewer roleDef, cfg header
 		return cleanupTerminal(terminal, err)
 	}
 	if _, err := awaitMessage(terminal, id, agent{argv: reviewerArgv, folder: worktree}, prompt, deliveryAttempts, reply); err != nil {
-		if isFile(report) && reviewerExitedAfterDelivery(terminal, reply) {
-			// A fast reviewer wrote its report and exited; that delivery is confirmed.
-		} else if strings.Contains(err.Error(), "exited right after launch") && !isFile(report) {
+		failed := errors.As(err, new(failedDelivery))
+		if !failed && isFile(report) && reviewerExitedAfterDelivery(terminal, reply) {
+			// A fast reviewer wrote its report and exited, and nothing said
+			// its first message failed.
+		} else if !failed && strings.Contains(err.Error(), "exited right after launch") && !isFile(report) {
 			return refuse("the reviewer in %s ended without writing %s; no round recorded", terminal, report)
 		} else {
 			return cleanupTerminal(terminal, err)
