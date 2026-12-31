@@ -53,12 +53,19 @@ func runReview(raw []string, bypassGate bool) error {
 	if bypassGate {
 		return runReviewBody(raw, true)
 	}
-	if len(raw) == 1 {
+	id := ""
+	for _, word := range raw {
+		if !strings.HasPrefix(word, "-") {
+			id = word
+			break
+		}
+	}
+	if id != "" {
 		unlock, err := lock()
 		if err != nil {
 			return err
 		}
-		t, err := loadTask(raw[0])
+		t, err := loadTask(id)
 		if err != nil {
 			unlock()
 			return err
@@ -77,7 +84,7 @@ func runReview(raw []string, bypassGate bool) error {
 		}
 		unlock()
 		defer func() {
-			_, _ = update(t.id, func(cur *task) error {
+			_, _ = update(id, func(cur *task) error {
 				cur.head.set("pending_review", nil)
 				cur.head.set("pending_at", nil)
 				return nil

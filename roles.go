@@ -545,6 +545,7 @@ func launchNext(id string, wf workflow, index int, token string) error {
 		return err
 	}
 	prompt := stepPrompt(t, step, previous, step == lastWorkingStep(wf), launchID)
+	prevLaunchID := t.head.text("launch_id")
 	terminal, err := openStepTab(t, step, argv, workspace)
 	if err != nil {
 		return err
@@ -585,14 +586,14 @@ func launchNext(id string, wf workflow, index int, token string) error {
 				}
 				cur.head.set("handoff_claim", nil)
 				cur.head.set("handoff_claim_at", nil)
-				cur.head.set("launch_id", nil)
+				cur.head.set("launch_id", prevLaunchID)
 			}
 			return nil
 		})
 		return err
 	}
-	if err := deliver(terminal, prompt, t.id); err != nil {
-		return rollback(err)
+	if _, _, err := run("hc", "send", "--", terminal, prompt); err != nil {
+		return rollback(refuse("%s: the %s prompt did not go in: %s", t.id, step, reason(err.Error(), "")))
 	}
 	if reply, err := hcJSON("get", terminal); err != nil || reply["state"] != "live" {
 		return rollback(refuse("%s: the %s step exited right after launch", t.id, step))
