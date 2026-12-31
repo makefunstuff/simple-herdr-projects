@@ -95,18 +95,10 @@ func reviewCmd(raw []string) error {
 		return err
 	}
 	report := filepath.Join(dir, fmt.Sprintf("shp-review-%s-%d.md", id, round))
-	recorded, headVerified := false, false
+	recorded := false
 	defer func() { // only a recorded or empty attempt is cleaned up
 		if recorded || !isFile(report) {
 			os.RemoveAll(dir)
-			return
-		}
-		if _, _, err := reportCounts(report); err != nil && headVerified {
-			fmt.Fprintf(os.Stderr, "shp: kept %s, reviewed commit %s; repair it and shp reviewed --report it\n", report, head)
-		} else {
-			// A parseable report failed for another reason (e.g. HEAD
-			// moved): importing it would credit an unreviewed commit.
-			fmt.Fprintf(os.Stderr, "shp: kept %s; rerun shp review %s\n", report, id)
 		}
 	}()
 
@@ -149,6 +141,13 @@ func reviewCmd(raw []string) error {
 	fmt.Printf("%s: round %d is with the reviewer in %s\n", id, round, terminal)
 	text, err := awaitReport(terminal, report, baseline, known)
 	if err != nil {
+		if isFile(report) { // offer repair only when the launch commit is still current
+			if _, _, cerr := reportCounts(report); cerr != nil {
+				if now, herr := gitHead(worktree); herr == nil && now == head {
+					fmt.Fprintf(os.Stderr, "shp: kept %s, reviewed commit %s; repair it and shp reviewed --report it\n", report, head)
+				}
+			}
+		}
 		return err
 	}
 	now, err := gitHead(worktree)
@@ -158,7 +157,6 @@ func reviewCmd(raw []string) error {
 	if now != head {
 		return refuse("%s moved from %.7s to %.7s during round %d; no round recorded, review again", id, head, now, round)
 	}
-	headVerified = true
 	if err := recordRound(t, round, head, report, text); err != nil {
 		return err
 	}
@@ -198,6 +196,9 @@ func awaitReport(terminal, report string, baseline float64, known bool) (string,
 				}
 				ended, state, _, err := reviewerWait(terminal, "5", baseline, known)
 				if err != nil {
+					if errors.Is(err, errTerminalGone) && isFile(report) {
+						return finalSnapshot(report, terminal)
+					}
 					return "", err
 				}
 				settle = state == "" || state == "idle"
@@ -216,6 +217,9 @@ func awaitReport(terminal, report string, baseline float64, known bool) (string,
 			}
 			ended, state, _, err := reviewerWait(terminal, "5", baseline, known)
 			if err != nil {
+				if errors.Is(err, errTerminalGone) && isFile(report) {
+					return finalSnapshot(report, terminal)
+				}
 				return "", err
 			}
 			if state == "working" {
@@ -229,6 +233,9 @@ func awaitReport(terminal, report string, baseline float64, known bool) (string,
 		}
 		started := time.Now()
 		ended, state, turn, err := reviewerWait(terminal, "60", baseline, known)
+		if err != nil && errors.Is(err, errTerminalGone) && isFile(report) {
+			return finalSnapshot(report, terminal)
+		}
 		if isFile(report) { // written just before the reviewer ended
 			if ended {
 				return finalSnapshot(report, terminal)
@@ -280,14 +287,21 @@ func finalSnapshot(report, terminal string) (string, error) {
 // change) is honored before the next get, so a replacement program or a
 // vanished terminal cannot mask it.
 func reviewerWait(terminal, timeout string, baseline float64, known bool) (bool, string, float64, error) {
-	ended := func(reply map[string]any) bool {
+	ended := func(reply map[string]any, first bool) bool {
 		if reply["state"] != "live" || bareShell(reply) {
 			return true
 		}
 		status, _ := reply["status"].(map[string]any)
 		switch status["state"] {
 		case "done", "blocked", "error":
-			return true
+			turn, _ := reply["turn"].(float64)
+			if first && known {
+				return turn > baseline // a done at or below delivery predates it
+			}
+			if known {
+				return turn >= baseline
+			}
+			return turn > 0
 		case "idle":
 			if !known {
 				return false // awaitReport's idle streak decides, on positive turns
@@ -310,7 +324,7 @@ func reviewerWait(terminal, timeout string, baseline float64, known bool) (bool,
 		return false, "", 0, err
 	}
 	turn, _ := reply["turn"].(float64)
-	if ended(reply) {
+	if ended(reply, true) {
 		return true, stateOf(reply), turn, nil
 	}
 	waited, err := hcJSON("wait", terminal, "--timeout", timeout)
@@ -327,7 +341,15 @@ func reviewerWait(terminal, timeout string, baseline float64, known bool) (bool,
 				state, _ = waited["state"].(string)
 			}
 			if state == "done" || state == "blocked" || state == "error" {
-				return true, state, waitedTurn(waited), nil
+				turn := waitedTurn(waited)
+				if known {
+					if turn <= baseline {
+						break // startup status predating delivery
+					}
+				} else if turn <= 0 {
+					break
+				}
+				return true, state, turn, nil
 			}
 			if state == "idle" && known {
 				if turn, _ := waited["turn"].(float64); turn > baseline {
@@ -338,11 +360,15 @@ func reviewerWait(terminal, timeout string, baseline float64, known bool) (bool,
 	}
 	reply, err = hcJSON("get", terminal)
 	if err != nil {
-		return false, "", 0, err
+		return false, "", 0, fmt.Errorf("%w: %w", errTerminalGone, err)
 	}
 	turn, _ = reply["turn"].(float64)
-	return ended(reply), stateOf(reply), turn, nil
+	return ended(reply, false), stateOf(reply), turn, nil
 }
+
+// errTerminalGone marks a follow-up get failing after a wait: the terminal
+// disappeared, which is an exit, not an unrelated hc failure.
+var errTerminalGone = errors.New("terminal gone")
 
 // waitedTurn is the turn a wait result reports, if any.
 func waitedTurn(waited map[string]any) float64 {

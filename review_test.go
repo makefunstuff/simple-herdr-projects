@@ -707,7 +707,7 @@ func TestReview(t *testing.T) {
 			t.Fatal("first review never opened a reviewer")
 		}
 		// Hold the known delivery turn through three waits: no streak may end it.
-		deadline = time.Now().Add(5 * time.Second)
+		deadline = time.Now().Add(30 * time.Second)
 		for time.Now().Before(deadline) {
 			waits := 0
 			for _, call := range f.calls("hc.log") {
@@ -719,6 +719,15 @@ func TestReview(t *testing.T) {
 				break
 			}
 			time.Sleep(50 * time.Millisecond)
+		}
+		waits := 0
+		for _, call := range f.calls("hc.log") {
+			if len(call) > 0 && call[0] == "wait" {
+				waits++
+			}
+		}
+		if waits < 3 {
+			t.Fatalf("only %d waits before the deadline", waits)
 		}
 		f.fact("ls.json", map[string]any{"terminals": []any{map[string]any{
 			"address": "t10", "state": "live", "status": map[string]any{"state": "working"}, "turn": 1,
@@ -783,6 +792,18 @@ func TestReview(t *testing.T) {
 		f.fact("review_never", true)
 		f.fact("get.json", map[string]any{"state": "live", "status": map[string]any{"state": "idle"}, "turn": 1, "first_message": map[string]any{"sent": true}})
 		wantIn(t, f.refused("review", id), "ended without writing")
+	})
+
+	t.Run("a complete report survives the terminal vanishing after a wait", func(t *testing.T) {
+		f := newFixture(t)
+		f.makeSpace("work")
+		id, _ := f.working("Search box")
+		f.report(0, 0, 0)
+		f.fact("review_late", true)
+		f.fact("get_fails_after_wait", true)
+		f.fact("get.json", map[string]any{"state": "live", "status": map[string]any{"state": "working"}, "first_message": map[string]any{"sent": true}})
+		f.ok("review", id)
+		wantField(t, f.header(id), "review", 1)
 	})
 
 	t.Run("a retry uses its own report file, not a refused attempt's", func(t *testing.T) {
