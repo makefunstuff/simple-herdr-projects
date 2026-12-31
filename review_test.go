@@ -529,6 +529,18 @@ func TestReview(t *testing.T) {
 		f.fact("review_header_slow", true)
 		f.fact("get.json", map[string]any{"state": "live", "first_message": map[string]any{"sent": true}})
 		f.ok("review", id)
+		waits := 0
+		for _, call := range f.calls("hc.log") {
+			if len(call) >= 4 && call[0] == "wait" {
+				waits++
+				if call[2] != "--timeout" || call[3] != "5" {
+					t.Errorf("report-present waits should be short: %v", call)
+				}
+			}
+		}
+		if waits == 0 {
+			t.Fatal("no waits recorded")
+		}
 		kept, err := os.ReadFile(filepath.Join(f.store, "spaces", "work", id+".review-1.md"))
 		if err != nil {
 			t.Fatal(err)
@@ -596,6 +608,31 @@ func TestReview(t *testing.T) {
 		}
 		wantIn(t, f.refused("reviewed", id, "--report", report), "already running")
 		f.waitBackground(first)
+		wantField(t, f.header(id), "review", 1)
+	})
+
+	t.Run("a crash right after the header does not consume a round", func(t *testing.T) {
+		f := newFixture(t)
+		f.makeSpace("work")
+		id, _ := f.working("Search box")
+		f.report(1, 0, 0)
+		f.fact("review_header_then_body", true)
+		f.fact("get.json", map[string]any{"state": "live", "pid": 1, "foreground": map[string]any{"pid": 1, "name": "bash"}, "first_message": map[string]any{"sent": true}})
+		wantIn(t, f.refused("review", id), "counts but no findings")
+		if _, ok := f.header(id)["review"]; ok {
+			t.Error("a round was recorded")
+		}
+	})
+
+	t.Run("a definitive status result from the wait ends the reviewer", func(t *testing.T) {
+		f := newFixture(t)
+		f.makeSpace("work")
+		id, _ := f.working("Search box")
+		f.report(0, 0, 0)
+		f.fact("review_late", true)
+		f.fact("wait_status_done", true)
+		f.fact("get.json", map[string]any{"state": "live", "status": map[string]any{"state": "idle"}, "turn": 0, "first_message": map[string]any{"sent": true}})
+		f.ok("review", id)
 		wantField(t, f.header(id), "review", 1)
 	})
 

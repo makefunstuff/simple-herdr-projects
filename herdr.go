@@ -197,10 +197,14 @@ func closeDoneSpaces(tasks []task) []string {
 				// Anything unverified, or a shell with a job running
 				// (an accept in progress), keeps the space open.
 				alive, err := liveTerminals("herdr.task=" + t.id)
-				if err != nil || !allTaskTerminals(s, alive) || busyShell(alive) {
+				if err != nil || !allTaskTerminals(s, alive) {
 					continue
 				}
-				kill(alive)
+				shown := spaceTerminals(s)
+				if busyShell(shown) {
+					continue
+				}
+				kill(shown) // only the verified space's terminals, never others
 			}
 			if _, err := herdrApp("space.close", map[string]any{"id": s.ID, "confirmed": true}); err != nil {
 				fmt.Fprintf(os.Stderr, "shp: %v; %s's space %s may still be open\n", err, t.id, s.ID)
@@ -213,34 +217,37 @@ func closeDoneSpaces(tasks []task) []string {
 	return closed
 }
 
-// busyShell reports whether any terminal has a foreground job other than
-// its shell itself.
+// busyShell reports whether any terminal is not positively known to be a
+// bare shell: a missing or unknown foreground defers cleanup, so a shell
+// running a job (or a terminal being inspected mid-accept) is never killed.
 func busyShell(addresses []string) bool {
 	for _, address := range addresses {
 		reply, err := hcJSON("get", address)
-		if err != nil {
-			return true
-		}
-		if front, _ := reply["foreground"].(map[string]any); front != nil && front["pid"] != nil && front["pid"] != reply["pid"] && front["name"] != "" {
+		if err != nil || !bareShell(reply) {
 			return true
 		}
 	}
 	return false
 }
 
+// spaceTerminals are the addresses of the terminals shown in a space.
+func spaceTerminals(s herdrSpace) []string {
+	var shown []string
+	for _, tab := range s.Tabs {
+		for _, terminal := range tab.Terminals {
+			shown = append(shown, terminal.Terminal)
+		}
+	}
+	return shown
+}
+
 // allTaskTerminals reports whether every terminal shown in the space is
 // one of the task's live terminals.
 func allTaskTerminals(s herdrSpace, alive []string) bool {
-	seen := 0
-	for _, tab := range s.Tabs {
-		for _, terminal := range tab.Terminals {
-			if !slices.Contains(alive, terminal.Terminal) {
-				return false
-			}
-			seen++
-		}
-	}
-	return seen > 0
+	shown := spaceTerminals(s)
+	return len(shown) > 0 && slices.IndexFunc(shown, func(address string) bool {
+		return !slices.Contains(alive, address)
+	}) < 0
 }
 
 // hasTerminal reports whether a space still shows a terminal in any tab.

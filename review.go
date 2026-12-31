@@ -94,13 +94,13 @@ func reviewCmd(raw []string) error {
 		return err
 	}
 	report := filepath.Join(dir, fmt.Sprintf("shp-review-%s-%d.md", id, round))
-	recorded, headMoved := false, false
+	recorded, headVerified := false, false
 	defer func() { // only a recorded or empty attempt is cleaned up
 		if recorded || !isFile(report) {
 			os.RemoveAll(dir)
 			return
 		}
-		if _, _, err := reportCounts(report); err != nil && !headMoved {
+		if _, _, err := reportCounts(report); err != nil && headVerified {
 			fmt.Fprintf(os.Stderr, "shp: kept %s, reviewed commit %s; repair it and shp reviewed --report it\n", report, head)
 		} else {
 			// A parseable report failed for another reason (e.g. HEAD
@@ -153,9 +153,9 @@ func reviewCmd(raw []string) error {
 		return err
 	}
 	if now != head {
-		headMoved = true
 		return refuse("%s moved from %.7s to %.7s during round %d; no round recorded, review again", id, head, now, round)
 	}
+	headVerified = true
 	if err := recordRound(t, round, head, report); err != nil {
 		return err
 	}
@@ -172,34 +172,34 @@ func awaitReport(terminal, report string) error {
 	var lastSize int64
 	var lastMod time.Time
 	stable := 0
-	noStatus := false // the last wait saw no status to settle on
+	settle := false // last wait saw no status, or only idle, to settle on
 	for {
 		if isFile(report) {
 			if _, _, err := reportCounts(report); err == nil {
-				// A header can land before the findings: only trust it
-				// once the reviewer has finished its turn, or once the
-				// complete file has sat unchanged through a wait (a
-				// reviewer that publishes no status at all).
-				if noStatus {
+				if settle {
 					if info, err := os.Stat(report); err == nil && info.Size() == lastSize && info.ModTime().Equal(lastMod) {
 						stable++
 						if stable >= 2 {
-							// Positive counts with no findings yet are a
-							// header mid-write, not a finished report.
 							if counts, text, err := reportCounts(report); err == nil && (counts[0]+counts[1]+counts[2] == 0 || hasFindings(report, text)) {
 								return nil
+							}
+							if stable >= 4 { // header only, still no body: give up
+								return refuse("the reviewer in %s left %s with counts but no findings; no round recorded", terminal, report)
 							}
 						}
 					} else if err == nil {
 						lastSize, lastMod, stable = info.Size(), info.ModTime(), 0
 					}
 				}
-				ended, hasStatus, err := reviewerWait(terminal)
+				ended, state, err := reviewerWait(terminal, "5")
 				if err != nil {
 					return err
 				}
-				noStatus = !hasStatus
+				settle = state == "" || state == "idle"
 				if ended {
+					if counts, text, err := reportCounts(report); err == nil && (counts[0]+counts[1]+counts[2] > 0 && !hasFindings(report, text)) {
+						return refuse("the reviewer in %s ended with counts but no findings in %s; no round recorded", terminal, report)
+					}
 					return nil
 				}
 				time.Sleep(time.Second)
@@ -209,7 +209,7 @@ func awaitReport(terminal, report string) error {
 			if partial > 3 { // not just appearing: recordRound reports it
 				return nil
 			}
-			ended, _, err := reviewerWait(terminal)
+			ended, _, err := reviewerWait(terminal, "5")
 			if err != nil {
 				return err
 			}
@@ -220,10 +220,13 @@ func awaitReport(terminal, report string) error {
 			continue
 		}
 		started := time.Now()
-		ended, _, err := reviewerWait(terminal)
+		ended, _, err := reviewerWait(terminal, "60")
 		if isFile(report) { // written just before the reviewer ended
 			if ended {
-				return nil // the exit was observed; recordRound validates it
+				if counts, text, err := reportCounts(report); err == nil && (counts[0]+counts[1]+counts[2] > 0 && !hasFindings(report, text)) {
+					return refuse("the reviewer in %s ended with counts but no findings in %s; no round recorded", terminal, report)
+				}
+				return nil
 			}
 			continue
 		}
@@ -239,13 +242,14 @@ func awaitReport(terminal, report string) error {
 	}
 }
 
-// reviewerWait waits once on a reviewer, reporting whether it has ended:
-// not live, back at a bare shell, or settled on a turn it already started.
-// "done", "blocked" and "error" end it at any turn; "idle" only once a
-// turn has completed (turn > 0), so startup idle before the first turn
-// does not look finished. The wait's own ended flag is not trusted alone:
-// a timeout also returns, and an immediate idle return ends no turn.
-func reviewerWait(terminal string) (bool, bool, error) { // ended, hasStatus
+// reviewerWait waits once on a reviewer, reporting whether it has ended and
+// the terminal's last status state ("" when hc reports none). "done",
+// "blocked" and "error" end it at any turn; "idle" only once a turn has
+// completed (turn > 0), so startup idle before the first turn does not look
+// finished. A definitive result from the wait itself (exit, or a status
+// change) is honored before the next get, so a replacement program or a
+// vanished terminal cannot mask it.
+func reviewerWait(terminal, timeout string) (bool, string, error) {
 	ended := func(reply map[string]any) bool {
 		if reply["state"] != "live" || bareShell(reply) {
 			return true
@@ -260,35 +264,49 @@ func reviewerWait(terminal string) (bool, bool, error) { // ended, hasStatus
 		}
 		return false
 	}
+	stateOf := func(reply map[string]any) string {
+		if status, _ := reply["status"].(map[string]any); status != nil {
+			if state, _ := status["state"].(string); state != "" {
+				return state
+			}
+		}
+		return ""
+	}
 	reply, err := hcJSON("get", terminal)
 	if err != nil {
-		return false, false, err
+		return false, "", err
 	}
 	if ended(reply) {
-		return true, reply["status"] != nil, nil
+		return true, stateOf(reply), nil
 	}
-	waited, err := hcJSON("wait", terminal, "--timeout", "60")
+	waited, err := hcJSON("wait", terminal, "--timeout", timeout)
 	if err != nil {
-		return false, false, err
+		return false, "", err
 	}
-	// A definitive exit ends it even if the terminal is already gone:
-	// do not query it again before validating any report already written.
-	if endedWait, _ := waited["ended"].(bool); endedWait && waited["reason"] == "exit" {
-		return true, false, nil
+	if endedWait, _ := waited["ended"].(bool); endedWait {
+		switch waited["reason"] {
+		case "exit":
+			return true, "", nil
+		case "status":
+			state, _ := waited["status"].(string)
+			if state == "" {
+				state, _ = waited["state"].(string)
+			}
+			if state == "done" || state == "blocked" || state == "error" {
+				return true, state, nil
+			}
+			if state == "idle" {
+				if turn, _ := waited["turn"].(float64); turn > 0 {
+					return true, state, nil
+				}
+			}
+		}
 	}
 	reply, err = hcJSON("get", terminal)
 	if err != nil {
-		return false, false, err
+		return false, "", err
 	}
-	if ended(reply) {
-		return true, reply["status"] != nil, nil
-	}
-	// A definitive exit from the wait ends the reviewer even if the next
-	// get already shows a replacement program in the kept terminal.
-	if endedWait, _ := waited["ended"].(bool); endedWait && waited["reason"] == "exit" {
-		return true, reply["status"] != nil, nil
-	}
-	return false, reply["status"] != nil, nil
+	return ended(reply), stateOf(reply), nil
 }
 
 // reviewLock lets one review of a task run at a time, so two never race on

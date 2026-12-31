@@ -361,12 +361,16 @@ func TestTickClosesDoneSpaces(t *testing.T) {
 		}
 		f.openSpaces(herdrSpaceAt("sp-repo", f.repo), space)
 		f.fact("ls.json", map[string]any{"terminals": []any{
-			map[string]any{"address": "t9", "state": "live", "labels": map[string]any{"herdr.task": id}},
-			map[string]any{"address": "t-Terminal", "state": "live", "labels": map[string]any{"herdr.task": id}},
+			map[string]any{"address": "t9", "state": "live", "pid": 1, "foreground": map[string]any{"pid": 1, "name": "bash"}, "labels": map[string]any{"herdr.task": id}},
+			map[string]any{"address": "t-Terminal", "state": "live", "pid": 1, "foreground": map[string]any{"pid": 1, "name": "bash"}, "labels": map[string]any{"herdr.task": id}},
+			map[string]any{"address": "t-other", "state": "live", "pid": 1, "foreground": map[string]any{"pid": 1, "name": "bash"}, "labels": map[string]any{"herdr.task": id}},
 		}})
 		f.ok("tick")
 		if !hasCall(f.calls("hc.log"), "kill", "t9") || !hasCall(f.calls("hc.log"), "kill", "t-Terminal") {
 			t.Errorf("task terminals not killed: %v", f.calls("hc.log"))
+		}
+		if hasCall(f.calls("hc.log"), "kill", "t-other") {
+			t.Errorf("killed a same-task terminal outside the space: %v", f.calls("hc.log"))
 		}
 		if got := closedIDs(f); !slices.Equal(got, []string{"sp-live"}) {
 			t.Errorf("closed %v", got)

@@ -107,7 +107,9 @@ func fakeHC(state string, args []string) int {
 	case "wait":
 		_ = os.WriteFile(filepath.Join(state, "wait_done"), nil, 0o644)
 		writeReport(state)
-		if exists(filepath.Join(state, "wait_exit")) || exists(filepath.Join(state, "wait_exit_report")) {
+		if exists(filepath.Join(state, "wait_status_done")) {
+			printJSON(map[string]any{"ended": true, "reason": "status", "status": "done", "turn": 1, "children": []any{}})
+		} else if exists(filepath.Join(state, "wait_exit")) || exists(filepath.Join(state, "wait_exit_report")) {
 			printJSON(map[string]any{"ended": true, "reason": "exit", "turn": 1, "children": []any{}})
 		} else {
 			printJSON(map[string]any{"ended": false, "reason": "timeout", "turn": 0, "children": []any{}})
