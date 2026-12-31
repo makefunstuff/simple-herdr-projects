@@ -54,25 +54,35 @@ func runReview(raw []string, bypassGate bool) error {
 		return runReviewBody(raw, true)
 	}
 	if len(raw) == 1 {
-		if t, err := loadTask(raw[0]); err == nil {
-			if t.head.text("pending_review") == "1" {
-				return refuse("%s is mid-review; wait for that round", t.id)
-			}
-			// Reserve the round before launching the reviewer, so a
-			// second review cannot reuse its number and report path.
+		unlock, err := lock()
+		if err != nil {
+			return err
+		}
+		t, err := loadTask(raw[0])
+		if err != nil {
+			unlock()
+			return err
+		}
+		if t.head.text("pending_review") == "1" {
+			unlock()
+			return refuse("%s is mid-review; wait for that round", t.id)
+		}
+		// Reserve the round under the lock before launching the reviewer,
+		// so a second review cannot reuse its number and report path.
+		t.head.set("pending_review", "1")
+		t.head.set("pending_at", time.Now().UTC().Format(time.RFC3339))
+		if err := writeText(t.path, render(t.head, t.body)); err != nil {
+			unlock()
+			return err
+		}
+		unlock()
+		defer func() {
 			_, _ = update(t.id, func(cur *task) error {
-				cur.head.set("pending_review", "1")
-				cur.head.set("pending_at", time.Now().UTC().Format(time.RFC3339))
+				cur.head.set("pending_review", nil)
+				cur.head.set("pending_at", nil)
 				return nil
 			})
-			defer func() {
-				_, _ = update(t.id, func(cur *task) error {
-					cur.head.set("pending_review", nil)
-					cur.head.set("pending_at", nil)
-					return nil
-				})
-			}()
-		}
+		}()
 	}
 	return runReviewBody(raw, false)
 }
@@ -259,16 +269,10 @@ func reviewedCmd(raw []string) error {
 	if t.head.text("workflow") == "" && t.head.text("role") != "" {
 		return refuse("%s uses role %s; its verdicts come from shp review, not a manual report", t.id, t.head.text("role"))
 	}
-	// Workflow tasks get verdicts only from the independent reviewer: a
-	// manual report may not replace a completed round, and may not start
-	// one without a review in flight.
+	// Workflow tasks get verdicts only from the independent reviewer:
+	// a manual report may not replace a round, or start one.
 	if t.head.text("workflow") != "" {
-		if t.head.text("reviewed") == "1" {
-			return refuse("%s already has a review verdict; run shp review %s for a new round", t.id, t.id)
-		}
-		if t.head.text("pending_review") != "1" {
-			return refuse("%s has no review in flight; hand off the final step first", t.id)
-		}
+		return refuse("%s uses workflow %s; its verdicts come from shp review, not a manual report", t.id, t.head.text("workflow"))
 	}
 	done, _ := t.head.number("review")
 	return recordRound(t, done+1, head, expand(report))
