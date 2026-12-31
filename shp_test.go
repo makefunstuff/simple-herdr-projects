@@ -174,6 +174,22 @@ func fakeTerminal(state, address string) map[string]any {
 		reply["foreground"] = map[string]any{"pid": 2, "name": "claude"}
 		reply["status"] = map[string]any{"app": "claude-code"}
 	}
+	// Unless a fixture scripts a status, a completed default report means done.
+	explicit := false
+	for _, item := range all {
+		if terminal, _ := item.(map[string]any); terminal["address"] == address {
+			_, explicit = terminal["status"]
+		}
+	}
+	if !explicit {
+		if path, err := os.ReadFile(filepath.Join(state, "report_path")); err == nil && len(path) > 0 {
+			if data, err := os.ReadFile(string(path)); err == nil && strings.Contains(string(data), "Findings.") {
+				turn, _ := reply["turn"].(float64)
+				reply["status"] = map[string]any{"state": "done"}
+				reply["turn"] = turn + 1
+			}
+		}
+	}
 	return reply
 }
 

@@ -195,7 +195,7 @@ func awaitReport(terminal, report string, baseline float64, delivery string) (st
 		}
 		started := time.Now()
 		ended, state, turn, err := reviewerWait(terminal, timeout, baseline, delivery, fresh)
-		if state != "" && state != delivery && !(state == "done" && turn == 0) {
+		if state != "" && state != delivery && (state == "working" || turn > 0) {
 			fresh = true
 		}
 		if err != nil {
@@ -336,7 +336,7 @@ func reviewerWait(terminal, timeout string, baseline float64, delivery string, f
 	if ended(reply) {
 		return true, deliveryState(reply), turn, nil
 	}
-	if state := deliveryState(reply); state != "" && state != delivery && !(state == "done" && turn == 0) {
+	if state := deliveryState(reply); state != "" && state != delivery && (state == "working" || turn > 0) {
 		fresh = true // a different status was seen: delivery status is stale
 	}
 	waited, err := hcJSON("wait", terminal, "--timeout", timeout)
