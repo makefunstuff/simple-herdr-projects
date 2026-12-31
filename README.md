@@ -64,7 +64,7 @@ Use a role on its own with `shp add "Title" --role planner`. A role file:
 agent: ["pi", "--model", "plan"]
 ---
 Read the brief and the repo rules. Write a scoped plan with proof steps.
-Do not edit code; hand it on with shp handoff --stage planner.
+Put the plan in the output requested by the task instructions.
 ```
  A workflow is
 `~/.herdr/simple/workflows/<name>.md`:
@@ -79,10 +79,20 @@ mode: separate
 `shp add "Title" --workflow plan-build` picks it (not with `--role`). A single-worker workflow uses `mode: single` and `steps: ["planner", "worker"]` the same way. To see which guide is active, `shp show <id>` names the `role`/`workflow`/`stage`, and the prompt itself starts with the identity and lifecycle contract.
 `mode: single` gives one worker every step's instructions in order;
 `mode: separate` launches a distinct agent per step, and each step hands off
-with `shp handoff <id> --stage <current-stage> --file <output>`, which launches the next step (or the
+with `shp handoff <id> --stage <current-stage> --launch <launch-id> --file <output>`, which launches the next step (or the
 usual independent review when none is left). `shp show <id>` and `--json`
-show `role`, `workflow` and the current `stage`. A missing or invalid role,
-guide or workflow is refused before anything is written; a failed handoff
-clears the recorded handoff so the step can be retried. Local
-`assistant.md`, `worker.md` and `reviewer.md` shadow all defaults — try a
-shipped guide again by moving your file aside, never by overwriting it.
+show `role`, `workflow`, `stage` and the current `launch_id`. Use the
+handoff command from the active prompt; a replacement session has a new ID.
+A successor checks retirement of the predecessor before beginning work. If
+a handoff fails before transfer, fix the reported cause and repeat it with
+the same output. If delivery was interrupted and the new tab has no prompt,
+close that tab, set the task to `todo` and run `shp start <id>` to restart
+the saved stage with its input. A failed review can be retried; after the
+first verdict, use `shp review` for fixes rather than handing off again.
+
+To identify the guide, check `~/.herdr/simple/roles/<name>.md` first, then
+`~/.config/herdr-core/templates/<name>.md`. If neither is present, a built-in
+uses the embedded guide. Move overrides aside to try a shipped guide without
+losing any edits. Single mode uses the first step's agent unless overridden
+with `--agent`; separate mode takes argv from each role or the worker config
+and rejects `--agent`.

@@ -130,9 +130,30 @@ func TestSingleAndSeparateWorkflows(t *testing.T) {
 	if got := f.refused("handoff", id2, "--stage", "builder", "--launch", "x", "--file", plan); !strings.Contains(got, "stale") {
 		t.Errorf("wrong-stage handoff: %s", got)
 	}
-	f.ok("handoff", id2, "--stage", "planner", "--launch", fmt.Sprint(f.header(id2)["launch_id"]), "--file", plan)
+	plannerLaunch := fmt.Sprint(f.header(id2)["launch_id"])
+	f.ok("handoff", id2, "--stage", "planner", "--launch", plannerLaunch, "--file", plan)
 	if got := f.header(id2); got["stage"] != "builder" {
 		t.Fatalf("stage after handoff: %v", got)
+	}
+	builderLaunch := fmt.Sprint(f.header(id2)["launch_id"])
+	if got := f.refused("handoff", id2, "--stage", "builder", "--launch", plannerLaunch, "--file", plan); !strings.Contains(got, "stale handoff") {
+		t.Errorf("old launch ID accepted: %s", got)
+	}
+	var delivered string
+	for _, call := range f.calls("hc.log") {
+		if len(call) == 4 && call[0] == "send" && call[2] == "t11" {
+			delivered = call[3]
+		}
+	}
+	for _, want := range []string{"You are the builder for task " + id2, "the plan", "SECOND-STEP-BUILD " + id2,
+		"shp retire " + id2 + " planner " + builderLaunch, "--stage builder --launch " + builderLaunch} {
+		if !strings.Contains(delivered, want) {
+			t.Errorf("builder did not receive %q: %s", want, delivered)
+		}
+	}
+	f.ok("retire", id2, "planner", builderLaunch)
+	if got := f.refused("ready", id2); !strings.Contains(got, "finish the steps") {
+		t.Errorf("ready before review: %s", got)
 	}
 	// The builder commits, then hands off; no step is left, so review runs.
 	worktree, _ := f.header(id2)["worktree"].(string)
@@ -146,5 +167,27 @@ func TestSingleAndSeparateWorkflows(t *testing.T) {
 	f.ok("handoff", id2, "--stage", "builder", "--launch", fmt.Sprint(f.header(id2)["launch_id"]), "--file", build)
 	if got := f.header(id2); got["review"] == nil {
 		t.Errorf("final handoff did not run review: %v", got)
+	}
+	if got := f.refused("handoff", id2, "--stage", "builder", "--launch", builderLaunch, "--file", build); !strings.Contains(got, "already completed") {
+		t.Errorf("repeated final handoff: %s", got)
+	}
+	f.ok("ready", id2, "--summary", "Built and reviewed")
+}
+
+func TestTaskOperationExcludesReviewAndReady(t *testing.T) {
+	f := newFixture(t)
+	f.makeSpace("work")
+	id := f.addTask("Exclusive review")
+	f.ok("start", id)
+	t.Setenv("HOME", f.home)
+	unlock, err := taskOperation(id)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer unlock()
+	for _, cmd := range [][]string{{"review", id, "--again"}, {"reviewed", id, "--report", "unused"}, {"ready", id}} {
+		if got := f.refused(cmd...); !strings.Contains(got, "operation in progress") {
+			t.Errorf("%v: %s", cmd, got)
+		}
 	}
 }

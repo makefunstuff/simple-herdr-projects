@@ -1,8 +1,6 @@
 package main
 
 import (
-	"crypto/sha256"
-	"encoding/hex"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -249,40 +247,21 @@ func workerContract(t task) string {
 }
 
 // stepPrompt is the first message for one step of a separate workflow.
-func stepPrompt(t task, step string, previous string, final bool, launchID string, prevStage string) string {
-	r, err := loadRole(step, true)
-	if err != nil {
-		return ""
-	}
-	var head string
+func stepPrompt(t task, r roleDef, previous string, final bool, launchID string, prevStage string) string {
+	step := r.name
+	head := fmt.Sprintf("You are the %s for task %s in space %s.\n", step, t.id, t.space)
 	if prevStage != "" {
-		head = fmt.Sprintf("First, retire your predecessor: shp retire %s %s\n", t.id, prevStage)
+		head += fmt.Sprintf("Before changing files, run: shp retire %s %s %s. If it fails, stop and ask the person; do not begin work.\n", t.id, prevStage, launchID)
 	}
-	if step == "worker" {
-		head = fmt.Sprintf("You are the worker for task %s in space %s.\n"+
-			"Work only in %s on branch %s; do not start other agents.\n"+
-			"The task file is %s: its header is the state, the Markdown below is the brief.\n"+
-			"When done, write your output to ~/.herdr/simple/handoffs/%s-%s.md and hand it on with: shp handoff %s --stage %s --launch %s --file ~/.herdr/simple/handoffs/%s-%s.md\n"+
-			"If you need the person, run: shp ask %s \"<your question>\" and wait for the answer here.\n",
-			t.id, t.space, expand(t.head.text("worktree")), t.head.text("branch"), tilde(t.path), t.id, step, t.id, step, launchID, t.id, step, t.id)
-	} else {
-		head = fmt.Sprintf("You are the %s for task %s in space %s.\n"+
-			"Work only in %s on branch %s; do not start other agents.\n"+
-			"The task file is %s: its header is the state, the Markdown below is the brief.\n"+
-			"When done, write your output to ~/.herdr/simple/handoffs/%s-%s.md and hand it on with: shp handoff %s --stage %s --launch %s --file ~/.herdr/simple/handoffs/%s-%s.md\n"+
-			"If you need the person, run: shp ask %s \"<your question>\" and wait for the answer here.\n",
-			step, t.id, t.space, expand(t.head.text("worktree")), t.head.text("branch"), tilde(t.path), t.id, step, t.id, step, launchID, t.id, step, t.id)
-	}
+	output := tilde(filepath.Join(filepath.Dir(t.path), t.id+".output-"+step+".md"))
+	head += fmt.Sprintf("Work only in %s on branch %s. Read %s and the repo rules. Do not start other agents.\n"+
+		"Report progress with shp status %s --step TEXT. If blocked, use shp ask %s QUESTION and wait.\n"+
+		"Write your handoff outside the checkout to %s, then run: shp handoff %s --stage %s --launch %s --file %s\n",
+		expand(t.head.text("worktree")), t.head.text("branch"), tilde(t.path), t.id, t.id, output, t.id, step, launchID, output)
 	if final {
-		head += "This is the final step: verify and commit your change, then hand off. The handoff runs the independent review.\n" +
-			"Fix findings, commit and hand off new output within the rounds limit; at the limit ask the person.\n" +
-			"Once a round leaves nothing to fix, run: shp ready %s --summary \"<what the person can now do>\".\n"
-		head = fmt.Sprintf(head, t.id)
-	}
-	if !final {
-		head += "After a successful handoff, stop: do not edit files again.\n"
+		head += fmt.Sprintf("Verify and commit before handing off. The handoff runs the independent review. Read the report, fix blocking findings, commit and run shp review %s. Only the person can authorize extra rounds. After a clean round, run shp ready %s --summary SUMMARY with evidence.\n", t.id, t.id)
 	} else {
-		head += "After handing off, read the review report from the round output. Fix findings, commit and hand off new output; at the rounds limit, ask the person.\n"
+		head += "After a successful handoff, stop: do not edit files again.\n"
 	}
 	body := fillRole(r.body, t)
 	if previous != "" {
@@ -352,8 +331,11 @@ func handoffCmd(raw []string) error {
 	if strings.TrimSpace(string(data)) == "" {
 		return refuse("%s is empty: a handoff needs the step's output", tilde(file))
 	}
-	sum := sha256.Sum256(data)
-	hash := hex.EncodeToString(sum[:])
+	operation, err := taskOperation(a.words[0])
+	if err != nil {
+		return err
+	}
+	defer operation()
 	unlock, err := lock()
 	if err != nil {
 		return err
@@ -397,45 +379,37 @@ func handoffCmd(raw []string) error {
 	if index < 0 {
 		return refuse("%s is at stage %q, not a step of workflow %s", t.id, wantStage, wf.name)
 	}
-	if hash == t.head.text("last_handoff_sha") && t.head.text("reviewed") == "1" && t.head.text("handoff_claim") == "" {
-		return refuse("%s already handed off %s with this output; fix and hand off new output, or run shp review %s", t.id, wantStage, t.id)
-	}
-	retry := false
-	if claim := t.head.text("handoff_claim"); claim != "" {
-		// A claim is live while it is young. An older claim with no
-		// next-stage terminal and no review in flight is abandoned.
-		age := time.Since(claimTime(t.head.text("handoff_claim_at")))
-		next := ""
-		if index+1 < len(wf.steps) {
-			next = wf.steps[index+1]
-		}
-		live, _ := liveTerminals("herdr.task="+t.id, "herdr.stage="+next)
-		if age < time.Minute || len(live) > 0 || t.head.text("pending_review") == "1" {
-			return refuse("%s already has a handoff in flight for %s; wait for it to finish", t.id, claim)
-		}
-		retry = hash == t.head.text("last_handoff_sha")
-		t.head.set("handoff_claim", nil)
-		t.head.set("handoff_claim_at", nil)
-		if !retry {
-			t.head.set("handoff", nil)
-		}
-	}
-	if !retry {
-		kept := filepath.Join(filepath.Dir(t.path), fmt.Sprintf("%s.handoff-%s.md", t.id, wantStage))
-		if err := writeText(kept, string(data)); err != nil {
+	if previous := t.head.text("previous_stage"); previous != "" {
+		live, err := liveTerminals("herdr.task="+t.id, "herdr.stage="+previous, "herdr.launch="+t.head.text("previous_launch"))
+		if err != nil {
 			return err
 		}
-		t.head.set("handoff", filepath.Base(kept))
-		if index+1 < len(wf.steps) && wf.steps[index+1] != "reviewer" {
-			t.head.set("last_handoff_sha", hash)
+		if len(live) > 0 {
+			return refuse("%s: retire the previous stage before handing off", t.id)
 		}
+	}
+	if t.head.text("reviewed") == "1" {
+		return refuse("%s already completed its final handoff; use shp review for fixes", t.id)
+	}
+	if index+1 < len(wf.steps) && wf.steps[index+1] != "reviewer" {
+		live, err := liveTerminals("herdr.task="+t.id, "herdr.stage="+wf.steps[index+1])
+		if err != nil {
+			return err
+		}
+		if len(live) > 0 {
+			return refuse("%s: successor already exists in %s; close it before retrying the handoff", t.id, strings.Join(live, ", "))
+		}
+	}
+	kept := filepath.Join(filepath.Dir(t.path), fmt.Sprintf("%s.handoff-%s.md", t.id, wantStage))
+	if err := writeText(kept, string(data)); err != nil {
+		return err
 	}
 	token, err := newAskID()
 	if err != nil {
 		return err
 	}
+	t.head.set("handoff", filepath.Base(kept))
 	t.head.set("handoff_claim", wantStage+"@"+token)
-	t.head.set("handoff_claim_at", time.Now().UTC().Format(time.RFC3339))
 	if err := writeText(t.path, render(t.head, t.body)); err != nil {
 		return err
 	}
@@ -446,8 +420,6 @@ func handoffCmd(raw []string) error {
 		_, _ = update(t.id, func(cur *task) error {
 			if cur.head.text("handoff_claim") == wantStage+"@"+token {
 				cur.head.set("handoff_claim", nil)
-				cur.head.set("handoff_claim_at", nil)
-				cur.head.set("pending_review", nil)
 			}
 			return nil
 		})
@@ -468,43 +440,7 @@ func advance(id string, wf workflow, index int, token string) error {
 		return refuse("%s: the handoff claim for %q is no longer held; the advance was refused", id, wf.steps[index])
 	}
 	if index+1 >= len(wf.steps) || wf.steps[index+1] == "reviewer" {
-		if _, err := update(id, func(cur *task) error {
-			if cur.head.text("pending_review") == "1" {
-				return refuse("%s is mid-review; wait for that round", id)
-			}
-			if cur.head.text("handoff_claim") != claim {
-				return refuse("%s: handoff claim lost before review", id)
-			}
-			cur.head.set("pending_review", "1")
-			cur.head.set("pending_at", time.Now().UTC().Format(time.RFC3339))
-			return nil
-		}); err != nil {
-			return err
-		}
-		if err := runReview([]string{id}, true); err != nil {
-			_, _ = update(id, func(cur *task) error {
-				if cur.head.text("handoff_claim") == claim {
-					cur.head.set("pending_review", nil)
-					cur.head.set("handoff_claim", nil)
-				}
-				return nil
-			})
-			return err
-		}
-		_, err = update(id, func(cur *task) error {
-			if cur.head.text("handoff_claim") != claim {
-				return refuse("%s: handoff claim lost during review", id)
-			}
-			if data, rerr := os.ReadFile(filepath.Join(filepath.Dir(cur.path), cur.head.text("handoff"))); rerr == nil {
-				sum := sha256.Sum256(data)
-				cur.head.set("last_handoff_sha", hex.EncodeToString(sum[:]))
-			}
-			cur.head.set("reviewed", "1")
-			cur.head.set("pending_review", nil)
-			cur.head.set("handoff_claim", nil)
-			return nil
-		})
-		return err
+		return runReview(id, false, claim)
 	}
 	return launchNext(id, wf, index+1, token)
 }
@@ -550,7 +486,7 @@ func launchNext(id string, wf workflow, index int, token string) error {
 	if err != nil {
 		return err
 	}
-	prompt := stepPrompt(t, step, previous, step == lastWorkingStep(wf), launchID, wf.steps[index-1])
+	prompt := stepPrompt(t, r, previous, step == lastWorkingStep(wf), launchID, wf.steps[index-1])
 	prevLaunchID := t.head.text("launch_id")
 	terminal, err := openStepTab(t, step, argv, workspace)
 	if err != nil {
@@ -560,7 +496,7 @@ func launchNext(id string, wf workflow, index int, token string) error {
 		kill([]string{terminal})
 		return err
 	}
-	if _, err := hc("label", terminal, "herdr.task="+t.id, "herdr.role="+step, "herdr.stage="+step); err != nil {
+	if _, err := hc("label", terminal, "herdr.task="+t.id, "herdr.role="+step, "herdr.stage="+step, "herdr.launch="+launchID); err != nil {
 		return fail(err)
 	}
 	// Publish the new owner before delivering its prompt, so an ask from
@@ -572,17 +508,20 @@ func launchNext(id string, wf workflow, index int, token string) error {
 		cur.head.set("stage", step)
 		cur.head.set("role", step)
 		cur.head.set("launch_id", launchID)
+		cur.head.set("previous_stage", wf.steps[index-1])
+		cur.head.set("previous_launch", prevLaunchID)
 		cur.head.set("handoff_in", fmt.Sprintf("%s.handoff-%s.md", t.id, wf.steps[index-1]))
-		cur.head.set("handoff_claim", nil)
 		cur.head.set("step", "workflow "+wf.name+": "+step)
 		return nil
 	}); err != nil {
 		return fail(err)
 	}
 	rollback := func(err error) error {
-		kill([]string{terminal})
-		_, _ = update(id, func(cur *task) error {
-			if cur.head.text("stage") == step {
+		if stopErr := stopStage(id, step, launchID); stopErr != nil {
+			return fmt.Errorf("%w; could not roll back: %v", err, stopErr)
+		}
+		_, saveErr := update(id, func(cur *task) error {
+			if cur.head.text("launch_id") == launchID && cur.head.text("handoff_claim") == claim {
 				cur.head.set("stage", wf.steps[index-1])
 				cur.head.set("role", wf.steps[index-1])
 				if index > 1 {
@@ -594,23 +533,41 @@ func launchNext(id string, wf workflow, index int, token string) error {
 					cur.head.set("step", "workflow "+wf.name+": "+wf.steps[index-1])
 				}
 				cur.head.set("handoff_claim", nil)
-				cur.head.set("handoff_claim_at", nil)
 				cur.head.set("launch_id", prevLaunchID)
+				cur.head.set("previous_stage", t.head.val("previous_stage"))
+				cur.head.set("previous_launch", t.head.val("previous_launch"))
 			}
 			return nil
 		})
+		if saveErr != nil {
+			return fmt.Errorf("%w; could not roll back: %v", err, saveErr)
+		}
 		return err
 	}
 	// The successor retires the outgoing owner on its first instruction:
 	// shp handoff itself runs inside the outgoing tab, so it cannot kill
 	// that tab before delivering the prompt.
-	if _, _, err := run("hc", "send", "--", terminal, prompt); err != nil {
-		return rollback(refuse("%s: the %s prompt did not go in: %s", t.id, step, reason(err.Error(), "")))
+	if err := awaitStageAgent(terminal, filepath.Base(argv[0])); err != nil {
+		return rollback(err)
 	}
-	if reply, err := hcJSON("get", terminal); err != nil || reply["state"] != "live" {
-		return rollback(refuse("%s: the %s step exited right after launch", t.id, step))
+	if _, err := update(id, func(cur *task) error {
+		if cur.head.text("status") != "working" || paused(cur.head.text("step")) || cur.head.text("handoff_claim") != claim || cur.head.text("launch_id") != launchID {
+			return refuse("%s changed before delivery to %s", id, step)
+		}
+		return nil
+	}); err != nil {
+		return rollback(err)
 	}
-	return nil
+	if _, err := hc("send", "--", terminal, prompt); err != nil {
+		return rollback(err)
+	}
+	_, err = update(id, func(cur *task) error {
+		if cur.head.text("launch_id") == launchID && cur.head.text("handoff_claim") == claim {
+			cur.head.set("handoff_claim", nil)
+		}
+		return nil
+	})
+	return err
 }
 
 // openStepTab opens a step's tab without its prompt: the caller publishes
@@ -632,55 +589,63 @@ func openStepTab(t task, step string, argv []string, workspace string) (string, 
 	return terminal, nil
 }
 
-// claimTime parses a handoff claim's timestamp; a missing or bad one is old.
-func claimTime(text string) time.Time {
-	t, err := time.Parse(time.RFC3339, text)
-	if err != nil {
-		return time.Time{}
-	}
-	return t
-}
-
-// reconcilePending clears a pending_review whose reviewer is gone, so a
-// process killed mid-review does not strand the task forever.
-func reconcilePending(id string) {
-	t, err := loadTask(id)
-	if err != nil || t.head.text("pending_review") != "1" {
-		return
-	}
-	if time.Since(claimTime(t.head.text("pending_at"))) < time.Minute {
-		return
-	}
-	if live, err := liveTerminals("herdr.task="+id, "herdr.role=reviewer"); err == nil && len(live) == 0 {
-		_, _ = update(id, func(cur *task) error {
-			cur.head.set("pending_review", nil)
-			cur.head.set("pending_at", nil)
-			cur.head.set("handoff_claim", nil)
-			cur.head.set("handoff_claim_at", nil)
+// awaitStageAgent keeps a handoff out of the shell if the agent never starts.
+func awaitStageAgent(terminal, agent string) error {
+	for range 30 {
+		reply, err := hcJSON("get", terminal)
+		if err != nil {
+			return err
+		}
+		if reply["state"] != "live" {
+			break
+		}
+		status, _ := reply["status"].(map[string]any)
+		if program := foreground(reply); program != "" && (program == agent || status["app"] == agent || agent == "claude" && status["app"] == "claude-code") {
 			return nil
-		})
+		}
+		time.Sleep(time.Second)
 	}
+	return refuse("%s: %s did not start in the successor terminal", terminal, agent)
 }
 
-// retireCmd ends a previous stage's terminals once the successor owns the
-// task. The successor runs it first, from its own prompt.
-func retireCmd(raw []string) error {
-	if len(raw) != 2 {
-		return usage("retire takes a task id and a stage")
+func stopStage(id, stage, launch string) error {
+	labels := []string{"herdr.task=" + id, "herdr.stage=" + stage, "herdr.launch=" + launch}
+	alive, err := liveTerminals(labels...)
+	if err != nil {
+		return err
 	}
-	id, stage := raw[0], raw[1]
+	for _, terminal := range alive {
+		if _, err := hc("kill", terminal); err != nil {
+			return err
+		}
+	}
+	alive, err = liveTerminals(labels...)
+	if err != nil {
+		return err
+	}
+	if len(alive) > 0 {
+		return refuse("%s: %s is still live in %s", id, stage, strings.Join(alive, ", "))
+	}
+	return nil
+}
+
+// retireCmd verifies and retires the previous launch, never the active one.
+func retireCmd(raw []string) error {
+	if len(raw) != 3 {
+		return usage("retire takes a task id, predecessor stage and current launch id")
+	}
+	id, stage, launch := raw[0], raw[1], raw[2]
+	unlock, err := taskOperation(id)
+	if err != nil {
+		return err
+	}
+	defer unlock()
 	t, err := loadTask(id)
 	if err != nil {
 		return err
 	}
-	if stage == t.head.text("stage") {
-		return refuse("%s is still the current stage; nothing to retire", stage)
+	if t.head.text("launch_id") != launch || t.head.text("previous_stage") != stage || t.head.text("previous_launch") == "" {
+		return refuse("%s: no matching predecessor for this launch", id)
 	}
-	alive, err := liveTerminals("herdr.task="+id, "herdr.stage="+stage)
-	if err != nil {
-		return err
-	}
-	kill(alive)
-	fmt.Printf("%s: retired %d %s terminal(s)\n", id, len(alive), stage)
-	return nil
+	return stopStage(id, stage, t.head.text("previous_launch"))
 }

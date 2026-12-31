@@ -216,19 +216,29 @@ func addCmd(raw []string) error {
 	}
 	parent := a.optional("parent")
 	after := a.values["after"]
-	if _, hasRole := a.value("role"); hasRole {
-		if _, hasWf := a.value("workflow"); hasWf {
-			return refuse("--role and --workflow are ambiguous; pick one")
+	chosenRole, hasRole := a.value("role")
+	wfName, hasWorkflow := a.value("workflow")
+	if hasRole && hasWorkflow {
+		return refuse("--role and --workflow are ambiguous; pick one")
+	}
+	if hasRole {
+		if chosenRole == "reviewer" || chosenRole == "assistant" || chosenRole == "coordinator" {
+			return refuse("--role %s is not a worker role", chosenRole)
+		}
+		if _, err := loadRole(chosenRole, true); err != nil {
+			return err
 		}
 	}
-	if _, hasAgent := a.value("agent"); hasAgent {
-		if wfName, hasWf := a.value("workflow"); hasWf {
-			if wf, err := loadWorkflow(wfName); err == nil && wf.mode == "separate" {
-				return refuse("--agent with a separate workflow is ambiguous; set the agent on each role instead")
-			}
+	var wf workflow
+	if hasWorkflow {
+		wf, err = loadWorkflow(wfName)
+		if err != nil {
+			return err
+		}
+		if _, hasAgent := a.value("agent"); hasAgent && wf.mode == "separate" {
+			return refuse("--agent with a separate workflow is ambiguous; set the agent on each role instead")
 		}
 	}
-
 	unlock, err := lock()
 	if err != nil {
 		return err
@@ -240,23 +250,6 @@ func addCmd(raw []string) error {
 	path, head, body, err := loadSpace(spaceName)
 	if err != nil {
 		return err
-	}
-	chosenRole := ""
-	if roleName, ok := a.value("role"); ok {
-		if roleName == "reviewer" || roleName == "assistant" || roleName == "coordinator" {
-			return refuse("--role %s is not a worker role; use it in a workflow or the review path", roleName)
-		}
-		if _, err := loadRole(roleName, true); err != nil {
-			return err
-		}
-		chosenRole = roleName
-	}
-	chosenWorkflow := ""
-	if wfName, ok := a.value("workflow"); ok {
-		if _, err := loadWorkflow(wfName); err != nil {
-			return err
-		}
-		chosenWorkflow = wfName
 	}
 	if parent != "" {
 		if _, err := loadTask(parent); err != nil {
@@ -287,16 +280,12 @@ func addCmd(raw []string) error {
 	if chosenRole != "" {
 		fields = append(fields, field{"role", chosenRole})
 	}
-	if chosenWorkflow != "" {
-		fields = append(fields, field{"workflow", chosenWorkflow})
-		if wf, err := loadWorkflow(chosenWorkflow); err == nil {
-			steps := make([]any, len(wf.steps))
-			for i, step := range wf.steps {
-				steps[i] = step
-			}
-			fields = append(fields, field{"workflow_steps", steps})
-			fields = append(fields, field{"workflow_mode", wf.mode})
+	if hasWorkflow {
+		steps := make([]any, len(wf.steps))
+		for i, step := range wf.steps {
+			steps[i] = step
 		}
+		fields = append(fields, field{"workflow", wf.name}, field{"workflow_steps", steps}, field{"workflow_mode", wf.mode})
 	}
 	if parent != "" {
 		fields = append(fields, field{"parent", parent})

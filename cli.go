@@ -393,7 +393,7 @@ options:
                         worker. Wins over a role's agent; not allowed with a
                         separate workflow.
   --role ROLE           a role from ~/.herdr/simple/roles/<ROLE>.md, or
-                        worker, reviewer or assistant
+                        the built-in worker
   --workflow WORKFLOW   a workflow from ~/.herdr/simple/workflows/<WORKFLOW>.md
                         (steps + mode: single or separate); not with --role
 `

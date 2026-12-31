@@ -117,6 +117,27 @@ func lock() (func(), error) {
 	return func() { file.Close() }, nil
 }
 
+// taskOperation excludes launches, handoffs and verdict recording without
+// holding the store lock across terminal calls. A dead caller releases it.
+func taskOperation(id string) (func(), error) {
+	if !taskID.MatchString(id) {
+		return nil, refuse("%s is not a task id", id)
+	}
+	path := filepath.Join(store(), "."+id+".lock")
+	file, err := os.OpenFile(path, os.O_CREATE|os.O_RDWR, 0o600)
+	if err != nil {
+		return nil, wrap(path, err)
+	}
+	if err := syscall.Flock(int(file.Fd()), syscall.LOCK_EX|syscall.LOCK_NB); err != nil {
+		file.Close()
+		if errors.Is(err, syscall.EWOULDBLOCK) {
+			return nil, refuse("%s has a launch, handoff or review operation in progress", id)
+		}
+		return nil, wrap(path, err)
+	}
+	return func() { file.Close() }, nil
+}
+
 // header is a Markdown file's head: key/value fields in file order.
 type header struct{ fields []field }
 
@@ -439,13 +460,11 @@ var taskRules = []rule{
 	{"workflow", isStringOrNil, "a workflow name"},
 	{"stage", isStringOrNil, "a workflow stage"},
 	{"handoff", isStringOrNil, "a handoff file"},
-	{"pending_review", isStringOrNil, "a flag"},
-	{"handoff_claim", isStringOrNil, "a stage"},
-	{"handoff_claim_at", isStringOrNil, "a time"},
-	{"pending_at", isStringOrNil, "a time"},
+	{"handoff_claim", isStringOrNil, "a stage claim"},
 	{"launch_id", isStringOrNil, "an id"},
+	{"previous_stage", isStringOrNil, "a role name"},
+	{"previous_launch", isStringOrNil, "an id"},
 	{"reviewed", isStringOrNil, "a flag"},
-	{"last_handoff_sha", isStringOrNil, "a hash"},
 	{"workflow_steps", isStringsOrNil, "a list of role names"},
 	{"workflow_mode", isStringOrNil, "single or separate"},
 	{"handoff_in", isStringOrNil, "a handoff file"},

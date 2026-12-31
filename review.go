@@ -2,9 +2,7 @@ package main
 
 import (
 	"encoding/json"
-	"errors"
 	"fmt"
-	"io/fs"
 	"os"
 	"path/filepath"
 	"slices"
@@ -43,58 +41,6 @@ func reviewPrompt(t task, spaceHead header, head, report string) string {
 }
 
 func reviewCmd(raw []string) error {
-	if len(raw) == 1 {
-		reconcilePending(raw[0])
-	}
-	return runReview(raw, false)
-}
-
-func runReview(raw []string, bypassGate bool) error {
-	if bypassGate {
-		return runReviewBody(raw, true)
-	}
-	id := ""
-	for _, word := range raw {
-		if !strings.HasPrefix(word, "-") {
-			id = word
-			break
-		}
-	}
-	if id != "" {
-		unlock, err := lock()
-		if err != nil {
-			return err
-		}
-		t, err := loadTask(id)
-		if err != nil {
-			unlock()
-			return err
-		}
-		if t.head.text("pending_review") == "1" {
-			unlock()
-			return refuse("%s is mid-review; wait for that round", t.id)
-		}
-		// Reserve the round under the lock before launching the reviewer,
-		// so a second review cannot reuse its number and report path.
-		t.head.set("pending_review", "1")
-		t.head.set("pending_at", time.Now().UTC().Format(time.RFC3339))
-		if err := writeText(t.path, render(t.head, t.body)); err != nil {
-			unlock()
-			return err
-		}
-		unlock()
-		defer func() {
-			_, _ = update(id, func(cur *task) error {
-				cur.head.set("pending_review", nil)
-				cur.head.set("pending_at", nil)
-				return nil
-			})
-		}()
-	}
-	return runReviewBody(raw, false)
-}
-
-func runReviewBody(raw []string, bypassGate bool) error {
 	a, err := parseArgs(raw, nil, []string{"again"})
 	if err != nil {
 		return err
@@ -103,6 +49,17 @@ func runReviewBody(raw []string, bypassGate bool) error {
 		return usage("review takes one task id")
 	}
 	id := a.words[0]
+	unlock, err := taskOperation(id)
+	if err != nil {
+		return err
+	}
+	defer unlock()
+	return runReview(id, a.bools["again"], "")
+}
+
+// runReview is called with the task operation lock held. A final handoff
+// supplies its claim so the round and workflow completion record together.
+func runReview(id string, again bool, claim string) error {
 	t, err := loadTask(id)
 	if err != nil {
 		return err
@@ -110,7 +67,7 @@ func runReviewBody(raw []string, bypassGate bool) error {
 	if err := reviewable(t); err != nil {
 		return err
 	}
-	if !bypassGate {
+	if claim == "" {
 		if err := workflowGate(t); err != nil {
 			return err
 		}
@@ -121,7 +78,7 @@ func runReviewBody(raw []string, bypassGate bool) error {
 	}
 	done, _ := t.head.number("review")
 	limit, _ := cfg.number("rounds")
-	if done >= limit && !a.bools["again"] {
+	if done >= limit && !again {
 		return refuse("%s has had %d review rounds, the limit; ask the person: only they pass --again", id, done)
 	}
 	round := done + 1
@@ -140,10 +97,12 @@ func runReviewBody(raw []string, bypassGate bool) error {
 	if err != nil {
 		return err
 	}
-	report := filepath.Join(os.TempDir(), fmt.Sprintf("shp-review-%s-%d.md", id, round))
-	if err := os.Remove(report); err != nil && !errors.Is(err, fs.ErrNotExist) {
-		return wrap(report, err)
+	dir, err := os.MkdirTemp("", "shp-round-")
+	if err != nil {
+		return err
 	}
+	defer func() { _ = os.Remove(dir) }()
+	report := filepath.Join(dir, fmt.Sprintf("shp-review-%s-%d.md", id, round))
 
 	// The last round's reviewer stays with its report until this one is in.
 	previous, err := liveTerminals("herdr.task="+id, "herdr.role=reviewer")
@@ -185,7 +144,11 @@ func runReviewBody(raw []string, bypassGate bool) error {
 	if now != head {
 		return refuse("%s moved from %.7s to %.7s during round %d; no round recorded, review again", id, head, now, round)
 	}
-	return recordRound(t, round, head, report)
+	if err := recordRound(t, round, head, report, claim); err != nil {
+		return err
+	}
+	_ = os.Remove(report)
+	return nil
 }
 
 // awaitReport waits for the reviewer's report however long it takes; it gives
@@ -253,6 +216,11 @@ func reviewedCmd(raw []string) error {
 		return usage("reviewed takes one task id and --report FILE")
 	}
 	id := a.words[0]
+	unlock, err := taskOperation(id)
+	if err != nil {
+		return err
+	}
+	defer unlock()
 	t, err := loadTask(id)
 	if err != nil {
 		return err
@@ -282,7 +250,7 @@ func reviewedCmd(raw []string) error {
 		return refuse("%s uses workflow %s; its verdicts come from shp review, not a manual report", t.id, t.head.text("workflow"))
 	}
 	done, _ := t.head.number("review")
-	return recordRound(t, done+1, head, expand(report))
+	return recordRound(t, done+1, head, expand(report), "")
 }
 
 // reviewable refuses a task that has no work under way to review.
@@ -295,7 +263,7 @@ func reviewable(t task) error {
 
 // recordRound copies a report beside its task and records the round's counts
 // and the commit it reviewed.
-func recordRound(t task, round int, head, report string) error {
+func recordRound(t task, round int, head, report, claim string) error {
 	counts, text, err := reportCounts(report)
 	if err != nil {
 		return err
@@ -313,6 +281,13 @@ func recordRound(t task, round int, head, report string) error {
 	_, err = update(t.id, func(cur *task) error {
 		if err := reviewable(*cur); err != nil {
 			return err
+		}
+		if claim != "" {
+			if cur.head.text("handoff_claim") != claim {
+				return refuse("%s: final handoff changed during review", t.id)
+			}
+			cur.head.set("reviewed", "1")
+			cur.head.set("handoff_claim", nil)
 		}
 		cur.head.set("review", json.Number(strconv.Itoa(round)))
 		cur.head.set("reviewed_commit", head)
@@ -358,6 +333,11 @@ func readyCmd(raw []string) error {
 	if len(a.words) != 1 {
 		return usage("ready takes one task id")
 	}
+	unlock, err := taskOperation(a.words[0])
+	if err != nil {
+		return err
+	}
+	defer unlock()
 	t, err := loadTask(a.words[0])
 	if err != nil {
 		return err
@@ -369,9 +349,6 @@ func readyCmd(raw []string) error {
 	t, err = update(t.id, func(cur *task) error {
 		if status := cur.head.text("status"); status != "working" {
 			return refuse("%s is %s; only working tasks get ready", cur.id, status)
-		}
-		if cur.head.text("pending_review") == "1" {
-			return refuse("%s is mid-review; wait for the round to finish", cur.id)
 		}
 		if err := workflowGate(*cur); err != nil {
 			return err

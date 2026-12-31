@@ -53,33 +53,26 @@ func currentTerminal(id string) (string, error) {
 	if err != nil {
 		return "", err
 	}
-	separate := false
-	if t.head.text("workflow") != "" {
-		wf, err := workflowForTask(t)
-		if err != nil {
-			return "", err
-		}
-		separate = wf.mode == "separate"
+	separate, err := taskSeparate(t)
+	if err != nil {
+		return "", err
 	}
-	if stage := t.head.text("stage"); stage != "" && separate {
-		reply, err := hcJSON("ls", "--label", "herdr.task="+id)
+	if separate {
+		stage := t.head.text("stage")
+		if stage == "" {
+			return "", nil
+		}
+		found, err := liveTerminals("herdr.task="+id, "herdr.stage="+stage)
 		if err != nil {
 			return "", err
 		}
-		var found []string
-		for _, item := range reply["terminals"].([]any) {
-			terminal, _ := item.(map[string]any)
-			labels, _ := terminal["labels"].(map[string]any)
-			if terminal["state"] == "live" && labels["herdr.stage"] == stage {
-				if address, _ := terminal["address"].(string); address != "" {
-					found = append(found, address)
-				}
-			}
+		if len(found) > 1 {
+			return "", refuse("%s has %d live terminals for stage %s", id, len(found), stage)
 		}
-		if len(found) != 1 {
-			return "", refuse("%s has %d live terminals for stage %s; say goes only to the current stage", id, len(found), stage)
+		if len(found) == 1 {
+			return found[0], nil
 		}
-		return found[0], nil
+		return "", nil
 	}
 	return workerTerminal(id)
 }
@@ -94,7 +87,10 @@ func liveTerminals(labels ...string) ([]string, error) {
 	if err != nil {
 		return nil, err
 	}
-	terminals, _ := found["terminals"].([]any)
+	terminals, ok := found["terminals"].([]any)
+	if !ok {
+		return nil, refuse("hc ls returned no terminal list")
+	}
 	var alive []string
 	for _, item := range terminals {
 		terminal, _ := item.(map[string]any)
@@ -109,17 +105,6 @@ func liveTerminals(labels ...string) ([]string, error) {
 func branchExists(repo, branch string) bool {
 	_, _, err := run("git", "-C", repo, "rev-parse", "--verify", "--quiet", "refs/heads/"+branch)
 	return err == nil
-}
-
-// workerPrompt is the first message a worker gets: the lifecycle contract,
-// then the worker role's instructions (a local file shadows the embedded
-// guide; the contract stays either way).
-func workerPrompt(t task) string {
-	r, err := loadRole("worker", false)
-	if err != nil {
-		r = roleDef{name: "worker", body: workerGuide}
-	}
-	return workerContract(t) + "\n" + fillRole(r.body, t)
 }
 
 // commonDir is where a checkout's shared git objects live.
@@ -219,6 +204,11 @@ func deliver(terminal, text, id string) error {
 
 // start makes the worktree and launches the worker; a queued start also takes a slot.
 func start(id string, queued bool) (task, error) {
+	operation, err := taskOperation(id)
+	if err != nil {
+		return task{}, err
+	}
+	defer operation()
 	t, err := loadTask(id)
 	if err != nil {
 		return task{}, err
@@ -246,18 +236,9 @@ func start(id string, queued bool) (task, error) {
 			return task{}, err
 		}
 	}
-	live, err := workerTerminal(id)
+	live, err := currentTerminal(id)
 	if err != nil {
 		return task{}, err
-	}
-	separate, err := taskSeparate(t)
-	if err != nil {
-		return task{}, err
-	}
-	if live == "" && separate {
-		if current, err := currentTerminal(id); err == nil && current != "" {
-			return task{}, refuse("%s already has a live stage agent (%s); say to it, or kill it first", id, current)
-		}
 	}
 	if live != "" {
 		return task{}, refuse("%s already has a live worker (%s); say to it, or kill it first", id, live)
@@ -285,7 +266,7 @@ func start(id string, queued bool) (task, error) {
 		err = refuse("%s: interrupted while starting", id)
 	}
 	if err != nil {
-		if undoErr := release(id, previous, workspace); undoErr != nil {
+		if undoErr := release(t, previous, workspace); undoErr != nil {
 			fmt.Fprintf(os.Stderr, "shp: %s was not put back to %s: %v\n", id, previous, undoErr)
 		}
 		if interrupted {
@@ -368,84 +349,77 @@ func claim(id string, queued bool) (task, string, error) {
 	return t, previous, nil
 }
 
-// launch makes the worktree and opens the worker in its own Herdr space,
-// returning that space's id; on an error the id is whatever was made so far.
+// taskRole selects the role whose argv runs in the current worker tab.
+func taskRole(t task) (roleDef, error) {
+	if t.head.text("workflow") != "" {
+		wf, err := workflowForTask(t)
+		if err != nil {
+			return roleDef{}, err
+		}
+		stage := t.head.text("stage")
+		if stage == "" || wf.mode == "single" {
+			stage = wf.steps[0]
+		}
+		for _, step := range wf.steps {
+			if step == stage && step != "reviewer" {
+				return loadRole(step, true)
+			}
+		}
+		return roleDef{}, refuse("%s: saved stage %q is not a worker step of %s", t.id, stage, wf.name)
+	}
+	if name := t.head.text("role"); name != "" {
+		return loadRole(name, true)
+	}
+	return loadRole("worker", false)
+}
+
+// launch makes the worktree and opens the worker in its own Herdr space.
 func launch(spaceHead header, t task) (string, error) {
-	if err := makeWorktree(spaceHead, t); err != nil {
+	role, err := taskRole(t)
+	if err != nil {
 		return "", err
 	}
-	argv := t.head.words("agent")
-	if len(argv) == 0 {
-		cfg, err := config()
+	cfg, err := config()
+	if err != nil {
+		return "", err
+	}
+	argv := roleAgent(role.name, role, t.head.words("agent"), cfg)
+	if err := checkArgv(role.name, argv); err != nil {
+		return "", err
+	}
+	launchID := ""
+	separate, err := taskSeparate(t)
+	if err != nil {
+		return "", err
+	}
+	if separate {
+		launchID, err = newAskID()
 		if err != nil {
 			return "", err
 		}
-		if roleName := t.head.text("role"); roleName != "" && t.head.text("workflow") == "" {
-			if r, err := loadRole(roleName, true); err != nil {
-				return "", err
-			} else if len(r.agent) > 0 {
-				argv = r.agent
-			} else {
-				argv = roleAgent(roleName, r, nil, cfg)
-			}
-		} else if t.head.text("workflow") != "" {
-			wf, err := workflowForTask(t)
-			if err != nil {
-				return "", err
-			}
-			step := wf.steps[0]
-			if saved := t.head.text("stage"); saved != "" {
-				found := false
-				for _, candidate := range wf.steps {
-					if candidate == saved {
-						step, found = saved, true
-					}
-				}
-				if !found {
-					return "", refuse("%s: saved stage %q is not in workflow %s", t.id, saved, wf.name)
-				}
-			}
-			if r, err := loadRole(step, true); err != nil {
-				return "", err
-			} else if len(r.agent) > 0 {
-				argv = r.agent
-			} else {
-				argv = roleAgent(step, r, nil, cfg)
-			}
-		} else if r, err := loadRole("worker", false); err == nil && len(r.agent) > 0 {
-			argv = r.agent
-		} else {
-			argv = cfg.words("worker") // config refuses an empty worker
-		}
 	}
-	if t.head.text("workspace") != "" {
-		killTerminals(t.id) // a restart's; start closes its old space later
-	}
-	launchID := ""
-	if wfName := t.head.text("workflow"); wfName != "" {
-		if wf, err := workflowForTask(t); err == nil && wf.mode == "separate" {
-			id, err := newAskID()
-			if err != nil {
-				return "", err
-			}
-			launchID = id
-			stage := wf.steps[0]
-			if saved := t.head.text("stage"); saved != "" {
-				stage = saved
-			}
-			if _, err := update(t.id, func(cur *task) error {
-				cur.head.set("role", stage)
-				cur.head.set("stage", stage)
-				cur.head.set("launch_id", launchID)
-				return nil
-			}); err != nil {
-				return "", err
-			}
-		}
-	}
-	prompt, labels, err := launchPrompt(t, argv, launchID)
+	prompt, labels, err := launchPrompt(t, role, launchID)
 	if err != nil {
 		return "", err
+	}
+	if err := makeWorktree(spaceHead, t); err != nil {
+		return "", err
+	}
+	if t.head.text("workspace") != "" {
+		killTerminals(t.id)
+	}
+	if t.head.text("workflow") != "" || t.head.text("role") != "" {
+		if _, err := update(t.id, func(cur *task) error {
+			cur.head.set("role", role.name)
+			cur.head.set("stage", role.name)
+			if separate {
+				cur.head.set("launch_id", launchID)
+				cur.head.set("handoff_claim", nil)
+			}
+			return nil
+		}); err != nil {
+			return "", err
+		}
 	}
 	reply, err := herdrApp("space.new", map[string]any{
 		"name":   t.id + " · " + t.head.text("title"),
@@ -472,31 +446,10 @@ func launch(spaceHead header, t task) (string, error) {
 	}); err != nil {
 		return workspace, err
 	}
-	clearWorkspace := func() {
-		unlock, err := lock()
-		if err != nil {
-			return
-		}
-		defer unlock()
-		cur, err := loadTask(t.id)
-		if err != nil {
-			return
-		}
-		kept := cur.head.fields[:0]
-		for _, f := range cur.head.fields {
-			if f.key != "workspace" {
-				kept = append(kept, f)
-			}
-		}
-		cur.head.fields = kept
-		_ = writeText(cur.path, render(cur.head, cur.body))
-	}
 	if _, err := hc(append([]string{"label", terminal, "herdr.task=" + t.id}, labels...)...); err != nil {
-		clearWorkspace()
 		return workspace, err
 	}
 	if err := deliver(terminal, prompt, t.id); err != nil {
-		clearWorkspace()
 		return workspace, err
 	}
 	reply, err = hcJSON("get", terminal)
@@ -504,18 +457,12 @@ func launch(spaceHead header, t task) (string, error) {
 		return workspace, err
 	}
 	if reply["state"] != "live" {
-		clearWorkspace()
 		return workspace, refuse("%s: the worker exited right after launch", t.id)
 	}
 	if workspace != "" {
 		openTaskTabs(t, workspace)
 	}
-	if roleName := t.head.text("role"); roleName != "" && t.head.text("workflow") == "" {
-		_, _ = update(t.id, func(cur *task) error {
-			cur.head.set("stage", roleName)
-			return nil
-		})
-	}
+
 	return workspace, nil
 }
 
@@ -523,15 +470,10 @@ func launch(spaceHead header, t task) (string, error) {
 // agent: a single-worker workflow puts every step in one prompt, a separate
 // workflow starts its first step, and a plain task gets the worker prompt.
 // It also resolves the agent argv for workflow steps.
-func launchPrompt(t task, taskArgv []string, launchID string) (string, []string, error) {
+func launchPrompt(t task, role roleDef, launchID string) (string, []string, error) {
 	wfName := t.head.text("workflow")
 	if wfName == "" {
-		if roleName := t.head.text("role"); roleName != "" {
-			if r, err := loadRole(roleName, true); err == nil {
-				return workerContract(t) + "\n" + fillRole(r.body, t), []string{"herdr.role=worker"}, nil
-			}
-		}
-		return workerPrompt(t), []string{"herdr.role=worker"}, nil
+		return workerContract(t) + "\n" + fillRole(role.body, t), []string{"herdr.role=worker"}, nil
 	}
 	wf, err := workflowForTask(t)
 	if err != nil {
@@ -571,15 +513,15 @@ func launchPrompt(t task, taskArgv []string, launchID string) (string, []string,
 			}
 			previous = string(data)
 		}
-		return stepPrompt(t, saved, previous, saved == lastWorkingStep(wf), launchID, ""), []string{"herdr.role=" + saved, "herdr.stage=" + saved}, nil
+		return stepPrompt(t, role, previous, saved == lastWorkingStep(wf), launchID, ""), []string{"herdr.role=" + saved, "herdr.stage=" + saved, "herdr.launch=" + launchID}, nil
 	}
-	return stepPrompt(t, first, "", first == lastWorkingStep(wf), launchID, ""), []string{"herdr.role=" + first, "herdr.stage=" + first}, nil
+	return stepPrompt(t, role, "", first == lastWorkingStep(wf), launchID, ""), []string{"herdr.role=" + first, "herdr.stage=" + first, "herdr.launch=" + launchID}, nil
 }
 
 // release undoes a failed launch: it closes the space and puts the task back,
 // unless the worker got far enough to ask something. Closing is best effort:
 // the space may already be gone.
-func release(id, previous, workspace string) error {
+func release(before task, previous, workspace string) error {
 	if workspace != "" {
 		_, _ = herdrApp("space.close", map[string]any{"id": workspace, "confirmed": true})
 	}
@@ -588,12 +530,24 @@ func release(id, previous, workspace string) error {
 		return err
 	}
 	defer unlock()
-	t, err := loadTask(id)
+	t, err := loadTask(before.id)
 	if err != nil {
 		return err
 	}
 	if t.head.text("status") != "working" || len(t.head.list("asks")) > 0 {
 		return nil
+	}
+	for _, key := range []string{"workspace", "role", "stage", "launch_id", "handoff_claim"} {
+		if before.head.has(key) {
+			t.head.set(key, before.head.val(key))
+			continue
+		}
+		for i, f := range t.head.fields {
+			if f.key == key {
+				t.head.fields = append(t.head.fields[:i], t.head.fields[i+1:]...)
+				break
+			}
+		}
 	}
 	t.head.set("status", previous)
 	return writeText(t.path, render(t.head, t.body))
