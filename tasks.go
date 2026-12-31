@@ -226,22 +226,10 @@ func addCmd(raw []string) error {
 	if hasRole && hasWorkflow {
 		return refuse("--role and --workflow are ambiguous; pick one")
 	}
-	var chosenRoleDef, chosenReviewer roleDef
-	if hasRole {
-		if err := validateTaskRole(chosenRole, "", ""); err != nil {
-			return err
-		}
-		var err error
-		chosenRoleDef, err = loadRole(chosenRole, true)
-		if err != nil {
-			return err
-		}
-		chosenReviewer, err = loadRole("reviewer", false)
-		if err != nil {
-			return err
-		}
-	}
+	// Resolve each guide this task will launch once, before anything is
+	// written, and check the argv each resolves to with the space's settings.
 	var wf workflow
+	var standalone, reviewer roleDef
 	if hasWorkflow {
 		wf, err = loadWorkflow(wfName)
 		if err != nil {
@@ -250,23 +238,24 @@ func addCmd(raw []string) error {
 		if _, hasAgent := a.value("agent"); hasAgent && wf.mode == "separate" {
 			return refuse("--agent with a separate workflow is ambiguous; set the agent on each role instead")
 		}
-	}
-	if hasRole || hasWorkflow {
-		cfg, err := config()
-		if err != nil {
+	} else {
+		name, explicit := "worker", false
+		if hasRole {
+			if err := validateTaskRole(chosenRole, "", ""); err != nil {
+				return err
+			}
+			name, explicit = chosenRole, true
+		}
+		if standalone, err = loadRole(name, explicit); err != nil {
 			return err
 		}
-		words, _ := asStrings(agent)
-		if hasRole {
-			if err := validateStandaloneAgents(chosenRoleDef, chosenReviewer, words, cfg); err != nil {
-				return err
-			}
+		if reviewer, err = loadRole("reviewer", false); err != nil {
+			return err
 		}
-		if hasWorkflow {
-			if err := validateWorkflowAgents(wf, words, cfg); err != nil {
-				return err
-			}
-		}
+	}
+	cfg, err := config()
+	if err != nil {
+		return err
 	}
 	unlock, err := lock()
 	if err != nil {
@@ -277,21 +266,15 @@ func addCmd(raw []string) error {
 	if err != nil {
 		return err
 	}
-	if head.text("base") != "" && !hasRole && !hasWorkflow {
-		cfg, err := config()
-		if err != nil {
-			return err
-		}
+	// A folder space's tasks are notes that never launch.
+	if hasRole || hasWorkflow || head.text("base") != "" {
 		words, _ := asStrings(agent)
-		worker, err := loadRole("worker", false)
-		if err != nil {
-			return err
+		if hasWorkflow {
+			err = validateWorkflowAgents(wf, words, head, cfg)
+		} else {
+			err = validateStandaloneAgents(standalone, reviewer, words, head, cfg)
 		}
-		reviewer, err := loadRole("reviewer", false)
 		if err != nil {
-			return err
-		}
-		if err := validateStandaloneAgents(worker, reviewer, words, cfg); err != nil {
 			return err
 		}
 	}
@@ -1059,7 +1042,11 @@ func sayCmd(raw []string) error {
 	if err != nil {
 		return err
 	}
-	argv, err := taskArgv(t, cfg)
+	_, spaceHead, _, err := loadSpace(t.space)
+	if err != nil {
+		return refuse("%s: its space %s will not read: %v", id, t.space, err)
+	}
+	argv, err := taskArgv(t, spaceHead, cfg)
 	if err != nil {
 		return err
 	}

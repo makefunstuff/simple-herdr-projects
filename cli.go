@@ -240,13 +240,15 @@ func configCmd(raw []string) error {
 
 func spaceCmd(raw []string) error {
 	if len(raw) == 0 {
-		return usage("space needs a command: add or start")
+		return usage("space needs a command: add, start or configure")
 	}
 	switch raw[0] {
 	case "add":
 		return spaceAdd(raw[1:])
 	case "start":
 		return spaceStartCmd(raw[1:])
+	case "configure":
+		return spaceConfigure(raw[1:])
 	}
 	return usage("unknown space command %s", raw[0])
 }
@@ -274,6 +276,9 @@ func helpText(argv []string) string {
 	}
 	if command == "space" && len(argv) > 1 && argv[1] == "start" {
 		return spaceStartHelp
+	}
+	if command == "space" && len(argv) > 1 && argv[1] == "configure" {
+		return spaceConfigureHelp
 	}
 	switch command {
 	case "config":
@@ -357,15 +362,39 @@ options:
   -h, --help  show this help message and exit
 `
 
-const spaceHelp = `usage: shp space [-h] {add,start} ...
+const spaceHelp = `usage: shp space [-h] {add,start,configure} ...
 
 positional arguments:
-  {add,start}
+  {add,start,configure}
     add       add a space
     start     start each space's Assistant, or one space's
+    configure set a space's coordinator, worker or reviewer argv
 
 options:
   -h, --help  show this help message and exit
+`
+
+const spaceConfigureHelp = `usage: shp space configure [-h] [--coordinator ARGV] [--worker ARGV]
+                         [--reviewer ARGV] [--clear-coordinator] [--clear-worker]
+                         [--clear-reviewer] [--expect-folder FOLDER] name
+
+positional arguments:
+  name
+
+options:
+  -h, --help            show this help message and exit
+  --coordinator ARGV    JSON argv list, e.g. ["claude", "--model", "opus"]
+  --worker ARGV         JSON argv list for this space's workers
+  --reviewer ARGV       JSON argv list for this space's reviewer
+  --clear-coordinator   drop this space's coordinator argv
+  --clear-worker        drop this space's worker argv
+  --clear-reviewer      drop this space's reviewer argv
+  --expect-folder FOLDER
+                        refuse when the space is in another folder
+
+A set value wins over the global config for that role; clearing falls back
+to it. Only this space's file changes, under the store's lock. With no role
+flags it only prints the effective choices.
 `
 
 const spaceStartHelp = `usage: shp space start [-h] [name]
@@ -410,8 +439,10 @@ options:
   --parent PARENT
   --after AFTER
   --agent AGENT         argv JSON, e.g. ["claude"]; [] is the same as omitted.
-                        Wins over a role's agent; not allowed with a
-                        separate workflow.
+                        Wins over a role's agent and the space's worker; not
+                        allowed with a separate workflow. Omitted runs the
+                        role's agent, then the space's worker, then the
+                        config's
   --role ROLE           a role from ~/.herdr/simple/roles/<ROLE>.md, or
                         the built-in worker
   --workflow WORKFLOW   a workflow from ~/.herdr/simple/workflows/<WORKFLOW>.md

@@ -80,21 +80,6 @@ func runReview(id string, again, finalHandoff bool, reviewer roleDef, cfg header
 			return err
 		}
 	}
-	if reviewer.name == "" {
-		reviewer, err = reviewRole(t)
-		if err != nil {
-			return err
-		}
-		if err := checkArgv("reviewer", roleAgent("reviewer", reviewer, nil, cfg)); err != nil {
-			return err
-		}
-	}
-	done, _ := t.head.number("review")
-	limit, _ := cfg.number("rounds")
-	if done >= limit && !again {
-		return refuse("%s has had %d review rounds, the limit; ask the person: only they pass --again", id, done)
-	}
-	round := done + 1
 	_, spaceHead, _, err := loadSpace(t.space)
 	if err != nil {
 		return err
@@ -102,6 +87,22 @@ func runReview(id string, again, finalHandoff bool, reviewer roleDef, cfg header
 	if err := needRepo(t.space, spaceHead); err != nil {
 		return err
 	}
+	if reviewer.name == "" {
+		reviewer, err = reviewRole(t)
+		if err != nil {
+			return err
+		}
+	}
+	reviewerArgv := roleAgent("reviewer", reviewer, nil, spaceHead, cfg)
+	if err := checkArgv("reviewer", reviewerArgv); err != nil {
+		return err
+	}
+	done, _ := t.head.number("review")
+	limit, _ := cfg.number("rounds")
+	if done >= limit && !again {
+		return refuse("%s has had %d review rounds, the limit; ask the person: only they pass --again", id, done)
+	}
+	round := done + 1
 	if t.head.text("workflow") != "" || t.head.text("role") != "" {
 		if err := verifyWorktree(spaceHead, t); err != nil {
 			return err
@@ -128,7 +129,6 @@ func runReview(id string, again, finalHandoff bool, reviewer roleDef, cfg header
 		return err
 	}
 	prompt := reviewPrompt(t, spaceHead, head, report, reviewerInstructions(t, reviewer.body), finalHandoff)
-	reviewerArgv := roleAgent("reviewer", reviewer, nil, cfg)
 	payload := map[string]any{"name": "Review", "folder": worktree, "argv": reviewerArgv, "task": prompt}
 	if workspace := t.head.text("workspace"); workspace != "" {
 		payload["space"] = workspace
@@ -177,14 +177,6 @@ func runReview(id string, again, finalHandoff bool, reviewer roleDef, cfg header
 func reviewerInstructions(t task, body string) string {
 	oldBan := "You review one task's work before it can merge. Read only: never edit files, commit or push."
 	return dropLines(body, func(line string) bool { return line == oldBan })
-}
-
-func validateReviewerFor(t task, cfg header) error {
-	r, err := reviewRole(t)
-	if err != nil {
-		return err
-	}
-	return checkArgv("reviewer", roleAgent("reviewer", r, nil, cfg))
 }
 
 // reviewRole treats a reviewer named in a workflow as an explicit selection.

@@ -8,6 +8,7 @@ import (
 	"os"
 	"path/filepath"
 	"regexp"
+	"slices"
 	"sort"
 	"strconv"
 	"strings"
@@ -55,9 +56,8 @@ func spaces() ([]space, error) {
 	return found, nil
 }
 
-// loadSpace reads one space and checks it names its repo and prefix. A folder
-// space has no base; commands that need git call needRepo.
-func loadSpace(name string) (string, header, string, error) {
+// readSpaceFile reads a space's header and body without checking its fields.
+func readSpaceFile(name string) (string, header, string, error) {
 	if !spaceName.MatchString(name) {
 		return "", header{}, "", refuse("invalid space name %q", name)
 	}
@@ -69,15 +69,33 @@ func loadSpace(name string) (string, header, string, error) {
 	if err != nil {
 		return "", header{}, "", err
 	}
-	if err := checkFields(path, head, spaceRules); err != nil {
+	return path, head, body, nil
+}
+
+// loadSpace reads one space and checks it names its repo and prefix. A folder
+// space has no base; commands that need git call needRepo.
+func loadSpace(name string) (string, header, string, error) {
+	path, head, body, err := readSpaceFile(name)
+	if err != nil {
 		return "", header{}, "", err
+	}
+	if err := checkSpace(path, head); err != nil {
+		return "", header{}, "", err
+	}
+	return path, head, body, nil
+}
+
+// checkSpace checks a space header's fields and that it names a folder and prefix.
+func checkSpace(path string, head header) error {
+	if err := checkFields(path, head, spaceRules); err != nil {
+		return err
 	}
 	for _, key := range []string{"folder", "prefix"} {
 		if head.text(key) == "" {
-			return "", header{}, "", refuse("%s has no %s", tilde(path), key)
+			return refuse("%s has no %s", tilde(path), key)
 		}
 	}
-	return path, head, body, nil
+	return nil
 }
 
 // needRepo refuses a space that is not a git repo: it has no base branch.
@@ -241,6 +259,179 @@ func spaceAdd(raw []string) error {
 	}
 	fmt.Printf("space %s: %s, %s on %s\n", name, prefix, tilde(folder), base)
 	return nil
+}
+
+// spaceConfigure sets or clears a space's coordinator, worker or reviewer
+// argv. It changes only that space's file, under the store's lock, and keeps
+// the body and every other field as they are. Values are stored as JSON argv
+// lists and never evaluated.
+func spaceConfigure(raw []string) error {
+	a, err := parseArgs(raw,
+		[]string{"coordinator", "worker", "reviewer", "expect-folder"},
+		[]string{"clear-coordinator", "clear-worker", "clear-reviewer"})
+	if err != nil {
+		return err
+	}
+	if len(a.words) != 1 {
+		return usage("space configure takes one space name")
+	}
+	name := a.words[0]
+	if !spaceName.MatchString(name) {
+		return refuse("a space name is lowercase letters, digits, - and _")
+	}
+	roles := []string{"coordinator", "worker", "reviewer"}
+	set := map[string][]any{} // nil means clear
+	for _, role := range roles {
+		value, given := a.value(role)
+		cleared := a.bools["clear-"+role]
+		if given && cleared {
+			return usage("pass --%s or --clear-%s, not both", role, role)
+		}
+		if !given && !cleared {
+			continue
+		}
+		if cleared {
+			set[role] = nil
+			continue
+		}
+		words, err := argvFlag(value)
+		if err != nil {
+			return err
+		}
+		set[role] = words
+	}
+	update := len(set) > 0
+	if update {
+		unlock, err := lock()
+		if err != nil {
+			return err
+		}
+		defer unlock()
+	}
+	path, head, body, err := readSpaceFile(name)
+	if err != nil {
+		return err
+	}
+	for _, role := range roles {
+		words, given := set[role]
+		if !given {
+			continue
+		}
+		if words == nil {
+			removeField(&head, role)
+			continue
+		}
+		head.set(role, words)
+	}
+	if err := checkSpace(path, head); err != nil {
+		return err
+	}
+	if expected, ok := a.value("expect-folder"); ok {
+		if err := expectFolder(name, head, expected); err != nil {
+			return err
+		}
+	}
+	cfg, err := config()
+	if err != nil {
+		return err
+	}
+	if update {
+		if err := writeText(path, render(head, body)); err != nil {
+			return err
+		}
+	}
+	printSpaceRoles(name, head, cfg)
+	return nil
+}
+
+// expectFolder refuses a configure aimed at a space that lives elsewhere.
+// It compares the folders the filesystem resolves, so a symlink followed by
+// .. cannot make a wrong folder look like the space's own.
+func expectFolder(name string, head header, flag string) error {
+	if strings.TrimSpace(flag) == "" {
+		return refuse("--expect-folder needs a folder")
+	}
+	want, err := os.Stat(expand(flag))
+	if err != nil {
+		return refuse("--expect-folder %s: %v", flag, err)
+	}
+	if !want.IsDir() {
+		return refuse("--expect-folder %s is not a folder", flag)
+	}
+	folder := expand(head.text("folder"))
+	got, err := os.Stat(folder)
+	if err != nil {
+		return refuse("space %s's folder %s: %v", name, tilde(folder), err)
+	}
+	if !os.SameFile(want, got) {
+		return refuse("space %s is %s, not %s; refusing to configure the wrong space", name, tilde(folder), flag)
+	}
+	return nil
+}
+
+// validStoredArgv checks a stored argv list: the first word must be a
+// non-empty program, later words may be empty positional arguments, and none
+// may contain a line break or NUL.
+func validStoredArgv(value any) bool {
+	words, ok := value.([]any)
+	if !ok || len(words) == 0 {
+		return false
+	}
+	for i, item := range words {
+		word, ok := item.(string)
+		if !ok || strings.ContainsAny(word, "\n\r\x00") || (i == 0 && word == "") {
+			return false
+		}
+	}
+	return true
+}
+
+// validArgvList is the strict check for a new argv flag value.
+func validArgvList(value any) bool {
+	words, ok := value.([]any)
+	if !ok || len(words) == 0 {
+		return false
+	}
+	for _, item := range words {
+		word, ok := item.(string)
+		if !ok || word == "" || strings.ContainsAny(word, "\n\r\x00") {
+			return false
+		}
+	}
+	return true
+}
+
+// isArgvOrNil keeps missing stored overrides compatible while refusing bad ones.
+func isArgvOrNil(value any) bool { return value == nil || validStoredArgv(value) }
+
+// argvFlag reads an argv JSON list, kept as the header stores it.
+func argvFlag(text string) ([]any, error) {
+	var parsed any
+	if err := json.Unmarshal([]byte(text), &parsed); err != nil {
+		return nil, refuse("argv is JSON like [\"claude\", \"--model\", \"opus\"]")
+	}
+	if !validArgvList(parsed) {
+		return nil, refuse("argv is a non-empty JSON list of strings without empty words, line breaks or NUL")
+	}
+	return parsed.([]any), nil
+}
+
+// removeField drops a header key, keeping the order of the rest.
+func removeField(h *header, key string) {
+	h.fields = slices.DeleteFunc(h.fields, func(f field) bool { return f.key == key })
+}
+
+// printSpaceRoles shows a space's effective role argv over cfg.
+func printSpaceRoles(name string, head, cfg header) {
+	for _, role := range []string{"coordinator", "worker", "reviewer"} {
+		argv := head.words(role)
+		source := "space"
+		if len(argv) == 0 {
+			argv = cfg.words(role)
+			source = "config"
+		}
+		fmt.Printf("%s %s: %s (%s)\n", name, role, shellLine(argv), source)
+	}
 }
 
 // resolveDir makes a path absolute and follows symlinks as far as it can.

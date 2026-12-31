@@ -1238,7 +1238,7 @@ func TestInvalidImplicitReviewerBlocksWorkflow(t *testing.T) {
 			f.writeStore("roles/planner.md", "Plan it.\n")
 			f.writeStore("workflows/one.md", "---\nsteps: [\"planner\", \"worker\"]\nmode: "+mode+"\n---\n")
 			f.writeStore("roles/reviewer.md", bad)
-			wantIn(t, f.refused("add", "Bad reviewer", "--space", "work", "--workflow", "one"), "empty argv")
+			wantIn(t, f.refused("add", "Bad reviewer", "--space", "work", "--workflow", "one"), "agent is a JSON argv list")
 			if exists(f.taskPath("WORK-1")) {
 				t.Fatal("invalid reviewer still created a task")
 			}
@@ -1252,7 +1252,7 @@ func TestInvalidImplicitReviewerBlocksWorkflow(t *testing.T) {
 			f.writeStore("workflows/two.md", "---\nsteps: [\"planner\", \"worker\"]\nmode: "+mode+"\n---\n")
 			id := f.addTask("Late bad reviewer", "--workflow", "two")
 			f.writeStore("roles/reviewer.md", bad)
-			wantIn(t, f.refused("start", id), "empty argv")
+			wantIn(t, f.refused("start", id), "agent is a JSON argv list")
 			if worktree := f.worktree(id); exists(worktree) {
 				t.Errorf("worktree created before reviewer validation: %s", worktree)
 			}

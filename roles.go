@@ -94,10 +94,11 @@ func loadRole(name string, explicit bool) (roleDef, error) {
 		head, body, perr := parseText(path, text)
 		if perr == nil {
 			var agent []string
-			if words, ok := asStrings(head.val("agent")); ok {
-				agent = words
-			} else if head.has("agent") {
-				return roleDef{}, refuse("%s: agent is an argv list like [\"pi\"]", tilde(path))
+			if head.has("agent") {
+				if !validArgvList(head.val("agent")) {
+					return roleDef{}, refuse("%s: agent is a JSON argv list like [\"pi\"] with no empty words, line breaks or NUL", tilde(path))
+				}
+				agent, _ = asStrings(head.val("agent"))
 			}
 			if strings.TrimSpace(body) == "" {
 				return roleDef{}, refuse("%s: role %s has no prompt", tilde(path), name)
@@ -155,55 +156,34 @@ func stripFrontmatter(text string) string {
 	return text
 }
 
-func validArgvShape(value any) bool {
-	words, ok := asStrings(value)
-	if !ok || len(words) == 0 {
-		return false
-	}
-	for _, word := range words {
-		if strings.TrimSpace(word) == "" || strings.ContainsAny(word, "\n\r\x00") {
-			return false
-		}
-	}
-	return true
-}
-
 // validateWorkflowAgents checks the argv every launched step (and the
 // reviewer) will really use.
-func validateWorkflowAgents(wf workflow, override []string, cfg header) error {
-	roles := wf.roles
-	if roles == nil {
-		return refuse("workflow %s: roles were not resolved", wf.name)
-	}
+func validateWorkflowAgents(wf workflow, override []string, space, cfg header) error {
 	for i, step := range wf.steps {
-		if wf.mode == "single" && i > 0 && step != "reviewer" {
+		if wf.mode == "single" && i > 0 {
 			continue
 		}
 		var ov []string
-		if wf.mode == "single" && i == 0 {
+		if wf.mode == "single" {
 			ov = override
 		}
-		if err := checkArgv(step, roleAgent(step, roles[step], ov, cfg)); err != nil {
+		if err := checkArgv(step, roleAgent(step, wf.roles[step], ov, space, cfg)); err != nil {
 			return err
 		}
 	}
-	if wf.steps[len(wf.steps)-1] != "reviewer" {
-		if err := checkArgv("reviewer", roleAgent("reviewer", roles["reviewer"], nil, cfg)); err != nil {
-			return err
-		}
-	}
-	return nil
+	return checkArgv("reviewer", roleAgent("reviewer", wf.roles["reviewer"], nil, space, cfg))
 }
 
-func validateStandaloneAgents(worker, reviewer roleDef, override []string, cfg header) error {
-	if err := checkArgv(worker.name, roleAgent(worker.name, worker, override, cfg)); err != nil {
+func validateStandaloneAgents(worker, reviewer roleDef, override []string, space, cfg header) error {
+	if err := checkArgv(worker.name, roleAgent(worker.name, worker, override, space, cfg)); err != nil {
 		return err
 	}
-	return checkArgv("reviewer", roleAgent("reviewer", reviewer, nil, cfg))
+	return checkArgv("reviewer", roleAgent("reviewer", reviewer, nil, space, cfg))
 }
 
-// checkArgv validates a role's agent: a non-empty list of non-empty words.
-// It is argv, never a shell string, so nothing is evaluated.
+// checkArgv validates an effective argv: a program first, then any words,
+// none with a line break or NUL. Stored settings may keep empty positional
+// arguments. It is argv, never a shell string, so nothing is evaluated.
 func checkArgv(name string, argv []string) error {
 	if argv == nil {
 		return nil
@@ -211,30 +191,43 @@ func checkArgv(name string, argv []string) error {
 	if len(argv) == 0 {
 		return refuse("role %s: agent is an empty argv list", name)
 	}
+	if strings.TrimSpace(argv[0]) == "" {
+		return refuse("role %s: agent has no program", name)
+	}
 	for _, word := range argv {
-		if strings.TrimSpace(word) == "" || strings.ContainsAny(word, "\n\r\x00") {
-			return refuse("role %s: agent has an empty or unsafe word", name)
+		if strings.ContainsAny(word, "\n\r\x00") {
+			return refuse("role %s: agent has an unsafe word", name)
 		}
 	}
 	return agentEntry(name, argv)
 }
 
-// roleAgent is the argv for a role: its file's agent, else the config entry
-// that matches it (worker/reviewer/coordinator), else the worker config.
-func roleAgent(name string, r roleDef, taskAgent []string, cfg header) []string {
-	if taskAgent != nil && len(taskAgent) > 0 {
+// roleAgent is the argv a role runs. A task's own agent wins. For the
+// built-in roles (worker, reviewer, assistant) the space's setting for that
+// role comes next, before the global role file's agent; a named custom role's
+// own agent comes before the space's worker. The config entry is last.
+func roleAgent(name string, r roleDef, taskAgent []string, space, cfg header) []string {
+	if len(taskAgent) > 0 {
 		return taskAgent
+	}
+	key := "worker"
+	switch name {
+	case "reviewer":
+		key = "reviewer"
+	case "assistant", "coordinator":
+		key = "coordinator"
+	}
+	spaceArgv := space.words(key)
+	if embeddedGuide(name) != "" && len(spaceArgv) > 0 {
+		return spaceArgv
 	}
 	if len(r.agent) > 0 {
 		return r.agent
 	}
-	switch name {
-	case "reviewer":
-		return cfg.words("reviewer")
-	case "assistant", "coordinator":
-		return cfg.words("coordinator")
+	if len(spaceArgv) > 0 {
+		return spaceArgv
 	}
-	return cfg.words("worker")
+	return cfg.words(key)
 }
 
 // workflow is a named, ordered list of roles.
@@ -273,23 +266,35 @@ func loadWorkflow(name string) (workflow, error) {
 	if err != nil {
 		return workflow{}, err
 	}
-	wf.roles = map[string]roleDef{}
+	if err := resolveRoles(&wf); err != nil {
+		return workflow{}, wrap(path, err)
+	}
+	return wf, nil
+}
+
+// resolveRoles reads every step's guide once, plus the reviewer: explicit when
+// the workflow names it as its last step, else the default lookup.
+func resolveRoles(wf *workflow) error {
+	if wf.roles != nil {
+		return nil
+	}
+	roles := map[string]roleDef{}
 	for _, step := range wf.steps {
 		r, err := loadRole(step, true)
 		if err != nil {
-			return workflow{}, wrap(path, err)
+			return err
 		}
-		wf.roles[step] = r
+		roles[step] = r
 	}
-	explicitReviewer := steps[len(steps)-1] == "reviewer"
-	if !explicitReviewer {
+	if _, ok := roles["reviewer"]; !ok {
 		r, err := loadRole("reviewer", false)
 		if err != nil {
-			return workflow{}, wrap(path, err)
+			return err
 		}
-		wf.roles["reviewer"] = r
+		roles["reviewer"] = r
 	}
-	return wf, nil
+	wf.roles = roles
+	return nil
 }
 
 func validateWorkflow(path, name, mode string, steps []string) (workflow, error) {
@@ -547,7 +552,7 @@ func handoffCmd(raw []string) error {
 	if err != nil {
 		return err
 	}
-	if err := checkArgv("reviewer", roleAgent("reviewer", reviewer, nil, cfg)); err != nil {
+	if err := checkArgv("reviewer", roleAgent("reviewer", reviewer, nil, spaceHead, cfg)); err != nil {
 		return err
 	}
 	var next roleDef
@@ -557,7 +562,7 @@ func handoffCmd(raw []string) error {
 		if err != nil {
 			return err
 		}
-		argv = roleAgent(next.name, next, nil, cfg)
+		argv = roleAgent(next.name, next, nil, spaceHead, cfg)
 		if err := checkArgv(next.name, argv); err != nil {
 			return err
 		}

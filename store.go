@@ -390,7 +390,7 @@ func config() (header, error) {
 		cfg.set(f.key, f.value)
 	}
 	for _, role := range []string{"coordinator", "worker", "reviewer"} {
-		if !validArgvShape(cfg.val(role)) {
+		if !validStoredArgv(cfg.val(role)) {
 			return cfg, refuse("%s: %s is an argv list", tilde(path), role)
 		}
 	}
@@ -533,6 +533,8 @@ var spaceRules = []rule{
 	{"next", isIntOrNil, "a number"},
 	{"herdr_space", isStringOrNil, "an id"},
 	{"coordinator", isStringsOrNil, "an argv list"},
+	{"worker", isArgvOrNil, "an argv list"},
+	{"reviewer", isArgvOrNil, "an argv list"},
 }
 
 // checkFields refuses a file whose known fields hold the wrong kind of value.

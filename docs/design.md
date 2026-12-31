@@ -8,9 +8,9 @@ Files in `~/.herdr/simple/`: `config.md`, `spaces/work.md`, `spaces/work/APP-1.m
 
 Config: role argv, `must_fix: major`, `rounds: 3`, `max_running: 4`.
 
-Space `spaces/<name>.md`: `folder`, `prefix`, `base`, `merge` (local/pr), `checks` (argv), `next`; optional `herdr_space`, `coordinator` (an argv list, e.g. `["pi"]`). A space that is a folder rather than a git repo has no `base`. Prefix (2–5 initials) stored once, digit if taken; import keeps or appends. The body is the brief.
+Space `spaces/<name>.md`: `folder`, `prefix`, `base`, `merge` (local/pr), `checks` (argv), `next`; optional `herdr_space`, `coordinator`, `worker` and `reviewer` (argv lists, e.g. `["pi"]`). Worker launch and resume use task `agent`, then space `worker`, then config `worker`; reviewer launch uses space `reviewer`, then config `reviewer`. A space that is a folder rather than a git repo has no `base`. Prefix (2–5 initials) stored once, digit if taken; import keeps or appends. The body is the brief.
 
-A task's header: `id`, `title`, `status`, `agent` (worker argv, empty = config), `branch`, `worktree`; `parent`/`after`, `review`/`reviewed_commit`/`blocking`, `asks`, optional `summary`/`proof` (ready; proof is a Herdr artifact id), `pr`/`merged` (accept), `progress`, `step`, `left`, `workspace`, `imported_key`; an ask is id, text, time. The Markdown below is the brief.
+A task's header: `id`, `title`, `status`, `agent` (worker argv, empty = space `worker`, then config `worker`), `branch`, `worktree`; `parent`/`after`, `review`/`reviewed_commit`/`blocking`, `asks`, optional `summary`/`proof` (ready; proof is a Herdr artifact id), `pr`/`merged` (accept), `progress`, `step`, `left`, `workspace`, `imported_key`; an ask is id, text, time. The Markdown below is the brief.
 
 - Header: `key: value` in the first `---` pair, lists JSON; missing keys default (`status: todo`, `asks: []`), unknown statuses stay, a bad file names its path.
 - Ids: prefix + `next`, never reused, unique per machine; writers refuse existing paths. Paths use `~`; no machine names.

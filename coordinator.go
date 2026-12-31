@@ -82,7 +82,7 @@ func startCoordinator(name string) error {
 	if err != nil {
 		return err
 	}
-	argv := roleAgent("assistant", r, head.words("coordinator"), cfg)
+	argv := roleAgent("assistant", r, nil, head, cfg)
 	if err := checkArgv("assistant", argv); err != nil {
 		return err
 	}

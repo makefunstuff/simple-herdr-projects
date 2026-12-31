@@ -216,7 +216,14 @@ func start(id string, queued bool) (task, error) {
 	if err := startable(t); err != nil {
 		return task{}, err
 	}
-	plan, err := prepareLaunch(t)
+	_, spaceHead, _, err := loadSpace(t.space)
+	if err != nil {
+		return task{}, err
+	}
+	if err := needRepo(t.space, spaceHead); err != nil {
+		return task{}, err
+	}
+	plan, err := prepareLaunch(t, spaceHead)
 	if err != nil {
 		return task{}, err
 	}
@@ -248,13 +255,6 @@ func start(id string, queued bool) (task, error) {
 		if live != "" {
 			return task{}, refuse("%s already has a live worker (%s); say to it, or kill it first", id, live)
 		}
-	}
-	_, spaceHead, _, err := loadSpace(t.space)
-	if err != nil {
-		return task{}, err
-	}
-	if err := needRepo(t.space, spaceHead); err != nil {
-		return task{}, err
 	}
 	// An interrupt, as from Ctrl-C, must not leave the task working with no
 	// worker: hold it until the launch ends, put the task back, then stop shp.
@@ -380,7 +380,7 @@ func removeLaunchArgv(id, launch string) {
 
 // taskArgv uses the launch snapshot for live routing and resume. Role edits
 // apply on the next launch, not to an agent which is already running.
-func taskArgv(t task, cfg header) ([]string, error) {
+func taskArgv(t task, space, cfg header) ([]string, error) {
 	if launch := t.head.text("launch_id"); launch != "" {
 		argv, ok, err := readArgvFile(launchArgvPath(t.id, launch))
 		if err != nil {
@@ -394,6 +394,9 @@ func taskArgv(t task, cfg header) ([]string, error) {
 	// with: their own override or the worker config, never a newer role file.
 	if t.head.text("launch_id") == "" && t.head.text("workflow") == "" && t.head.text("role") == "" {
 		argv := t.head.words("agent")
+		if len(argv) == 0 {
+			argv = space.words("worker")
+		}
 		if len(argv) == 0 {
 			argv = cfg.words("worker")
 		}
@@ -439,7 +442,7 @@ type workerLaunch struct {
 	separate, custom       bool
 }
 
-func prepareLaunch(t task) (workerLaunch, error) {
+func prepareLaunch(t task, spaceHead header) (workerLaunch, error) {
 	p := workerLaunch{labels: []string{"herdr.role=worker"}}
 	cfg, err := config()
 	if err != nil {
@@ -467,38 +470,19 @@ func prepareLaunch(t task) (workerLaunch, error) {
 			return p, err
 		}
 		p.separate = wf.mode == "separate"
-		var parts []string
-		var firstRole roleDef
-		roles := map[string]roleDef{}
-		for _, name := range wf.steps {
-			r, err := loadRole(name, true)
-			if err != nil {
-				return p, err
-			}
-			roles[name] = r
-			if name == wf.steps[0] {
-				firstRole = r
-			}
-			if p.separate && name == stage {
-				selected = r
-			}
-			if !p.separate {
-				parts = append(parts, "Step "+name+":\n"+ownInstructions(r, t, p.launchID))
-			}
-		}
-		if wf.steps[len(wf.steps)-1] != "reviewer" {
-			rev, err := loadRole("reviewer", false)
-			if err != nil {
-				return p, err
-			}
-			roles["reviewer"] = rev
-		}
-		wf.roles = roles
-		if !p.separate {
-			selected = firstRole
-		}
-		if err := validateWorkflowAgents(wf, t.head.words("agent"), cfg); err != nil {
+		if err := resolveRoles(&wf); err != nil {
 			return p, err
+		}
+		if err := validateWorkflowAgents(wf, t.head.words("agent"), spaceHead, cfg); err != nil {
+			return p, err
+		}
+		selected = wf.roles[stage]
+		if !p.separate {
+			selected = wf.roles[wf.steps[0]]
+		}
+		var parts []string
+		for _, name := range wf.steps {
+			parts = append(parts, "Step "+name+":\n"+ownInstructions(wf.roles[name], t, p.launchID))
 		}
 		if p.separate {
 			var previous string
@@ -527,12 +511,16 @@ func prepareLaunch(t task) (workerLaunch, error) {
 		p.prompt = opening + "\nThis task is paused or waiting for an answer. Do not work or hand off until the person tells you to continue.\n" + rest
 	}
 	if t.head.text("workflow") == "" {
-		if err := validateReviewerFor(t, cfg); err != nil {
+		reviewer, err := loadRole("reviewer", false)
+		if err != nil {
+			return p, err
+		}
+		if err := validateStandaloneAgents(selected, reviewer, t.head.words("agent"), spaceHead, cfg); err != nil {
 			return p, err
 		}
 	}
 	p.role = selected.name
-	p.argv = roleAgent(p.role, selected, t.head.words("agent"), cfg)
+	p.argv = roleAgent(p.role, selected, t.head.words("agent"), spaceHead, cfg)
 	return p, checkArgv(p.role, p.argv)
 }
 

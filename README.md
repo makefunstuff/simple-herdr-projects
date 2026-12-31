@@ -17,7 +17,7 @@ It keeps the ideas that work (one coordinator per project, tasks with a brief an
 
 ## Status
 
-Early design. See [`docs/design.md`](docs/design.md).
+Early design. See [`docs/design.md`](docs/design.md). Skills for running shp spaces and tasks from Claude Code, Codex CLI, Antigravity CLI, Pi or Mistral Vibe are in [`docs/skills.md`](docs/skills.md).
 
 ## Build
 
