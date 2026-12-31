@@ -21,7 +21,13 @@ func fakeReviewer(state, payload string) int {
 	task, _ := args["task"].(string)
 	path := ""
 	if i := strings.Index(task, "Write your report to "); i >= 0 {
-		path = strings.TrimSuffix(strings.Fields(task[i+len("Write your report to "):])[0], ":")
+		rest := task[i+len("Write your report to "):]
+		if end := strings.Index(rest, ": first a header"); end >= 0 {
+			path = rest[:end]
+		}
+	}
+	if path == "" {
+		return 1
 	}
 	if err := os.WriteFile(filepath.Join(state, "report_path"), []byte(path), 0o644); err != nil {
 		return 1
@@ -681,6 +687,7 @@ func TestReview(t *testing.T) {
 		f.fact("review_late", true)
 		f.fact("wait_status_done", true)
 		f.fact("get_fails_after_wait", true)
+		f.fact("get_unavailable", true)
 		f.fact("get.json", map[string]any{"state": "live", "status": map[string]any{"state": "idle"}, "turn": 0, "first_message": map[string]any{"sent": true}})
 		f.ok("review", id)
 		wantField(t, f.header(id), "review", 1)

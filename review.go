@@ -202,14 +202,18 @@ func awaitReport(terminal, report string, baseline float64, known bool, delivery
 		// A settled status that has not advanced the turn counts toward a
 		// bounded startup grace, then the review is refused.
 		settled := state == "idle" || state == "done" || state == "blocked" || state == "error"
-		startupIdle := !known && state == "idle" && turn == 0 // never started: no refusal
-		if settled && !startupIdle && !isFile(report) && (state == delivery || !known) && !(known && state == "idle") && turn <= baseline {
+		startupIdle := state == "idle" && turn == 0 // a never-started reviewer
+		if settled && !isFile(report) && (state == delivery || !known) && !(known && state == "idle") && turn <= baseline {
 			if state == lastState {
 				idleStreak++
 			} else {
 				idleStreak, lastState = 1, state
 			}
-			if idleStreak >= 3 {
+			limit := 3
+			if startupIdle {
+				limit = 12 // a slow start gets more time, then the review is refused
+			}
+			if idleStreak >= limit {
 				return "", refuse("the reviewer in %s stayed %s without writing %s; no round recorded", terminal, state, report)
 			}
 		} else {

@@ -388,6 +388,15 @@ func launch(spaceHead header, t task) (string, error) {
 	if workspace != "" {
 		openTaskTabs(t, workspace)
 	}
+	reply, err = hcJSON("get", terminal) // the CLI may have exited during tab setup
+	if err != nil {
+		kill([]string{terminal})
+		return workspace, err
+	}
+	if reply["state"] != "live" || bareShell(reply) {
+		kill([]string{terminal})
+		return workspace, refuse("%s: the worker exited during launch", t.id)
+	}
 	return workspace, nil
 }
 
