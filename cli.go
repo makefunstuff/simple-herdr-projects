@@ -510,7 +510,9 @@ positional arguments:
 options:
   -h, --help       show this help message and exit
   --launch LAUNCH  the launch id from the agent's prompt; a question from
-                   another launch is refused as stale
+                   another launch is refused as stale. Required for a
+                   separate workflow's stages, e.g.
+                   shp ask WORK-1 --launch 1a2b3c "Which port?"
 `
 
 const sayHelp = `usage: shp say [-h] [--ask ASK] id text

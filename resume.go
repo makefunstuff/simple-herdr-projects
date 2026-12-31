@@ -153,6 +153,11 @@ func agentTabs() (tabs []agentTab, failed bool, err error) {
 		if workspace == "" {
 			continue
 		}
+		if why := assistantUnsettled(s.name); why != "" {
+			fmt.Printf("space %s's Assistant: could not: %s\n", s.name, why)
+			failed = true
+			continue
+		}
 		labelled, legacy, err := coordinatorTerminals(workspace, s.name)
 		if err != nil {
 			return nil, false, err

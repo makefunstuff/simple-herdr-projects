@@ -688,84 +688,67 @@ func awaitMessage(terminal, id string, who agent, text string, attempts int, lau
 	who.promptHash = textHash(text)
 	var lastReason string
 	var last map[string]any
-	var firstSent bool
-	var ackSeen bool
+	// failed: a failure was reported, and only a fresh success clears it.
+	// The launch reply speaks for the terminal only until the terminal does.
+	failed, terminalSpoke := false, false
 	for check := range attempts {
 		reply, err := hcJSON("get", terminal)
 		if err != nil {
 			return 0, err
 		}
+		ackVal, present := reply["first_message"]
+		if present {
+			terminalSpoke = true
+		} else if !terminalSpoke && launchReply != nil {
+			ackVal, present = launchReply["first_message"]
+		}
+		sent := false
+		if present {
+			ack, ok := ackVal.(map[string]any)
+			value, isBool := ack["sent"].(bool)
+			if !ok || !isBool {
+				return 0, refuse("%s: malformed first-message acknowledgement from %s", id, terminal)
+			}
+			sent, failed = value, !value
+			if r, _ := ack["reason"].(string); r != "" {
+				lastReason = r
+			}
+		}
 		if reply["state"] != "live" {
-			if ackSeen {
+			if failed {
 				return 0, refuse("%s: the agent exited after its first message was not sent", id)
 			}
 			return 0, quietExit{refuse("%s: the agent exited right after launch", id)}
 		}
 		last = reply
-		ackVal, present := reply["first_message"]
-		if !present && launchReply != nil {
-			ackVal, present = launchReply["first_message"]
-		}
-		if !present {
-			if ackSeen {
-				// A failure was reported; an omission later is not proof
-				// of delivery. Keep waiting, then retry or refuse.
-				if check == attempts-1 {
-					break
-				}
-				if _, err := hcJSON("wait", terminal, "--timeout", "1"); err != nil {
-					return 0, err
-				}
-				continue
-			}
-			// hc keeps first_message only when delivery failed. With none, the
-			// launch itself must show the prompt reached the agent: herdr-app
-			// passes it in the terminal's argv.
-			if who.runsIn(reply) && launchCarries(reply, launchReply, text) {
-				return foregroundPID(reply), nil
-			}
-			if check == attempts-1 {
-				break
-			}
-			if _, err := hcJSON("wait", terminal, "--timeout", "1"); err != nil {
-				return 0, err
-			}
-			continue
-		}
-		ack, ok := ackVal.(map[string]any)
-		if !ok {
-			return 0, refuse("%s: malformed first-message acknowledgement from %s", id, terminal)
-		}
-		sentValue, hasSent := ack["sent"]
-		sent, boolOK := sentValue.(bool)
-		if !hasSent || !boolOK {
-			return 0, refuse("%s: malformed first-message acknowledgement from %s", id, terminal)
-		}
-		ackSeen = true
-		firstSent = sent
-		if r, _ := ack["reason"].(string); r != "" {
-			lastReason = r
-		}
-		if sent {
+		switch {
+		case sent:
 			if !who.runsIn(reply) {
 				return 0, refuse("%s: the first message went in but the agent is no longer running", id)
 			}
+			return foregroundPID(reply), nil
+		case !present && !failed && who.runsIn(reply) && launchCarries(reply, launchReply, text):
+			// hc keeps first_message only when delivery failed. With none, the
+			// launch itself must show the prompt reached the agent: herdr-app
+			// passes it in the terminal's argv.
 			return foregroundPID(reply), nil
 		}
 		if check == attempts-1 {
 			break
 		}
-		if _, err := hc("read", terminal); err != nil {
-			return 0, err
+		if failed {
+			if _, err := hc("read", terminal); err != nil {
+				return 0, err
+			}
 		}
 		if _, err := hcJSON("wait", terminal, "--timeout", "1"); err != nil {
 			return 0, err
 		}
 	}
-	if !ackSeen {
+	if !failed {
 		return 0, quietExit{refuse("%s: no evidence the agent in %s received its first message", id, terminal)}
 	}
-	if !firstSent && last != nil && who.runsIn(last) && text != "" {
+	if last != nil && who.runsIn(last) && text != "" {
 		if status, _ := last["status"].(map[string]any); status["state"] == "blocked" {
 			return 0, refuse("%s: the agent in %s waits on a dialog; its first message was not sent", id, terminal)
 		}
@@ -945,8 +928,8 @@ func scriptEntry(exe string, eff []string) error {
 		case arg == "-":
 			return refuse("agent %s reads its program from stdin, not a script file or module", exe)
 		case arg == "--":
-			if i+1 < len(eff) && scriptFile(eff[i+1]) {
-				return nil
+			if i+1 < len(eff) {
+				return scriptWord(exe, family, eff[i+1])
 			}
 			return unknown
 		case strings.HasPrefix(arg, "--"):
@@ -991,21 +974,20 @@ func scriptEntry(exe string, eff []string) error {
 				}
 				break // the rest of the cluster was this option's operand
 			}
-		case scriptFile(arg):
-			return nil
 		default:
-			return unknown
+			return scriptWord(exe, family, arg)
 		}
 	}
 	return refuse("agent %s needs a script file or module to run, not an interactive prompt", exe)
 }
 
-func scriptFile(arg string) bool {
-	switch strings.ToLower(filepath.Ext(arg)) {
-	case ".js", ".mjs", ".cjs", ".ts", ".mts", ".py", ".rb", ".pl", ".php", ".lua":
-		return true
+// scriptWord checks the first word after a runtime's options, the script it
+// runs: any path, but a bare word to bun is one of its own subcommands.
+func scriptWord(exe, family, word string) error {
+	if family == "bun" && !strings.ContainsAny(word, "./") {
+		return refuse("agent %s: %q is a bun subcommand, not a script", exe, word)
 	}
-	return false
+	return nil
 }
 
 // launchCarries reports whether a launch put the prompt in the agent's

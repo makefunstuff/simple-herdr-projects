@@ -22,7 +22,7 @@ func reviewPrompt(t task, spaceHead header, head, report, reviewer string, final
 		names := make([]string, len(list))
 		for i, argv := range list {
 			words, _ := asStrings(argv)
-			names[i] = strings.Join(words, " ")
+			names[i] = shellLine(words)
 		}
 		checks = strings.Join(names, "; ")
 	}
@@ -33,12 +33,12 @@ func reviewPrompt(t task, spaceHead header, head, report, reviewer string, final
 	return fmt.Sprintf(
 		"You review task %s, %q. Read only: never edit files except the requested report and its temporary file; never commit or push.\n"+
 			"%s\n"+
-			"The task file is %s. Review commit %s in %s: git diff %s...HEAD. Checks: %s.\n%s"+
+			"The task file is %s. Review commit %s in %s: git diff %s. Checks (each a shell command line, run as written): %s.\n%s"+
 			"Write the whole report to %[10]s.tmp, then rename it to %[10]s in one step (mv): shp takes the report the moment that name appears. First a header of counts,\n"+
 			"---\nblocker: <n>\nmajor: <n>\nminor: <n>\n---\n"+
 			"then each finding with its level, file, line and what to do. The counts must match the listed findings. Then stop.",
 		t.id, t.head.text("title"), fillRole(reviewer, t), tilde(t.path), head, expand(t.head.text("worktree")),
-		spaceHead.text("base"), checks, handoff, report)
+		shellLine([]string{spaceHead.text("base") + "...HEAD"}), checks, handoff, report)
 }
 
 func reviewCmd(raw []string) error {

@@ -2663,3 +2663,146 @@ func TestPythonPrefixedToolIsNotAnInterpreter(t *testing.T) {
 	f.refused("add", "Versioned", "--space", "work", "--agent", `["python3.12","-i","agent.py"]`)
 	f.ok("add", "Versioned script", "--space", "work", "--agent", `["python3.12","agent.py"]`)
 }
+
+func TestLaunchAckDoesNotOutliveATerminalFailure(t *testing.T) {
+	f, id, handoff := startPlanned(t)
+	before := f.header(id)
+	agent := map[string]any{"state": "live", "pid": 1, "foreground": map[string]any{"pid": 2, "name": "pi"}}
+	failed := map[string]any{"state": "live", "pid": 1, "foreground": map[string]any{"pid": 2, "name": "pi"},
+		"first_message": map[string]any{"sent": false, "reason": "not ready"}}
+	f.fact("launch_acked", true)
+	f.fact("get_sequence.json", []any{failed, agent})
+	f.fact("send_fails", true)
+	f.refused(handoff...)
+	for _, key := range []string{"stage", "launch_id"} {
+		wantField(t, f.header(id), key, before[key])
+	}
+}
+
+func TestFinishedReviewerWithFailedAckIsNotRecorded(t *testing.T) {
+	f := newFixture(t)
+	f.makeSpace("work")
+	id := f.addTask("Finished failure")
+	f.ok("start", id)
+	worktree := f.worktree(id)
+	if err := os.WriteFile(filepath.Join(worktree, "x.txt"), []byte("x\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	f.gitAt(worktree, "add", ".")
+	f.gitAt(worktree, "-c", "user.name=Test", "-c", "user.email=[EMAIL]", "commit", "-qm", "x")
+	if err := os.WriteFile(filepath.Join(f.state, "review.md"), []byte("---\nblocker: 0\nmajor: 0\nminor: 0\n---\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	f.fact("get_sequence.json", []any{
+		map[string]any{"state": "finished", "first_message": map[string]any{"sent": false}},
+		map[string]any{"state": "finished"},
+	})
+	f.refused("review", id)
+	if got := f.header(id); got["review"] != nil || got["reviewed_commit"] != nil {
+		t.Fatalf("a finished reviewer whose message failed recorded a round: %v", got)
+	}
+}
+
+func TestResumeSkipsUnconfirmedAssistant(t *testing.T) {
+	f := newFixture(t)
+	f.writeConfig(claudeConfig)
+	f.makeSpace("work")
+	f.fact("message_fails", true)
+	f.fact("kill_fails", true)
+	f.fact("get.json", map[string]any{"state": "live", "pid": 1, "foreground": map[string]any{"pid": 2, "name": "claude"},
+		"first_message": map[string]any{"sent": false}})
+	f.refused("space", "start", "work")
+	f.unset("message_fails")
+	f.unset("kill_fails")
+	f.unset("get.json")
+	spaceHead, _, err := parseFile(filepath.Join(f.store, "spaces", "work.md"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	f.transcript(f.repo, "s-old", "You are the Assistant for the space work, working in it.", time.Hour)
+	f.fact("ls.json", map[string]any{"terminals": []any{
+		shell("t20", map[string]any{"herdr.role": "coordinator", "herdr.space": spaceHead.text("herdr_space"), "herdr.space_name": "work"}),
+	}})
+	before := len(f.calls("hc.log"))
+	got := f.shp("", "resume")
+	wantIn(t, got.stdout, "never confirmed its Assistant")
+	for _, call := range f.calls("hc.log")[before:] {
+		if call[0] == "send" || call[0] == "keys" {
+			t.Errorf("resume typed into an unconfirmed Assistant: %v", call)
+		}
+	}
+}
+
+func TestExtensionlessScriptAgent(t *testing.T) {
+	f := newFixture(t)
+	f.makeSpace("work")
+	argv := []any{"python3", "tools/agent"}
+	id := f.addTask("Extensionless", "--agent", `["python3","tools/agent"]`)
+	f.ok("start", id)
+	f.worker(id)
+	f.ok("ask", id, "Which check?")
+	f.fact("get.json", map[string]any{"state": "live", "pid": 1,
+		"foreground": map[string]any{"pid": 2, "name": "python3", "argv": argv}})
+	f.ok("say", id, "Use tests")
+	f.refused("add", "Bun subcommand", "--space", "work", "--agent", `["bun","repl"]`)
+}
+
+func TestReviewPromptQuotesChecks(t *testing.T) {
+	f := newFixture(t)
+	f.makeSpace("work", "--checks", `[["go","test","-run","TestA|TestB","./..."],["make","check it"]]`)
+	id := f.addTask("Quoted checks")
+	f.ok("start", id)
+	worktree := f.worktree(id)
+	if err := os.WriteFile(filepath.Join(worktree, "x.txt"), []byte("x\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	f.gitAt(worktree, "add", ".")
+	f.gitAt(worktree, "-c", "user.name=Test", "-c", "user.email=[EMAIL]", "commit", "-qm", "x")
+	if err := os.WriteFile(filepath.Join(f.state, "review.md"), []byte("---\nblocker: 0\nmajor: 0\nminor: 0\n---\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	f.ok("review", id)
+	var prompt string
+	for _, call := range f.calls("app.log") {
+		if len(call) == 3 && strings.Contains(call[2], `"name":"Review"`) {
+			var payload struct{ Task string }
+			_ = json.Unmarshal([]byte(call[2]), &payload)
+			prompt = payload.Task
+		}
+	}
+	wantIn(t, prompt, "go test -run 'TestA|TestB' ./...; make 'check it'")
+	wantIn(t, prompt, "git diff main...HEAD")
+}
+
+func TestThreeStagesRetireOnlyTheirPredecessor(t *testing.T) {
+	f := newFixture(t)
+	f.makeSpace("work")
+	f.writeStore("roles/planner.md", "Plan it.\n")
+	f.writeStore("roles/builder.md", "Build it.\n")
+	f.writeStore("workflows/three.md", "---\nsteps: [\"planner\", \"builder\", \"worker\"]\n---\n")
+	id := f.addTask("Three", "--workflow", "three")
+	f.fact("track_labels", true)
+	f.fact("track_kills", true)
+	f.ok("start", id)
+	plan := filepath.Join(f.state, "out.md")
+	if err := os.WriteFile(plan, []byte("out\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	for _, step := range []struct{ stage, terminal, predecessor string }{{"planner", "t11", "t9"}, {"builder", "t12", "t11"}} {
+		launch := fmt.Sprint(f.header(id)["launch_id"])
+		f.ok("handoff", id, "--stage", step.stage, "--launch", launch, "--file", plan)
+		current := fmt.Sprint(f.header(id)["launch_id"])
+		f.ok("retire", id, step.stage, current)
+		if !exists(filepath.Join(f.state, "killed-"+step.predecessor)) {
+			t.Fatalf("%s's retirement did not stop %s", step.stage, step.predecessor)
+		}
+		if exists(filepath.Join(f.state, "killed-"+step.terminal)) {
+			t.Fatalf("retiring %s stopped its successor %s", step.stage, step.terminal)
+		}
+	}
+	f.ok("ask", id, "--launch", fmt.Sprint(f.header(id)["launch_id"]), "Which?")
+	f.ok("say", id, "This")
+	if !hasCall(f.calls("hc.log"), "send", "--", "t12", "This") {
+		t.Error("the answer did not reach the last stage")
+	}
+}

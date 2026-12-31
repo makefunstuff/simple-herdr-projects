@@ -78,7 +78,7 @@ func startCoordinator(name string) error {
 	if !spaceName.MatchString(name) {
 		return refuse("invalid space name %q", name)
 	}
-	unlock, err := lockStoreFile(".assistant-"+name+".lock", "space "+name, true)
+	unlock, err := lockStoreFile(assistantLock(name), "space "+name, true)
 	if err != nil {
 		return err
 	}
@@ -197,6 +197,22 @@ func startCoordinator(name string) error {
 	fmt.Printf("space %s: its Assistant is in %s\n", name, terminal)
 	return nil
 }
+
+// assistantUnsettled says why a space's Assistant must not be resumed: a
+// start is under way, or an earlier one never confirmed its Assistant.
+func assistantUnsettled(name string) string {
+	unlock, err := lockStoreFile(assistantLock(name), "space "+name, false)
+	if err != nil {
+		return err.Error()
+	}
+	defer unlock()
+	if exists(assistantPendingPath(name)) {
+		return fmt.Sprintf("an earlier start never confirmed its Assistant; close any Assistant tab of the space and run shp space start %s", name)
+	}
+	return ""
+}
+
+func assistantLock(name string) string { return ".assistant-" + name + ".lock" }
 
 func assistantPendingPath(name string) string {
 	return filepath.Join(store(), ".assistant-"+name+".pending")

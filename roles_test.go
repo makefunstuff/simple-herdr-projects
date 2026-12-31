@@ -147,7 +147,7 @@ func TestSingleAndSeparateWorkflows(t *testing.T) {
 	plannerLaunch := fmt.Sprint(f.header(id2)["launch_id"])
 	transition := []string{"handoff", id2, "--stage", "planner", "--launch", plannerLaunch, "--file", plan}
 	f.fact("successor_exits", true)
-	if got := f.refused(transition...); !strings.Contains(got, "exited right after launch") {
+	if got := f.refused(transition...); !strings.Contains(got, "the agent exited") {
 		t.Errorf("exit during launch: %s", got)
 	}
 	if got := f.header(id2); got["stage"] != "planner" || got["launch_id"] != plannerLaunch {
@@ -178,7 +178,7 @@ func TestSingleAndSeparateWorkflows(t *testing.T) {
 	}
 	delivered := prompts[2]
 	var builderArgv []string
-	if got := fact(f.state, "argv-t11"); got != nil {
+	if got := fact(f.state, "argv-t12"); got != nil {
 		builderArgv, _ = asStrings(got)
 	}
 	if fmt.Sprint(builderArgv) != "[pi]" {
@@ -192,12 +192,12 @@ func TestSingleAndSeparateWorkflows(t *testing.T) {
 	}
 	f.fact("ls.json", map[string]any{"terminals": []any{
 		map[string]any{"address": "t9", "state": "live", "labels": map[string]string{"herdr.task": id2, "herdr.stage": "planner", "herdr.launch": plannerLaunch}},
-		map[string]any{"address": "t11", "state": "live", "pid": 1, "foreground": map[string]any{"pid": 2, "name": "pi"}, "labels": map[string]string{"herdr.task": id2, "herdr.stage": "builder", "herdr.launch": builderLaunch}},
+		map[string]any{"address": "t12", "state": "live", "pid": 1, "foreground": map[string]any{"pid": 2, "name": "pi"}, "labels": map[string]string{"herdr.task": id2, "herdr.stage": "builder", "herdr.launch": builderLaunch}},
 	}})
 	f.fact("track_kills", true)
 	for _, call := range [][]string{
 		{"label", "t9", "herdr.task=" + id2, "herdr.role=planner", "herdr.stage=planner", "herdr.launch=" + plannerLaunch},
-		{"label", "t11", "herdr.task=" + id2, "herdr.role=builder", "herdr.stage=builder", "herdr.launch=" + builderLaunch},
+		{"label", "t12", "herdr.task=" + id2, "herdr.role=builder", "herdr.stage=builder", "herdr.launch=" + builderLaunch},
 	} {
 		if !hasCall(f.calls("hc.log"), call...) {
 			t.Errorf("missing launch labels: %v", call)
@@ -217,7 +217,7 @@ func TestSingleAndSeparateWorkflows(t *testing.T) {
 	}
 	f.ok("ask", id2, "--launch", builderLaunch, "Which proof?")
 	for _, reply := range []map[string]any{
-		shell("t11", nil),
+		shell("t12", nil),
 		{"state": "live"},
 		{"state": "live", "pid": 1, "foreground": map[string]any{"pid": 2, "name": "vim"}},
 	} {
@@ -226,14 +226,14 @@ func TestSingleAndSeparateWorkflows(t *testing.T) {
 			t.Errorf("message to a non-agent: %s", got)
 		}
 	}
-	if got := f.header(id2); got["status"] != "needs" || len(f.sent("t11")) != 0 {
+	if got := f.header(id2); got["status"] != "needs" || len(f.sent("t12")) != 0 {
 		t.Fatalf("bare shell received answer or lost ask: %v", got)
 	}
 	if err := os.Remove(filepath.Join(f.state, "get.json")); err != nil {
 		t.Fatal(err)
 	}
 	f.ok("say", id2, "Use the checks")
-	if !hasCall(f.calls("hc.log"), "send", "--", "t11", "Use the checks") {
+	if !hasCall(f.calls("hc.log"), "send", "--", "t12", "Use the checks") {
 		t.Error("answer did not reach the current launch")
 	}
 	if got := f.refused("ready", id2); !strings.Contains(got, "finish the steps") {

@@ -101,6 +101,14 @@ func fakeHC(state string, args []string) int {
 				reply = late
 			}
 		}
+		// get_sequence.json: replies in turn, the last one repeating.
+		if sequence, ok := fact(state, "get_sequence.json").([]any); ok && len(sequence) > 0 {
+			reply = sequence[0]
+			if len(sequence) > 1 {
+				data, _ := json.Marshal(sequence[1:])
+				_ = os.WriteFile(filepath.Join(state, "get_sequence.json"), data, 0o644)
+			}
+		}
 		if reply == nil {
 			reply = fakeTerminal(state, args[len(args)-1])
 		}
@@ -337,8 +345,20 @@ func fakeApp(state string, args []string) int {
 			fmt.Println(`{"space": "sp-test", "terminal": "t11", "error": "partial tab"}`)
 			return 1
 		} else {
-			fakeLaunch(state, "t11", args[2])
-			fmt.Println(`{"space": "sp-test", "tab": "tb-step", "terminal": "t11"}`)
+			// Each successor agent gets its own terminal: t11, then t12, ...
+			address := "t11"
+			if strings.Contains(args[2], `"argv"`) {
+				counter := filepath.Join(state, "step-tabs")
+				data, _ := os.ReadFile(counter)
+				_ = os.WriteFile(counter, append(data, '.'), 0o644)
+				address = fmt.Sprintf("t%d", 11+len(data))
+			}
+			fakeLaunch(state, address, args[2])
+			reply := map[string]any{"space": "sp-test", "tab": "tb-step", "terminal": address}
+			if exists(filepath.Join(state, "launch_acked")) {
+				reply["first_message"] = map[string]any{"sent": true}
+			}
+			printJSON(reply)
 		}
 	case args[1] == "space.new" && strings.Contains(args[2], `"argv"`):
 		fakeLaunch(state, "t9", args[2])
