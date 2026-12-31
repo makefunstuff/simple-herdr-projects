@@ -63,6 +63,20 @@ func writeReport(state string) {
 	if err != nil || len(path) == 0 || ((!exists(filepath.Join(state, "review_partial")) && !exists(filepath.Join(state, "review_header_then_body")) && !exists(filepath.Join(state, "review_header_staged"))) && exists(string(path))) {
 		return
 	}
+	if exists(filepath.Join(state, "review_partial_working")) {
+		count := 0
+		if data, err := os.ReadFile(filepath.Join(state, "wait_count")); err == nil {
+			fmt.Sscanf(string(data), "%d", &count)
+		}
+		count++
+		_ = os.WriteFile(filepath.Join(state, "wait_count"), []byte(fmt.Sprint(count)), 0o644)
+		if count < 5 {
+			return // unchanged partial while the reviewer is still working
+		}
+		if data, err := os.ReadFile(string(path)); err == nil && strings.Contains(string(data), "Findings.") {
+			return
+		}
+	}
 	if exists(filepath.Join(state, "review_header_staged")) {
 		count := 0
 		if data, err := os.ReadFile(filepath.Join(state, "wait_count")); err == nil {
@@ -672,6 +686,62 @@ func TestReview(t *testing.T) {
 			t.Fatal(err)
 		}
 		wantIn(t, string(kept), "Findings.")
+	})
+
+	t.Run("idle at the delivery turn does not end the review", func(t *testing.T) {
+		f := newFixture(t)
+		f.makeSpace("work")
+		id, _ := f.working("Search box")
+		f.report(0, 0, 0)
+		f.fact("review_never", true)
+		f.fact("ls.json", map[string]any{"terminals": []any{map[string]any{
+			"address": "t10", "state": "live", "status": map[string]any{"state": "idle"}, "turn": 1,
+			"first_message": map[string]any{"sent": true},
+		}}})
+		first := f.startBackground("review", id)
+		deadline := time.Now().Add(5 * time.Second)
+		for !exists(filepath.Join(f.state, "report_path")) && time.Now().Before(deadline) {
+			time.Sleep(50 * time.Millisecond)
+		}
+		if !exists(filepath.Join(f.state, "report_path")) {
+			t.Fatal("first review never opened a reviewer")
+		}
+		f.fact("ls.json", map[string]any{"terminals": []any{map[string]any{
+			"address": "t10", "state": "live", "status": map[string]any{"state": "working"}, "turn": 1,
+			"first_message": map[string]any{"sent": true},
+		}}})
+		_ = os.Remove(filepath.Join(f.state, "review_never"))
+		deadline = time.Now().Add(5 * time.Second)
+		for rp, _ := os.ReadFile(filepath.Join(f.state, "report_path")); len(rp) == 0 || !exists(string(rp)); rp, _ = os.ReadFile(filepath.Join(f.state, "report_path")) {
+			if time.Now().After(deadline) {
+				break
+			}
+			time.Sleep(50 * time.Millisecond)
+		}
+		f.fact("ls.json", map[string]any{"terminals": []any{map[string]any{
+			"address": "t10", "state": "live", "status": map[string]any{"state": "idle"}, "turn": 2,
+			"first_message": map[string]any{"sent": true},
+		}}})
+		got := f.waitBackground(first)
+		if got.code != 0 {
+			t.Fatalf("review exited %d: %s", got.code, got.stderr)
+		}
+		wantField(t, f.header(id), "review", 1)
+	})
+
+	t.Run("an unchanged partial header is not cut off while working", func(t *testing.T) {
+		f := newFixture(t)
+		f.makeSpace("work")
+		id, _ := f.working("Search box")
+		f.report(0, 0, 0)
+		f.fact("review_partial", true)
+		f.fact("review_partial_working", true)
+		f.fact("ls.json", map[string]any{"terminals": []any{map[string]any{
+			"address": "t10", "state": "live", "status": map[string]any{"state": "working"},
+			"first_message": map[string]any{"sent": true},
+		}}})
+		f.ok("review", id)
+		wantField(t, f.header(id), "review", 1)
 	})
 
 	t.Run("a retry uses its own report file, not a refused attempt's", func(t *testing.T) {

@@ -144,9 +144,14 @@ func reviewCmd(raw []string) error {
 		kill([]string{terminal})
 		return err
 	}
+	var baseline float64
+	if reply, err := hcJSON("get", terminal); err == nil {
+		baseline, _ = reply["turn"].(float64)
+	}
 	kill(previous)
 	fmt.Printf("%s: round %d is with the reviewer in %s\n", id, round, terminal)
-	if err := awaitReport(terminal, report); err != nil {
+	text, err := awaitReport(terminal, report, baseline)
+	if err != nil {
 		return err
 	}
 	now, err := gitHead(worktree)
@@ -157,6 +162,9 @@ func reviewCmd(raw []string) error {
 		return refuse("%s moved from %.7s to %.7s during round %d; no round recorded, review again", id, head, now, round)
 	}
 	headVerified = true
+	if err := os.WriteFile(report, []byte(text), 0o644); err != nil { // record the validated snapshot
+		return wrap(report, err)
+	}
 	if err := recordRound(t, round, head, report); err != nil {
 		return err
 	}
@@ -168,7 +176,7 @@ func reviewCmd(raw []string) error {
 // up only when the reviewer has ended without writing one. A file that has
 // just appeared may still be being written, so it must parse cleanly before
 // it counts.
-func awaitReport(terminal, report string) error {
+func awaitReport(terminal, report string, baseline float64) (string, error) {
 	partial := 0 // unparsable reads of unchanged content only
 	var lastBad string
 	var lastSize int64
@@ -183,26 +191,26 @@ func awaitReport(terminal, report string) error {
 						stable++
 						if stable >= 2 {
 							if counts, text, err := reportCounts(report); err == nil && (counts[0]+counts[1]+counts[2] == 0 || hasFindings(report, text)) {
-								return nil
+								return snapshot(report)
 							}
 							if stable >= 4 { // header only, still no body: give up
-								return refuse("the reviewer in %s left %s with counts but no findings; no round recorded", terminal, report)
+								return "", refuse("the reviewer in %s left %s with counts but no findings; no round recorded", terminal, report)
 							}
 						}
 					} else if err == nil {
 						lastSize, lastMod, stable = info.Size(), info.ModTime(), 0
 					}
 				}
-				ended, state, err := reviewerWait(terminal, "5")
+				ended, state, err := reviewerWait(terminal, "5", baseline)
 				if err != nil {
-					return err
+					return "", err
 				}
 				settle = state == "" || state == "idle"
 				if ended {
 					if counts, text, err := reportCounts(report); err == nil && (counts[0]+counts[1]+counts[2] > 0 && !hasFindings(report, text)) {
-						return refuse("the reviewer in %s ended with counts but no findings in %s; no round recorded", terminal, report)
+						return "", refuse("the reviewer in %s ended with counts but no findings in %s; no round recorded", terminal, report)
 					}
-					return nil
+					return snapshot(report)
 				}
 				time.Sleep(time.Second)
 				continue
@@ -212,42 +220,54 @@ func awaitReport(terminal, report string) error {
 			}
 			partial++
 			if partial > 3 { // unchanged malformed content: recordRound reports it
-				return nil
+				return snapshot(report)
 			}
-			ended, _, err := reviewerWait(terminal, "5")
+			ended, state, err := reviewerWait(terminal, "5", baseline)
 			if err != nil {
-				return err
+				return "", err
+			}
+			if state == "working" {
+				partial = 0 // still writing: do not cut it off
 			}
 			if ended {
 				if counts, text, err := reportCounts(report); err == nil && (counts[0]+counts[1]+counts[2] > 0 && !hasFindings(report, text)) {
-					return refuse("the reviewer in %s ended with counts but no findings in %s; no round recorded", terminal, report)
+					return "", refuse("the reviewer in %s ended with counts but no findings in %s; no round recorded", terminal, report)
 				}
-				return nil // recordRound reports the unparsable report
+				return snapshot(report) // recordRound reports the unparsable report
 			}
 			time.Sleep(time.Second) // a fast wait must not burn the retries
 			continue
 		}
 		started := time.Now()
-		ended, _, err := reviewerWait(terminal, "60")
+		ended, _, err := reviewerWait(terminal, "60", baseline)
 		if isFile(report) { // written just before the reviewer ended
 			if ended {
 				if counts, text, err := reportCounts(report); err == nil && (counts[0]+counts[1]+counts[2] > 0 && !hasFindings(report, text)) {
-					return refuse("the reviewer in %s ended with counts but no findings in %s; no round recorded", terminal, report)
+					return "", refuse("the reviewer in %s ended with counts but no findings in %s; no round recorded", terminal, report)
 				}
-				return nil
+				return snapshot(report)
 			}
 			continue
 		}
 		if ended {
-			return refuse("the reviewer in %s ended without writing %s; no round recorded", terminal, report)
+			return "", refuse("the reviewer in %s ended without writing %s; no round recorded", terminal, report)
 		}
 		if err != nil {
-			return err
+			return "", err
 		}
 		if time.Since(started) < 5*time.Second {
 			time.Sleep(5 * time.Second) // an idle reviewer ends a wait at once
 		}
 	}
+}
+
+// snapshot is the validated report text, for recordRound to record as-is.
+func snapshot(report string) (string, error) {
+	text, err := readText(report)
+	if err != nil {
+		return "", err
+	}
+	return text, nil
 }
 
 // reviewerWait waits once on a reviewer, reporting whether it has ended and
@@ -257,7 +277,7 @@ func awaitReport(terminal, report string) error {
 // finished. A definitive result from the wait itself (exit, or a status
 // change) is honored before the next get, so a replacement program or a
 // vanished terminal cannot mask it.
-func reviewerWait(terminal, timeout string) (bool, string, error) {
+func reviewerWait(terminal, timeout string, baseline float64) (bool, string, error) {
 	ended := func(reply map[string]any) bool {
 		if reply["state"] != "live" || bareShell(reply) {
 			return true
@@ -268,7 +288,7 @@ func reviewerWait(terminal, timeout string) (bool, string, error) {
 			return true
 		case "idle":
 			turn, _ := reply["turn"].(float64)
-			return turn > 0
+			return turn > baseline
 		}
 		return false
 	}
@@ -304,7 +324,7 @@ func reviewerWait(terminal, timeout string) (bool, string, error) {
 				return true, state, nil
 			}
 			if state == "idle" {
-				if turn, _ := waited["turn"].(float64); turn > 0 {
+				if turn, _ := waited["turn"].(float64); turn > baseline {
 					return true, state, nil
 				}
 			}

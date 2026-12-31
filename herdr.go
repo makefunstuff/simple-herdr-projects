@@ -166,7 +166,8 @@ func closeSpace(id, workspace string) {
 // by its recorded id or, with none recorded, by its folder being the task's
 // worktree; only then can one made by hand at that worktree go too. The
 // repo's space stays, a worktree never being the checkout, and so does any
-// space with a live terminal.
+// space with a live terminal, except a done task's own bare shells: those
+// are killed and the (now empty) space closed on a later tick.
 func closeDoneSpaces(tasks []task) []string {
 	var done []task
 	for _, t := range tasks {
