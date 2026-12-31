@@ -275,7 +275,7 @@ func TestImport(t *testing.T) {
 		f.shepherdr(map[string]any{"app": app}, roleSettings)
 		f.liveOldWorker()
 		f.ok("import")
-		f.fact("ls.json", map[string]any{"terminals": []any{map[string]any{"address": "t5", "state": "live",
+		f.fact("ls.json", map[string]any{"terminals": []any{map[string]any{"address": "t5", "state": "live", "pid": 1, "foreground": map[string]any{"pid": 2, "name": "claude"},
 			"labels": map[string]any{"herdr.role": "worker", "herdr.task": "APP-2"}}}})
 		f.ok("say", "APP-2", "carry on")
 		if !hasCall(f.calls("hc.log"), "send", "--", "t5", "carry on") {

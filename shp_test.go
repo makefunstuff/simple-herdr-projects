@@ -126,6 +126,10 @@ func fakeHC(state string, args []string) int {
 		}
 		printJSON(map[string]any{"terminals": terminals})
 	case "kill":
+		if exists(filepath.Join(state, "kill_fails")) {
+			fmt.Fprintln(os.Stderr, "terminal could not be stopped")
+			return 1
+		}
 		if exists(filepath.Join(state, "track_kills")) {
 			_ = os.WriteFile(filepath.Join(state, "killed-"+args[1]), nil, 0o644)
 		}
@@ -214,7 +218,11 @@ func fakeApp(state string, args []string) int {
 		if exists(filepath.Join(state, "app_slow")) {
 			time.Sleep(2 * time.Second)
 		}
-		fmt.Println(`{"space": "sp-test", "tab": "tb-test", "terminal": "t9"}`)
+		if exists(filepath.Join(state, "missing_workspace")) {
+			fmt.Println(`{"tab": "tb-test", "terminal": "t9"}`)
+		} else {
+			fmt.Println(`{"space": "sp-test", "tab": "tb-test", "terminal": "t9"}`)
+		}
 	case args[1] == "space.new":
 		fmt.Println(`{"space": "sp-repo", "tab": "tb-repo", "terminal": "t1"}`)
 	case args[1] == "space.close":
@@ -469,8 +477,9 @@ func (f *fixture) writeConfig(text string) {
 
 func (f *fixture) worker(id string) {
 	f.fact("ls.json", map[string]any{"terminals": []any{map[string]any{
-		"address": "t9", "state": "live", "created_ms": 1,
-		"labels": map[string]any{"herdr.role": "worker", "herdr.task": id},
+		"address": "t9", "state": "live", "created_ms": 1, "pid": 1,
+		"foreground": map[string]any{"pid": 2, "name": "pi"},
+		"labels":     map[string]any{"herdr.role": "worker", "herdr.task": id},
 	}}})
 }
 

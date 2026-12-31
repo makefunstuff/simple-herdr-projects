@@ -108,7 +108,7 @@ func loadRole(name string, explicit bool) (roleDef, error) {
 		return roleDef{name: name, body: embedded}, nil
 	}
 	if explicit {
-		return roleDef{}, refuse("no such role %q: create %s with the prompt, or use worker, reviewer or assistant", name, tilde(rolePath(name)))
+		return roleDef{}, refuse("no such role %q: create %s with the prompt, or use the built-in worker", name, tilde(rolePath(name)))
 	}
 	return roleDef{}, refuse("no such role %q", name)
 }
@@ -549,7 +549,7 @@ func awaitStagePrompt(terminal string) error {
 		if err != nil {
 			return err
 		}
-		if reply["state"] != "live" {
+		if reply["state"] != "live" || foreground(reply) == "" {
 			break
 		}
 		first, _ := reply["first_message"].(map[string]any)

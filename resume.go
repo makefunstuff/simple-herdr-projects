@@ -23,6 +23,7 @@ type agentTab struct {
 	folder   string   // where its agent ran, so where Claude kept the session
 	argv     []string // the role's argv
 	opening  string   // how the session's first prompt starts
+	ready    bool     // leave it awaiting acceptance if a session is missing
 	message  string   // what it is told once it is back
 }
 
@@ -81,7 +82,9 @@ func resumeCmd(raw []string) error {
 		session, err := sessionFor(tab.folder, tab.opening)
 		if err != nil {
 			advice := "close the bare tab, set the task to todo and run shp start " + tab.who
-			if strings.HasPrefix(tab.who, "space ") {
+			if tab.ready {
+				advice = "leave this ready task awaiting acceptance; run shp reopen " + tab.who + " only if it needs more work"
+			} else if strings.HasPrefix(tab.who, "space ") {
 				name := strings.TrimSuffix(strings.TrimPrefix(tab.who, "space "), "'s Assistant")
 				advice = "close the bare Assistant tab and run shp space start " + name
 			}
@@ -213,6 +216,7 @@ func agentTabs() (tabs []agentTab, failed bool, err error) {
 		for _, terminal := range alive {
 			tabs = append(tabs, agentTab{
 				who:      t.id,
+				ready:    status == "ready",
 				terminal: terminal,
 				folder:   expand(t.head.text("worktree")),
 				argv:     argv,

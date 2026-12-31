@@ -200,8 +200,8 @@ func reviewerWait(terminal, report string) error {
 	return err
 }
 
-// workflowGate refuses review/ready for a separate workflow until the
-// final handoff has put it in review (stage reviewer or pending_review).
+// Workflow tasks cannot advance while paused. In separate mode the last
+// working stage must also have recorded an independent final-handoff verdict.
 func workflowGate(t task) error {
 	if t.head.text("workflow") == "" {
 		return nil
@@ -210,11 +210,11 @@ func workflowGate(t task) error {
 	if err != nil {
 		return err
 	}
-	if wf.mode != "separate" {
-		return nil
-	}
 	if err := activeWorkflow(t); err != nil {
 		return err
+	}
+	if wf.mode != "separate" {
+		return nil
 	}
 	if t.head.text("stage") == lastWorkingStep(wf) && t.head.text("reviewed") == "1" {
 		return nil
@@ -311,9 +311,7 @@ func recordRound(t task, round int, head, report string, finalHandoff bool) erro
 		if err := reviewable(*cur); err != nil {
 			return err
 		}
-		if separate, err := taskSeparate(*cur); err != nil {
-			return err
-		} else if separate {
+		if cur.head.text("workflow") != "" {
 			if err := activeWorkflow(*cur); err != nil {
 				return err
 			}

@@ -547,6 +547,36 @@ func askTime() string {
 	return time.Now().UTC().Format("2006-01-02T15:04:05-07:00")
 }
 
+// Require a positively identified foreground agent rather than treating any
+// live terminal (including editors and nested shells) as a message target.
+func agentForeground(reply map[string]any, argv []string) bool {
+	front, _ := reply["foreground"].(map[string]any)
+	program, _ := front["name"].(string)
+	if reply["state"] != "live" || front["pid"] == nil || front["pid"] == reply["pid"] || program == "" || len(argv) == 0 {
+		return false
+	}
+	name := filepath.Base(argv[0])
+	if name == "env" {
+		for _, arg := range argv[1:] {
+			if strings.Contains(arg, "=") || strings.HasPrefix(arg, "-") {
+				continue
+			}
+			name = filepath.Base(arg)
+			break
+		}
+	}
+	switch program {
+	case "bash", "sh", "dash", "zsh", "fish", "ksh", "env":
+		return false
+	}
+	if program == name {
+		return true
+	}
+	status, _ := reply["status"].(map[string]any)
+	return (program == "node" || program == "bun" || program == "deno") &&
+		(status["app"] == name || name == "claude" && status["app"] == "claude-code")
+}
+
 func sayCmd(raw []string) error {
 	a, err := parseArgs(raw, []string{"ask"}, nil)
 	if err != nil {
@@ -601,8 +631,16 @@ func sayCmd(raw []string) error {
 	if err != nil {
 		return err
 	}
-	if reply["state"] != "live" || foreground(reply) == "" {
-		return refuse("%s has no agent running in %s; run shp resume or restart the task before sending an answer", id, terminal)
+	role, err := taskRole(t)
+	if err != nil {
+		return err
+	}
+	cfg, err := config()
+	if err != nil {
+		return err
+	}
+	if !agentForeground(reply, roleAgent(role.name, role, t.head.words("agent"), cfg)) {
+		return refuse("%s has no confirmed agent running in %s; run shp resume or restart the task before sending an answer", id, terminal)
 	}
 	stdout, stderr, err := run("hc", "send", "--", terminal, text)
 	if err != nil {

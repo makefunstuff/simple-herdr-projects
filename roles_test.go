@@ -97,21 +97,32 @@ func TestSingleAndSeparateWorkflows(t *testing.T) {
 			}
 		}
 	}
-	if launches != 1 {
-		t.Errorf("single workflow launched %d workers, want 1: %v", launches, apps)
+	if launches != 1 || countLaunches(apps) != 1 {
+		t.Errorf("single workflow must start exactly one worker: %v", apps)
 	}
+	wantField(t, f.launch(), "argv", []any{"plan-agent"})
 	if got := f.header(id); got["workflow"] != "one" {
 		t.Errorf("header workflow: %v", got)
+	}
+	if err := os.WriteFile(filepath.Join(f.state, "review.md"), []byte("---\nblocker: 0\nmajor: 0\nminor: 0\n---\nClean.\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	f.ok("review", id)
+	f.ok("status", id, "--step", "STOPPED: keep this open")
+	for _, cmd := range []string{"review", "ready"} {
+		if got := f.refused(cmd, id); !strings.Contains(got, "paused") {
+			t.Errorf("single workflow %s while paused: %s", cmd, got)
+		}
 	}
 
 	// Standalone --role: its prompt and agent reach the launch.
 	os.WriteFile(filepath.Join(roles, "solo.md"), []byte("---\nagent: [\"solo-agent\"]\n---\nSOLO-ROLE {{id}}\n"), 0o644)
-	idSolo := f.addTask("Solo role", "--role", "solo")
+	idSolo := f.addTask("Solo role", "--role", "solo", "--agent", `["override-agent"]`)
 	f.ok("start", idSolo)
 	found := false
 	for _, call := range f.calls("app.log") {
 		joined := strings.Join(call, " ")
-		if strings.Contains(joined, "SOLO-ROLE") && strings.Contains(joined, "solo-agent") {
+		if strings.Contains(joined, "SOLO-ROLE") && strings.Contains(joined, "override-agent") {
 			found = true
 		}
 	}
@@ -180,17 +191,31 @@ func TestSingleAndSeparateWorkflows(t *testing.T) {
 	}
 	f.fact("ls.json", map[string]any{"terminals": []any{
 		map[string]any{"address": "t9", "state": "live", "labels": map[string]string{"herdr.task": id2, "herdr.stage": "planner", "herdr.launch": plannerLaunch}},
-		map[string]any{"address": "t11", "state": "live", "labels": map[string]string{"herdr.task": id2, "herdr.stage": "builder", "herdr.launch": builderLaunch}},
+		map[string]any{"address": "t11", "state": "live", "pid": 1, "foreground": map[string]any{"pid": 2, "name": "pi"}, "labels": map[string]string{"herdr.task": id2, "herdr.stage": "builder", "herdr.launch": builderLaunch}},
 	}})
 	f.fact("track_kills", true)
+	for _, call := range [][]string{
+		{"label", "t9", "herdr.task=" + id2, "herdr.role=planner", "herdr.stage=planner", "herdr.launch=" + plannerLaunch},
+		{"label", "t11", "herdr.task=" + id2, "herdr.role=builder", "herdr.stage=builder", "herdr.launch=" + builderLaunch},
+	} {
+		if !hasCall(f.calls("hc.log"), call...) {
+			t.Errorf("missing launch labels: %v", call)
+		}
+	}
 	f.ok("retire", id2, "planner", builderLaunch)
 	if !hasCall(f.calls("hc.log"), "kill", "t9") {
 		t.Fatalf("retirement did not target the planner")
 	}
 	f.ok("ask", id2, "Which proof?")
-	f.fact("get.json", shell("t11", map[string]any{"herdr.task": id2, "herdr.stage": "builder", "herdr.launch": builderLaunch}))
-	if got := f.refused("say", id2, "Use the checks"); !strings.Contains(got, "shp resume") {
-		t.Errorf("message to a bare shell: %s", got)
+	for _, reply := range []map[string]any{
+		shell("t11", nil),
+		{"state": "live"},
+		{"state": "live", "pid": 1, "foreground": map[string]any{"pid": 2, "name": "vim"}},
+	} {
+		f.fact("get.json", reply)
+		if got := f.refused("say", id2, "Use the checks"); !strings.Contains(got, "shp resume") {
+			t.Errorf("message to a non-agent: %s", got)
+		}
 	}
 	if got := f.header(id2); got["status"] != "needs" || len(f.sent("t11")) != 0 {
 		t.Fatalf("bare shell received answer or lost ask: %v", got)
@@ -299,6 +324,15 @@ func TestSeparateStartDoesNotTypeIntoShell(t *testing.T) {
 		t.Fatal(err)
 	}
 	f.ok("start", id)
+	id = f.addTask("Unclean partial launch", "--workflow", "one", "--status", "queued")
+	f.fact("missing_workspace", true)
+	f.fact("kill_fails", true)
+	if got := f.refused("start", id); !strings.Contains(got, "cannot stop t9") {
+		t.Fatalf("cleanup failure hid the terminal: %s", got)
+	}
+	if got := f.header(id); got["status"] != "working" {
+		t.Fatalf("failed launch with an unconfirmed terminal returned to queue: %v", got)
+	}
 }
 
 func TestTaskOperationExcludesReviewAndReady(t *testing.T) {

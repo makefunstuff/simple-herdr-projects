@@ -6,6 +6,7 @@ import (
 	"os"
 	"os/signal"
 	"path/filepath"
+	"slices"
 	"strings"
 	"syscall"
 )
@@ -177,7 +178,7 @@ func makeWorktree(spaceHead header, t task) error {
 // deliver waits for native delivery to settle. It never types a task into the terminal.
 func deliver(terminal, id string) error {
 	var first map[string]any
-	for range 3 {
+	for check := range 4 {
 		reply, err := hcJSON("get", terminal)
 		if err != nil {
 			return err
@@ -186,7 +187,7 @@ func deliver(terminal, id string) error {
 		if sent, _ := first["sent"].(bool); first == nil || sent {
 			return nil
 		}
-		if reply["state"] != "live" || foreground(reply) == "" {
+		if check == 3 || reply["state"] != "live" || foreground(reply) == "" {
 			break
 		}
 		if _, err := hc("read", terminal); err != nil {
@@ -195,7 +196,6 @@ func deliver(terminal, id string) error {
 		if _, err := hcJSON("wait", terminal, "--timeout", "1"); err != nil {
 			return err
 		}
-
 	}
 	why := ""
 	if reason, _ := first["reason"].(string); reason != "" {
@@ -228,48 +228,25 @@ func start(id string, queued bool) (task, error) {
 	if err := startable(t); err != nil {
 		return task{}, err
 	}
-	if t.head.text("workflow") != "" {
-		wf, err := workflowForTask(t)
-		if err != nil {
-			return task{}, err
-		}
-		for _, step := range wf.steps {
-			if _, err := loadRole(step, true); err != nil {
-				return task{}, err
-			}
-		}
-	} else if t.head.text("role") != "" {
-		if _, err := loadRole(t.head.text("role"), true); err != nil {
-			return task{}, err
-		}
-	}
-	if _, err := taskRole(t); err != nil {
-		return task{}, err
-	}
-	live, err := currentTerminal(id)
+	plan, err := prepareLaunch(t)
 	if err != nil {
 		return task{}, err
 	}
-	if live != "" {
-		return task{}, refuse("%s already has a live worker (%s); say to it, or kill it first", id, live)
-	}
-	if separate, err := taskSeparate(t); err != nil {
-		return task{}, err
-	} else if separate {
-		stage := t.head.text("stage")
-		if stage == "" {
-			wf, err := workflowForTask(t)
-			if err != nil {
-				return task{}, err
-			}
-			stage = wf.steps[0]
-		}
-		matches, err := liveTerminals("herdr.task="+id, "herdr.stage="+stage)
+	if plan.separate {
+		live, err := liveTerminals("herdr.task="+id, "herdr.stage="+plan.role)
 		if err != nil {
 			return task{}, err
 		}
-		if len(matches) > 0 {
-			return task{}, refuse("%s: close existing stage terminal(s) %s before restarting", id, strings.Join(matches, ", "))
+		if len(live) > 0 {
+			return task{}, refuse("%s already has a live worker for stage %s (%s); close it before restarting", id, plan.role, strings.Join(live, ", "))
+		}
+	} else {
+		live, err := workerTerminal(id)
+		if err != nil {
+			return task{}, err
+		}
+		if live != "" {
+			return task{}, refuse("%s already has a live worker (%s); say to it, or kill it first", id, live)
 		}
 	}
 	_, spaceHead, _, err := loadSpace(t.space)
@@ -284,18 +261,18 @@ func start(id string, queued bool) (task, error) {
 	interrupt := make(chan os.Signal, 1)
 	signal.Notify(interrupt, os.Interrupt, syscall.SIGTERM)
 	defer signal.Stop(interrupt)
-	t, previous, err := claim(id, queued)
+	t, previous, err := claim(t, queued)
 	if err != nil {
 		return task{}, err
 	}
 	oldSpace := t.head.text("workspace")
-	workspace, err := launch(spaceHead, t)
+	workspace, terminal, err := launch(spaceHead, t, plan)
 	interrupted := len(interrupt) > 0
 	if interrupted {
 		err = refuse("%s: interrupted while starting", id)
 	}
 	if err != nil {
-		if undoErr := release(t, previous, workspace); undoErr != nil {
+		if undoErr := release(t, previous, workspace, terminal, plan.separate); undoErr != nil {
 			fmt.Fprintf(os.Stderr, "shp: %s was not put back to %s: %v\n", id, previous, undoErr)
 		}
 		if interrupted {
@@ -327,18 +304,25 @@ func startable(t task) error {
 
 // claim marks a task working under the lock, so no other start takes it, and
 // returns the status it had. A queued task also needs a free slot.
-func claim(id string, queued bool) (task, string, error) {
+func claim(before task, queued bool) (task, string, error) {
 	unlock, err := lock()
 	if err != nil {
 		return task{}, "", err
 	}
 	defer unlock()
-	t, err := loadTask(id)
+	t, err := loadTask(before.id)
 	if err != nil {
 		return task{}, "", err
 	}
 	if err := startable(t); err != nil {
 		return task{}, "", err
+	}
+	// The prompt and argv were prepared from this task. Do not launch them
+	// against a different role, stage, worktree or waiting state.
+	for _, key := range []string{"role", "workflow", "workflow_mode", "workflow_steps", "stage", "launch_id", "agent", "branch", "worktree", "asks", "step"} {
+		if quote(t.head.val(key)) != quote(before.head.val(key)) {
+			return task{}, "", refuse("%s changed while preparing its launch; start again", t.id)
+		}
 	}
 	if queued {
 		cfg, err := config()
@@ -354,7 +338,7 @@ func claim(id string, queued bool) (task, string, error) {
 			}
 		}
 		if running >= maxRunning {
-			return task{}, "", noSlot(fmt.Sprintf("%s waits: max_running is %d", id, maxRunning))
+			return task{}, "", noSlot(fmt.Sprintf("%s waits: max_running is %d", t.id, maxRunning))
 		}
 	}
 	previous := t.head.text("status")
@@ -367,73 +351,129 @@ func claim(id string, queued bool) (task, string, error) {
 
 // taskRole selects the role whose argv runs in the current worker tab.
 func taskRole(t task) (roleDef, error) {
-	if err := validateTaskRole(t.head.text("role"), t.head.text("workflow"), t.head.text("stage")); err != nil {
-		return roleDef{}, err
-	}
 	if t.head.text("workflow") != "" {
 		wf, err := workflowForTask(t)
 		if err != nil {
 			return roleDef{}, err
 		}
-		if wf.mode == "separate" && len(t.head.words("agent")) != 0 {
-			return roleDef{}, refuse("%s: separate workflows use per-role argv, not a task agent override", t.id)
+		stage, err := workerStage(t, wf)
+		if err != nil {
+			return roleDef{}, err
 		}
-		stage := t.head.text("stage")
-		if stage == "" || wf.mode == "single" {
-			stage = wf.steps[0]
-		}
-		for _, step := range wf.steps {
-			if step == stage && step != "reviewer" {
-				return loadRole(step, true)
-			}
-		}
-		return roleDef{}, refuse("%s: saved stage %q is not a worker step of %s", t.id, stage, wf.name)
+		return loadRole(stage, true)
 	}
-	if name := t.head.text("role"); name != "" {
+	return standaloneRole(t)
+}
+
+func standaloneRole(t task) (roleDef, error) {
+	name := t.head.text("role")
+	if err := validateTaskRole(name, "", ""); err != nil {
+		return roleDef{}, err
+	}
+	if name != "" {
 		return loadRole(name, true)
 	}
 	return loadRole("worker", false)
 }
 
-// launch makes the worktree and opens the worker in its own Herdr space.
-func launch(spaceHead header, t task) (string, error) {
-	role, err := taskRole(t)
-	if err != nil {
+func workerStage(t task, wf workflow) (string, error) {
+	stage := t.head.text("stage")
+	if err := validateTaskRole(t.head.text("role"), wf.name, stage); err != nil {
 		return "", err
 	}
+	if wf.mode == "separate" && len(t.head.words("agent")) != 0 {
+		return "", refuse("%s: separate workflows use per-role argv, not a task agent override", t.id)
+	}
+	if stage == "" || wf.mode == "single" {
+		stage = wf.steps[0]
+	}
+	if !slices.Contains(wf.steps, stage) || stage == "reviewer" {
+		return "", refuse("%s: saved stage %q is not a worker step of %s", t.id, stage, wf.name)
+	}
+	return stage, nil
+}
+
+type workerLaunch struct {
+	role, prompt, launchID string
+	argv, labels           []string
+	separate               bool
+}
+
+func prepareLaunch(t task) (workerLaunch, error) {
+	p := workerLaunch{labels: []string{"herdr.role=worker"}}
 	cfg, err := config()
 	if err != nil {
-		return "", err
+		return p, err
 	}
-	argv := roleAgent(role.name, role, t.head.words("agent"), cfg)
-	if err := checkArgv(role.name, argv); err != nil {
-		return "", err
-	}
-	launchID := ""
-	separate, err := taskSeparate(t)
-	if err != nil {
-		return "", err
-	}
-	if separate {
-		launchID, err = newAskID()
+	var selected roleDef
+	if t.head.text("workflow") == "" {
+		selected, err = standaloneRole(t)
 		if err != nil {
-			return "", err
+			return p, err
+		}
+		p.prompt = workerContract(t) + "\n" + fillRole(selected.body, t)
+	} else {
+		wf, err := workflowForTask(t)
+		if err != nil {
+			return p, err
+		}
+		stage, err := workerStage(t, wf)
+		if err != nil {
+			return p, err
+		}
+		p.separate = wf.mode == "separate"
+		var parts []string
+		for _, name := range wf.steps {
+			r, err := loadRole(name, true)
+			if err != nil {
+				return p, err
+			}
+			if name == stage {
+				selected = r
+			}
+			if !p.separate {
+				parts = append(parts, fillRole(r.body, t))
+			}
+		}
+		if p.separate {
+			p.launchID, err = newAskID()
+			if err != nil {
+				return p, err
+			}
+			var previous string
+			if index := slices.Index(wf.steps, stage); index > 0 {
+				want := fmt.Sprintf("%s.handoff-%s.md", t.id, wf.steps[index-1])
+				if saved := t.head.text("handoff_in"); saved != "" && saved != want {
+					return p, refuse("%s: saved input %q is not for stage %s", t.id, saved, wf.steps[index-1])
+				}
+				previous, err = readText(filepath.Join(filepath.Dir(t.path), want))
+				if err != nil {
+					return p, err
+				}
+			}
+			p.prompt = stepPrompt(t, selected, previous, stage == lastWorkingStep(wf), p.launchID, "")
+			p.labels = []string{"herdr.role=" + stage, "herdr.stage=" + stage, "herdr.launch=" + p.launchID}
+		} else {
+			p.prompt = workerContract(t) + "\nFollow these steps in order:\n" + strings.Join(parts, "\n---\n")
 		}
 	}
-	prompt, labels, err := launchPrompt(t, role, launchID)
-	if err != nil {
-		return "", err
-	}
 	if paused(t.head.text("step")) || len(t.head.list("asks")) > 0 {
-		opening, rest, _ := strings.Cut(prompt, "\n")
-		prompt = opening + "\nThis task is paused or waiting for an answer. Do not work or hand off until the person tells you to continue.\n" + rest
+		opening, rest, _ := strings.Cut(p.prompt, "\n")
+		p.prompt = opening + "\nThis task is paused or waiting for an answer. Do not work or hand off until the person tells you to continue.\n" + rest
 	}
+	p.role = selected.name
+	p.argv = roleAgent(p.role, selected, t.head.words("agent"), cfg)
+	return p, checkArgv(p.role, p.argv)
+}
+
+// launch makes the worktree and opens the worker in its own Herdr space.
+func launch(spaceHead header, t task, plan workerLaunch) (string, string, error) {
 	if err := makeWorktree(spaceHead, t); err != nil {
-		return "", err
+		return "", "", err
 	}
-	if previous := t.head.text("previous_stage"); separate && previous != "" {
+	if previous := t.head.text("previous_stage"); plan.separate && previous != "" {
 		if err := stopStage(t.id, previous, t.head.text("previous_launch")); err != nil {
-			return "", err
+			return "", "", err
 		}
 	}
 	if t.head.text("workspace") != "" {
@@ -441,43 +481,40 @@ func launch(spaceHead header, t task) (string, error) {
 	}
 	if t.head.text("workflow") != "" || t.head.text("role") != "" {
 		if _, err := update(t.id, func(cur *task) error {
-			cur.head.set("role", role.name)
-			cur.head.set("stage", role.name)
-			if separate {
-				cur.head.set("launch_id", launchID)
+			cur.head.set("role", plan.role)
+			cur.head.set("stage", plan.role)
+			if plan.separate {
+				cur.head.set("launch_id", plan.launchID)
 			}
 			return nil
 		}); err != nil {
-			return "", err
+			return "", "", err
 		}
 	}
 	reply, err := herdrApp("space.new", map[string]any{
 		"name":   t.id + " · " + t.head.text("title"),
 		"folder": expand(t.head.text("worktree")),
 		"tab":    "Chat",
-		"argv":   argv,
-		"task":   prompt,
+		"argv":   plan.argv,
+		"task":   plan.prompt,
 	})
 	if err != nil {
-		return "", err
+		return "", "", err
 	}
 	terminal, _ := reply["terminal"].(string)
 	workspace, _ := reply["space"].(string)
 	if terminal == "" {
-		return workspace, refuse("herdr-app made no terminal for %s", t.id)
+		return workspace, terminal, refuse("herdr-app made no terminal for %s", t.id)
 	}
-	if separate && workspace == "" {
-		if _, err := hc("kill", terminal); err != nil {
-			return "", err
-		}
-		return "", refuse("herdr-app made no workspace for %s's separate workflow", t.id)
+	if plan.separate && workspace == "" {
+		return "", terminal, refuse("herdr-app made no workspace for %s's separate workflow", t.id)
 	}
-	if _, err := hc(append([]string{"label", terminal, "herdr.task=" + t.id}, labels...)...); err != nil {
-		return workspace, err
+	if _, err := hc(append([]string{"label", terminal, "herdr.task=" + t.id}, plan.labels...)...); err != nil {
+		return workspace, terminal, err
 	}
 	if _, err := update(t.id, func(cur *task) error {
 		status := cur.head.text("status")
-		if (status != "working" && status != "needs") || separate && cur.head.text("launch_id") != launchID {
+		if (status != "working" && status != "needs") || plan.separate && cur.head.text("launch_id") != plan.launchID {
 			return refuse("%s changed during launch; closing the new workspace", t.id)
 		}
 		var recorded any
@@ -487,24 +524,21 @@ func launch(spaceHead header, t task) (string, error) {
 		cur.head.set("workspace", recorded)
 		return nil
 	}); err != nil {
-		if workspace == "" {
-			kill([]string{terminal})
-		}
-		return workspace, err
+		return workspace, terminal, err
 	}
-	if separate {
+	if plan.separate {
 		if err := awaitStagePrompt(terminal); err != nil {
-			return workspace, err
+			return workspace, terminal, err
 		}
 	} else if err := deliver(terminal, t.id); err != nil {
-		return workspace, err
+		return workspace, terminal, err
 	}
 	reply, err = hcJSON("get", terminal)
 	if err != nil {
-		return workspace, err
+		return workspace, terminal, err
 	}
 	if reply["state"] != "live" {
-		return workspace, refuse("%s: the worker exited right after launch", t.id)
+		return workspace, terminal, refuse("%s: the worker exited right after launch", t.id)
 	}
 	if len(t.head.list("asks")) > 0 {
 		if _, err := update(t.id, func(cur *task) error {
@@ -513,97 +547,39 @@ func launch(spaceHead header, t task) (string, error) {
 			}
 			return nil
 		}); err != nil {
-			return workspace, err
+			return workspace, terminal, err
 		}
 	}
 	if workspace != "" {
 		openTaskTabs(t, workspace)
 	}
-	return workspace, nil
-}
-
-// launchPrompt builds the first message and labels for a task's first
-// agent: a single-worker workflow puts every step in one prompt, a separate
-// workflow starts its first step, and a plain task gets the worker prompt.
-// It also resolves the agent argv for workflow steps.
-func launchPrompt(t task, role roleDef, launchID string) (string, []string, error) {
-	wfName := t.head.text("workflow")
-	if wfName == "" {
-		return workerContract(t) + "\n" + fillRole(role.body, t), []string{"herdr.role=worker"}, nil
-	}
-	wf, err := workflowForTask(t)
-	if err != nil {
-		return "", nil, err
-	}
-	if wf.mode == "single" {
-		var parts []string
-		for _, step := range wf.steps {
-			r, err := loadRole(step, true)
-			if err != nil {
-				return "", nil, err
-			}
-			parts = append(parts, fillRole(r.body, t))
-		}
-		return workerContract(t) + "\nFollow these steps in order:\n" + strings.Join(parts, "\n---\n"), []string{"herdr.role=worker"}, nil
-	}
-	first := wf.steps[0]
-	if saved := t.head.text("stage"); saved != "" && saved != first {
-		index := -1
-		for i, step := range wf.steps {
-			if step == saved {
-				index = i
-			}
-		}
-		if index < 0 {
-			return "", nil, refuse("%s: saved stage %q is not in workflow %s", t.id, saved, wf.name)
-		}
-		var previous string
-		if index > 0 {
-			want := fmt.Sprintf("%s.handoff-%s.md", t.id, wf.steps[index-1])
-			if t.head.text("handoff_in") != "" && t.head.text("handoff_in") != want {
-				return "", nil, refuse("%s: saved input %q is not for stage %s", t.id, t.head.text("handoff_in"), wf.steps[index-1])
-			}
-			data, err := os.ReadFile(filepath.Join(filepath.Dir(t.path), want))
-			if err != nil {
-				return "", nil, refuse("%s: saved handoff %s cannot be read: %v", t.id, want, err)
-			}
-			previous = string(data)
-		}
-		return stepPrompt(t, role, previous, saved == lastWorkingStep(wf), launchID, ""), []string{"herdr.role=" + saved, "herdr.stage=" + saved, "herdr.launch=" + launchID}, nil
-	}
-	return stepPrompt(t, role, "", first == lastWorkingStep(wf), launchID, ""), []string{"herdr.role=" + first, "herdr.stage=" + first, "herdr.launch=" + launchID}, nil
+	return workspace, terminal, nil
 }
 
 // release undoes a failed launch: it closes the space and puts the task back,
 // unless the worker got far enough to ask something. Closing is best effort:
 // the space may already be gone.
-func release(before task, previous, workspace string) error {
-	separate, err := taskSeparate(before)
-	if err != nil {
-		return err
-	}
+func release(before task, previous, workspace, terminal string, separate bool) error {
+	var err error
 	if workspace != "" {
-		_, err := herdrApp("space.close", map[string]any{"id": workspace, "confirmed": true})
-		if separate && err != nil {
-			return err
-		}
+		_, err = herdrApp("space.close", map[string]any{"id": workspace, "confirmed": true})
 	}
-	if separate {
-		wf, err := workflowForTask(before)
+	if separate && terminal != "" {
+		// Check by returned address: a failed launch may never have gained labels.
+		if workspace == "" || err != nil {
+			if _, err := hc("kill", terminal); err != nil {
+				return refuse("%s: cannot stop %s: %v; close it before retrying", before.id, terminal, err)
+			}
+		}
+		live, err := liveTerminals()
 		if err != nil {
-			return err
+			return refuse("%s: cannot confirm %s stopped: %v", before.id, terminal, err)
 		}
-		stage := before.head.text("stage")
-		if stage == "" {
-			stage = wf.steps[0]
+		if slices.Contains(live, terminal) {
+			return refuse("%s: failed launch still has terminal %s; close it before retrying", before.id, terminal)
 		}
-		live, err := liveTerminals("herdr.task="+before.id, "herdr.stage="+stage)
-		if err != nil {
-			return err
-		}
-		if len(live) > 0 {
-			return refuse("%s: failed launch still has terminal(s) %s; close them before retrying", before.id, strings.Join(live, ", "))
-		}
+	} else if separate && err != nil {
+		return err
 	}
 	unlock, err := lock()
 	if err != nil {
