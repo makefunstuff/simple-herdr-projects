@@ -1,6 +1,7 @@
 package main
 
 import (
+	"encoding/json"
 	"errors"
 	"fmt"
 	"os"
@@ -52,8 +53,8 @@ func liveTerminals(labels ...string) ([]string, error) {
 	var alive []string
 	for _, item := range terminals {
 		terminal, _ := item.(map[string]any)
-		if address, _ := terminal["address"].(string); terminal["state"] == "live" && address != "" {
-			alive = append(alive, address)
+		if address, _ := terminal["address"].(string); terminal["state"] == "live" && address != "" && !strings.Contains(address, "/") {
+			alive = append(alive, address) // local terminals only; machine-qualified ones belong elsewhere
 		}
 	}
 	return alive, nil
@@ -134,40 +135,73 @@ func makeWorktree(spaceHead header, t task) error {
 	return err
 }
 
+// firstMessageTurn is the turn a terminal's first message was delivered on,
+// when hc reports it.
+func firstMessageTurn(reply map[string]any) (float64, bool) {
+	first, _ := reply["first_message"].(map[string]any)
+	turn, ok := first["turn"].(float64)
+	return turn, ok
+}
+
 // deliver checks a launch task went in, and retries after reading; it never resends blind.
-func deliver(terminal, text, id string) error {
+func deliver(terminal, text, id string) (float64, bool, string, error) {
 	var first map[string]any
 	for range 3 {
 		reply, err := hcJSON("get", terminal)
 		if err != nil {
-			return err
+			return 0, false, "", err
 		}
 		first, _ = reply["first_message"].(map[string]any)
 		if sent, _ := first["sent"].(bool); first == nil || sent {
-			return nil
+			if started, ok := first["started"].(bool); ok && !started {
+				turn, _ := reply["turn"].(float64)
+				return turn, false, deliveryState(reply), nil // the prompt never started
+			}
+			if ft, ok := firstMessageTurn(reply); ok {
+				return ft, true, deliveryState(reply), nil
+			}
+			turn, _ := reply["turn"].(float64)
+			return turn, false, deliveryState(reply), nil
+		}
+		if bareShell(reply) {
+			break // dead agent: never type into its bare shell
 		}
 		if _, err := hc("read", terminal); err != nil {
-			return err
+			return 0, false, "", err
 		}
 		if _, err := hcJSON("wait", terminal, "--timeout", "1"); err != nil {
-			return err
+			return 0, false, "", err
 		}
 		reply, err = hcJSON("get", terminal)
 		if err != nil {
-			return err
+			return 0, false, "", err
 		}
-		if reply["state"] != "live" {
+		turn, _ := reply["turn"].(float64)
+		if ft, ok := firstMessageTurn(reply); ok {
+			turn = ft
+		}
+		if reply["state"] != "live" || bareShell(reply) {
 			break
 		}
-		if _, _, err := run("hc", "send", "--", terminal, text); err == nil {
-			return nil
+		if out, _, err := run("hc", "send", "--", terminal, text); err == nil {
+			var sent map[string]any
+			if json.Unmarshal([]byte(out), &sent) == nil {
+				if started, ok := sent["started"].(bool); ok && !started {
+					turn, _ := sent["turn"].(float64)
+					return turn, false, deliveryState(sent), nil // the prompt never started
+				}
+				if st, ok := sent["turn"].(float64); ok {
+					return st, true, deliveryState(sent), nil
+				}
+			}
+			return turn, false, deliveryState(reply), nil // pre-send turn: the send may already have completed it
 		}
 	}
 	why := ""
 	if reason, _ := first["reason"].(string); reason != "" {
 		why = " (" + reason + ")"
 	}
-	return refuse("%s: the agent's first message was not sent%s", id, why)
+	return 0, false, "", refuse("%s: the agent's first message was not sent%s", id, why)
 }
 
 // start makes the worktree and launches the worker; a queued start also takes a slot.
@@ -324,6 +358,7 @@ func launch(spaceHead header, t task) (string, error) {
 		"tab":    "Chat",
 		"argv":   argv,
 		"task":   prompt,
+		"focus":  false,
 	})
 	if err != nil {
 		return "", err
@@ -334,20 +369,33 @@ func launch(spaceHead header, t task) (string, error) {
 		return workspace, refuse("herdr-app made no terminal for %s", t.id)
 	}
 	if _, err := hc("label", terminal, "herdr.task="+t.id, "herdr.role=worker"); err != nil {
+		kill([]string{terminal})
 		return workspace, err
 	}
-	if err := deliver(terminal, prompt, t.id); err != nil {
+	if _, _, _, err := deliver(terminal, prompt, t.id); err != nil {
+		kill([]string{terminal})
 		return workspace, err
 	}
 	reply, err = hcJSON("get", terminal)
 	if err != nil {
+		kill([]string{terminal})
 		return workspace, err
 	}
-	if reply["state"] != "live" {
+	if reply["state"] != "live" || bareShell(reply) {
+		kill([]string{terminal})
 		return workspace, refuse("%s: the worker exited right after launch", t.id)
 	}
 	if workspace != "" {
 		openTaskTabs(t, workspace)
+	}
+	reply, err = hcJSON("get", terminal) // the CLI may have exited during tab setup
+	if err != nil {
+		killTerminals(t.id) // also remove any shells opened for this task's tabs
+		return workspace, err
+	}
+	if reply["state"] != "live" || bareShell(reply) {
+		killTerminals(t.id)
+		return workspace, refuse("%s: the worker exited during launch", t.id)
 	}
 	return workspace, nil
 }
@@ -450,4 +498,18 @@ func tickCmd(raw []string) error {
 		return exitCode(1)
 	}
 	return nil
+}
+
+// deliveryState is the status state a terminal reported when its first
+// message was delivered, if any.
+func deliveryState(reply map[string]any) string {
+	if status, _ := reply["status"].(map[string]any); status != nil {
+		if state, _ := status["state"].(string); state != "" {
+			return state
+		}
+	}
+	if state, _ := reply["status"].(string); state != "" { // hc send's reply
+		return state
+	}
+	return ""
 }

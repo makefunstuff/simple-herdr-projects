@@ -6,22 +6,30 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
-	"regexp"
 	"strings"
 	"testing"
+	"time"
 )
 
-var reportPath = regexp.MustCompile(`\S*shp-review-\S+\.md`)
-
-// fakeReviewer opens a Review tab: it notes where the report goes and writes
-// review.md there at once, or at the first wait when review_late is set.
+// fakeReviewer opens a Review tab and records where its report goes. Launch
+// only creates an explicitly staged partial file; complete reports land on waits.
 func fakeReviewer(state, payload string) int {
 	var args map[string]any
 	if err := json.Unmarshal([]byte(payload), &args); err != nil {
 		return 2
 	}
 	task, _ := args["task"].(string)
-	if err := os.WriteFile(filepath.Join(state, "report_path"), []byte(reportPath.FindString(task)), 0o644); err != nil {
+	path := ""
+	if i := strings.Index(task, "Write your report to "); i >= 0 {
+		rest := task[i+len("Write your report to "):]
+		if end := strings.Index(rest, ": first a header"); end >= 0 {
+			path = rest[:end]
+		}
+	}
+	if path == "" {
+		return 1
+	}
+	if err := os.WriteFile(filepath.Join(state, "report_path"), []byte(path), 0o644); err != nil {
 		return 1
 	}
 	if exists(filepath.Join(state, "move_head")) {
@@ -30,21 +38,121 @@ func fakeReviewer(state, payload string) int {
 			return 1
 		}
 	}
-	if !exists(filepath.Join(state, "review_late")) {
-		writeReport(state)
+	if exists(filepath.Join(state, "review_hold")) {
+		time.Sleep(2 * time.Second)
+	}
+	var launch string
+	switch {
+	case exists(filepath.Join(state, "review_header_staged")):
+		launch = "---\nblocker: 1\n"
+	case exists(filepath.Join(state, "review_header_then_body")):
+		launch = "---\nblocker: 1\nmajor: 0\nminor: 0\n---\n"
+	case exists(filepath.Join(state, "review_partial")) && !exists(filepath.Join(state, "review_partial_late")):
+		launch = "partial\n"
+	}
+	if launch != "" {
+		if err := os.WriteFile(path, []byte(launch), 0o644); err != nil {
+			return 1
+		}
 	}
 	printJSON(map[string]any{"space": args["space"], "tab": "tb-review", "terminal": "t10"})
 	return 0
 }
 
-// writeReport is the fake reviewer finishing: review.md lands where the report goes.
-func writeReport(state string) {
-	path, err := os.ReadFile(filepath.Join(state, "report_path"))
-	if err != nil || len(path) == 0 || exists(string(path)) {
-		return
+// writeReport advances the fake reviewer by one wait and publishes the next
+// staged report content. Each wait increments the counter exactly once.
+func writeReport(state string) int {
+	if exists(filepath.Join(state, "review_never")) || (exists(filepath.Join(state, "wait_exit")) && !exists(filepath.Join(state, "wait_exit_report")) && !exists(filepath.Join(state, "review_header_staged"))) {
+		return 0
 	}
-	if report, err := os.ReadFile(filepath.Join(state, "review.md")); err == nil {
-		_ = os.WriteFile(string(path), report, 0o644)
+	path, err := os.ReadFile(filepath.Join(state, "report_path"))
+	if err != nil || len(path) == 0 {
+		return 0
+	}
+	count := 0
+	if data, err := os.ReadFile(filepath.Join(state, "wait_count")); err == nil {
+		fmt.Sscanf(string(data), "%d", &count)
+	}
+	count++
+	if err := os.WriteFile(filepath.Join(state, "wait_count"), []byte(fmt.Sprint(count)), 0o644); err != nil {
+		return 1
+	}
+	write := func(text string) int {
+		if err := os.WriteFile(string(path), []byte(text), 0o644); err != nil {
+			return 1
+		}
+		return 0
+	}
+	complete := func() int {
+		report, err := os.ReadFile(filepath.Join(state, "review.md"))
+		if err != nil {
+			return 0
+		}
+		if code := write(string(report)); code != 0 {
+			return code
+		}
+		// A scripted working reviewer finishes when its report lands.
+		if listed, _ := fact(state, "ls.json").(map[string]any); listed != nil {
+			if all, _ := listed["terminals"].([]any); all != nil {
+				for _, item := range all {
+					if terminal, _ := item.(map[string]any); terminal["address"] == "t10" {
+						if status, _ := terminal["status"].(map[string]any); status != nil && status["state"] == "working" {
+							turn, _ := terminal["turn"].(float64)
+							terminal["status"] = map[string]any{"state": "done"}
+							terminal["turn"] = turn + 1
+							data, _ := json.Marshal(map[string]any{"terminals": all})
+							if err := os.WriteFile(filepath.Join(state, "ls.json"), data, 0o644); err != nil {
+								return 1
+							}
+						}
+					}
+				}
+			}
+		}
+		return 0
+	}
+	hasBody := func() bool {
+		data, err := os.ReadFile(string(path))
+		return err == nil && strings.Contains(string(data), "Findings.")
+	}
+	switch {
+	case exists(filepath.Join(state, "review_partial_late")):
+		if count < 4 {
+			return 0
+		}
+		if count == 4 {
+			return write("partial\n")
+		}
+		return complete()
+	case exists(filepath.Join(state, "review_partial_working")):
+		if count < 5 || hasBody() {
+			return 0
+		}
+		return complete()
+	case exists(filepath.Join(state, "review_header_staged")):
+		if count == 1 {
+			return write("---\nblocker: 1\nmajor: 0\nminor: 0\n---\n")
+		}
+		if hasBody() {
+			return 0
+		}
+		return complete()
+	case exists(filepath.Join(state, "review_partial")):
+		return complete()
+	case exists(filepath.Join(state, "review_header_then_body")):
+		threshold := 2
+		if exists(filepath.Join(state, "review_header_slow")) {
+			threshold = 4
+		}
+		if count < threshold || hasBody() {
+			return 0
+		}
+		return complete()
+	default:
+		if exists(string(path)) {
+			return 0
+		}
+		return complete()
 	}
 }
 
@@ -221,7 +329,11 @@ func TestReview(t *testing.T) {
 		id, _ := f.working("Search box")
 		f.report(0, 0, 0)
 		f.fact("move_head", true)
-		wantIn(t, f.refused("review", id), "during round 1; no round recorded")
+		stderr := f.refused("review", id)
+		wantIn(t, stderr, "during round 1; no round recorded")
+		if strings.Contains(stderr, "shp reviewed") {
+			t.Errorf("moved HEAD offered a manual import: %s", stderr)
+		}
 		if _, ok := f.header(id)["review"]; ok {
 			t.Error("a round was recorded")
 		}
@@ -260,6 +372,626 @@ func TestReview(t *testing.T) {
 		wantIn(t, f.refused("review", id), "ended without writing")
 	})
 
+	t.Run("a reviewer back at a bare shell or settled without a report fails", func(t *testing.T) {
+		for _, get := range []map[string]any{
+			{"state": "live", "pid": 1, "foreground": map[string]any{"pid": 1, "name": "bash"}, "first_message": map[string]any{"sent": true}},
+			{"state": "live", "status": map[string]any{"state": "done"}, "turn": 1, "first_message": map[string]any{"sent": true}},
+		} {
+			f := newFixture(t)
+			f.makeSpace("work")
+			id, _ := f.working("Search box")
+			f.report(0, 0, 0)
+			f.fact("review_never", true)
+			f.fact("get.json", get)
+			wantIn(t, f.refused("review", id), "without writing")
+		}
+	})
+
+	t.Run("a report written incrementally is not raced into a parse error", func(t *testing.T) {
+		f := newFixture(t)
+		f.makeSpace("work")
+		id, _ := f.working("Search box")
+		f.report(0, 0, 0)
+		f.fact("review_partial", true)
+		f.ok("review", id)
+		wantField(t, f.header(id), "review", 1)
+	})
+
+	t.Run("space.new and tab.new do not take focus", func(t *testing.T) {
+		f := newFixture(t)
+		f.makeSpace("work")
+		id, _ := f.working("Search box")
+		f.report(0, 0, 0)
+		f.ok("review", id)
+		seen := 0
+		for _, call := range f.calls("app.log") {
+			if len(call) == 3 && (call[1] == "space.new" || call[1] == "tab.new") {
+				seen++
+				if !strings.Contains(call[2], `"focus":false`) {
+					t.Errorf("%s without focus:false: %s", call[1], call[2])
+				}
+			}
+		}
+		if seen == 0 {
+			t.Fatal("no space.new/tab.new calls")
+		}
+	})
+
+	t.Run("a concurrent review is refused", func(t *testing.T) {
+		f := newFixture(t)
+		f.makeSpace("work")
+		id, _ := f.working("Search box")
+		f.report(0, 0, 0)
+		f.fact("review_hold", true)
+		first := f.startBackground("review", id)
+		deadline := time.Now().Add(5 * time.Second)
+		for !exists(filepath.Join(f.state, "report_path")) && time.Now().Before(deadline) {
+			time.Sleep(50 * time.Millisecond)
+		}
+		if !exists(filepath.Join(f.state, "report_path")) {
+			t.Fatal("first review never opened a reviewer")
+		}
+		wantIn(t, f.refused("review", id), "already running")
+		f.waitBackground(first)
+		wantField(t, f.header(id), "review", 1)
+	})
+
+	t.Run("a failed deliver kills the reviewer", func(t *testing.T) {
+		f := newFixture(t)
+		f.makeSpace("work")
+		id, _ := f.working("Search box")
+		f.report(0, 0, 0)
+		f.fact("send_fails", true)
+		f.fact("get.json", map[string]any{"state": "live", "first_message": map[string]any{"sent": false}})
+		_ = f.refused("review", id)
+		if !hasCall(f.calls("hc.log"), "kill", "t10") {
+			t.Errorf("reviewer not killed: %v", f.calls("hc.log"))
+		}
+	})
+
+	t.Run("a closed workspace does not break review", func(t *testing.T) {
+		f := newFixture(t)
+		f.makeSpace("work")
+		id, _ := f.working("Search box")
+		f.report(0, 0, 0)
+		f.fact("spaces.json", map[string]any{"spaces": []any{map[string]any{"id": "sp-remote", "folder": f.root, "machine": "machine-a"}}})
+		f.ok("review", id)
+		for _, call := range f.calls("app.log") {
+			if len(call) == 3 && call[1] == "tab.new" && strings.Contains(call[2], `"name":"Review"`) {
+				var payload map[string]any
+				_ = json.Unmarshal([]byte(call[2]), &payload)
+				wantField(t, payload, "space", "sp-repo")
+			}
+		}
+	})
+
+	t.Run("the Terminal tab is labelled and killed on done", func(t *testing.T) {
+		f := newFixture(t)
+		f.makeSpace("work")
+		id, _ := f.working("Search box")
+		if !hasCall(f.calls("hc.log"), "label", "t-Terminal", "herdr.task="+id) {
+			t.Fatalf("Terminal not labelled: %v", f.calls("hc.log"))
+		}
+		f.fact("ls.json", map[string]any{"terminals": []any{map[string]any{
+			"address": "t-Terminal", "state": "live",
+			"labels": map[string]any{"herdr.task": id},
+		}}})
+		f.ok("done", id)
+		if !hasCall(f.calls("hc.log"), "kill", "t-Terminal") {
+			t.Errorf("Terminal not killed: %v", f.calls("hc.log"))
+		}
+	})
+
+	t.Run("a worker back at a bare shell right after launch is released", func(t *testing.T) {
+		f := newFixture(t)
+		f.makeSpace("work")
+		id := f.addTask("Search box")
+		f.fact("get.json", map[string]any{"state": "live", "pid": 1, "foreground": map[string]any{"pid": 1, "name": "bash"}, "first_message": map[string]any{"sent": true}})
+		wantIn(t, f.refused("start", id), "exited right after launch")
+		wantField(t, f.header(id), "status", "todo")
+		killed := f.order("hc", "kill", "t9")
+		closed := f.order("herdr-app", "do", "space.close", `{"confirmed":true,"id":"sp-test"}`)
+		if killed < 0 || closed < killed {
+			t.Errorf("kill at %d, close at %d: %v", killed, closed, f.calls("all.log"))
+		}
+	})
+
+	t.Run("startup idle before the first turn is not a finished reviewer", func(t *testing.T) {
+		f := newFixture(t)
+		f.makeSpace("work")
+		id, _ := f.working("Search box")
+		f.report(0, 0, 0)
+		f.fact("review_never", true)
+		f.fact("ls.json", map[string]any{"terminals": []any{map[string]any{
+			"address": "t10", "state": "live", "status": map[string]any{"state": "idle"}, "turn": 0,
+			"first_message": map[string]any{"sent": true},
+		}}})
+		first := f.startBackground("review", id)
+		deadline := time.Now().Add(5 * time.Second)
+		for !exists(filepath.Join(f.state, "report_path")) && time.Now().Before(deadline) {
+			time.Sleep(50 * time.Millisecond)
+		}
+		if !exists(filepath.Join(f.state, "report_path")) {
+			t.Fatal("first review never opened a reviewer")
+		}
+		wantIn(t, f.refused("review", id), "already running") // first still waiting on idle, not refused
+		if err := os.Remove(filepath.Join(f.state, "review_never")); err != nil {
+			t.Fatal(err)
+		}
+		deadline = time.Now().Add(15 * time.Second)
+		for fmt.Sprint(f.header(id)["review"]) != "1" && time.Now().Before(deadline) {
+			time.Sleep(100 * time.Millisecond)
+		}
+		if fmt.Sprint(f.header(id)["review"]) != "1" {
+			_ = first.cmd.Process.Kill()
+			got := f.waitBackground(first)
+			t.Fatalf("first review did not record a round: %s %s", got.stdout, got.stderr)
+		}
+		got := f.waitBackground(first)
+		if got.code != 0 {
+			t.Fatalf("first review exited %d: %s", got.code, got.stderr)
+		}
+	})
+
+	t.Run("a partial report after several wait cycles still waits", func(t *testing.T) {
+		f := newFixture(t)
+		f.makeSpace("work")
+		id, _ := f.working("Search box")
+		f.report(0, 0, 0)
+		f.fact("review_partial", true)
+		f.fact("review_partial_late", true)
+		f.ok("review", id)
+		wantField(t, f.header(id), "review", 1)
+		kept, err := os.ReadFile(filepath.Join(f.store, "spaces", "work", id+".review-1.md"))
+		if err != nil {
+			t.Fatal(err)
+		}
+		wantIn(t, string(kept), "Findings.")
+	})
+
+	t.Run("an exit from hc wait ends the reviewer even if a program replaces it", func(t *testing.T) {
+		f := newFixture(t)
+		f.makeSpace("work")
+		id, _ := f.working("Search box")
+		f.report(0, 0, 0)
+		f.fact("wait_exit", true)
+		f.fact("get.json", map[string]any{"state": "live", "status": map[string]any{"state": "working"}, "first_message": map[string]any{"sent": true}})
+		wantIn(t, f.refused("review", id), "ended without writing")
+	})
+
+	t.Run("a working reviewer with a slow body is not cut off by the stable fallback", func(t *testing.T) {
+		f := newFixture(t)
+		f.makeSpace("work")
+		id, _ := f.working("Search box")
+		f.report(1, 0, 0)
+		f.fact("review_header_then_body", true)
+		f.fact("review_header_slow", true)
+		f.fact("ls.json", map[string]any{"terminals": []any{map[string]any{
+			"address": "t10", "state": "live", "status": map[string]any{"state": "working"},
+			"first_message": map[string]any{"sent": true},
+		}}})
+		f.ok("review", id)
+		kept, err := os.ReadFile(filepath.Join(f.store, "spaces", "work", id+".review-1.md"))
+		if err != nil {
+			t.Fatal(err)
+		}
+		wantIn(t, string(kept), "Findings.")
+		wantField(t, f.header(id), "blocking", 1)
+	})
+
+	t.Run("a statusless reviewer with a stable complete report finishes", func(t *testing.T) {
+		f := newFixture(t)
+		f.makeSpace("work")
+		id, _ := f.working("Search box")
+		f.report(1, 0, 0)
+		f.fact("review_header_then_body", true)
+		f.fact("review_header_slow", true)
+		f.fact("get.json", map[string]any{"state": "live", "first_message": map[string]any{"sent": true}})
+		f.ok("review", id)
+		waits := 0
+		for _, call := range f.calls("hc.log") {
+			if len(call) >= 4 && call[0] == "wait" {
+				waits++
+				if call[2] != "--timeout" || call[3] != "5" {
+					t.Errorf("report-present waits should be short: %v", call)
+				}
+			}
+		}
+		if waits == 0 {
+			t.Fatal("no waits recorded")
+		}
+		kept, err := os.ReadFile(filepath.Join(f.store, "spaces", "work", id+".review-1.md"))
+		if err != nil {
+			t.Fatal(err)
+		}
+		wantIn(t, string(kept), "Findings.")
+	})
+
+	t.Run("a moved HEAD with a malformed report gets no import advice", func(t *testing.T) {
+		f := newFixture(t)
+		f.makeSpace("work")
+		id, _ := f.working("Search box")
+		if err := os.WriteFile(filepath.Join(f.state, "review.md"), []byte("Looks fine.\n"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		f.fact("move_head", true)
+		stderr := f.refused("review", id)
+		wantIn(t, stderr, "no header of blocker, major and minor counts")
+		if strings.Contains(stderr, "shp reviewed") {
+			t.Errorf("moved HEAD offered a manual import: %s", stderr)
+		}
+	})
+
+	t.Run("an exit with a report survives the terminal disappearing", func(t *testing.T) {
+		f := newFixture(t)
+		f.makeSpace("work")
+		id, _ := f.working("Search box")
+		f.report(0, 0, 0)
+		f.fact("review_late", true)
+		f.fact("wait_exit_report", true)
+		f.fact("get_fails_after_wait", true)
+		f.fact("get.json", map[string]any{"state": "live", "status": map[string]any{"state": "working"}, "first_message": map[string]any{"sent": true}})
+		f.ok("review", id)
+		wantField(t, f.header(id), "review", 1)
+	})
+
+	t.Run("a report written on an exit wait is recorded, not lost to a replacement", func(t *testing.T) {
+		f := newFixture(t)
+		f.makeSpace("work")
+		id, _ := f.working("Search box")
+		f.report(0, 0, 0)
+		f.fact("review_late", true)
+		f.fact("wait_exit_report", true)
+		f.fact("get.json", map[string]any{"state": "live", "status": map[string]any{"state": "working"}, "first_message": map[string]any{"sent": true}})
+		f.ok("review", id)
+		wantField(t, f.header(id), "review", 1)
+	})
+
+	t.Run("reviewed under a waiting review is refused", func(t *testing.T) {
+		f := newFixture(t)
+		f.makeSpace("work")
+		id, _ := f.working("Search box")
+		f.report(0, 0, 0)
+		f.fact("review_hold", true)
+		first := f.startBackground("review", id)
+		deadline := time.Now().Add(5 * time.Second)
+		for !exists(filepath.Join(f.state, "report_path")) && time.Now().Before(deadline) {
+			time.Sleep(50 * time.Millisecond)
+		}
+		if !exists(filepath.Join(f.state, "report_path")) {
+			t.Fatal("first review never opened a reviewer")
+		}
+		report := filepath.Join(f.root, "manual.md")
+		if err := os.WriteFile(report, []byte("---\nblocker: 0\nmajor: 0\nminor: 0\n---\nManual.\n"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		wantIn(t, f.refused("reviewed", id, "--report", report), "already running")
+		f.waitBackground(first)
+		wantField(t, f.header(id), "review", 1)
+	})
+
+	t.Run("a crash right after the header does not consume a round", func(t *testing.T) {
+		f := newFixture(t)
+		f.makeSpace("work")
+		id, _ := f.working("Search box")
+		f.report(1, 0, 0)
+		f.fact("review_header_then_body", true)
+		f.fact("get.json", map[string]any{"state": "live", "pid": 1, "foreground": map[string]any{"pid": 1, "name": "bash"}, "first_message": map[string]any{"sent": true}})
+		wantIn(t, f.refused("review", id), "counts but no findings")
+		if _, ok := f.header(id)["review"]; ok {
+			t.Error("a round was recorded")
+		}
+	})
+
+	t.Run("a definitive status result from the wait ends the reviewer", func(t *testing.T) {
+		f := newFixture(t)
+		f.makeSpace("work")
+		id, _ := f.working("Search box")
+		f.report(0, 0, 0)
+		f.fact("review_late", true)
+		f.fact("wait_status_done", true)
+		f.fact("get_fails_after_wait", true)
+		f.fact("get_unavailable", true)
+		f.fact("get.json", map[string]any{"state": "live", "status": map[string]any{"state": "idle"}, "turn": 0, "first_message": map[string]any{"sent": true}})
+		f.ok("review", id)
+		wantField(t, f.header(id), "review", 1)
+	})
+
+	t.Run("a header advancing over several waits is not cut off", func(t *testing.T) {
+		f := newFixture(t)
+		f.makeSpace("work")
+		id, _ := f.working("Search box")
+		f.report(1, 0, 0)
+		f.fact("review_header_staged", true)
+		f.fact("ls.json", map[string]any{"terminals": []any{map[string]any{
+			"address": "t10", "state": "live", "status": map[string]any{"state": "working"},
+			"first_message": map[string]any{"sent": true},
+		}}})
+		f.ok("review", id)
+		kept, err := os.ReadFile(filepath.Join(f.store, "spaces", "work", id+".review-1.md"))
+		if err != nil {
+			t.Fatal(err)
+		}
+		wantIn(t, string(kept), "Findings.")
+	})
+
+	t.Run("idle at the delivery turn does not end the review", func(t *testing.T) {
+		f := newFixture(t)
+		f.makeSpace("work")
+		id, _ := f.working("Search box")
+		f.report(0, 0, 0)
+		f.fact("review_never", true)
+		f.fact("ls.json", map[string]any{"terminals": []any{map[string]any{
+			"address": "t10", "state": "live", "status": map[string]any{"state": "idle"}, "turn": 1,
+			"first_message": map[string]any{"sent": true, "turn": 1},
+		}}})
+		first := f.startBackground("review", id)
+		deadline := time.Now().Add(5 * time.Second)
+		for !exists(filepath.Join(f.state, "report_path")) && time.Now().Before(deadline) {
+			time.Sleep(50 * time.Millisecond)
+		}
+		if !exists(filepath.Join(f.state, "report_path")) {
+			t.Fatal("first review never opened a reviewer")
+		}
+		// Hold the known delivery turn through three waits: no streak may end it.
+		deadline = time.Now().Add(30 * time.Second)
+		for time.Now().Before(deadline) {
+			waits := 0
+			for _, call := range f.calls("hc.log") {
+				if len(call) > 0 && call[0] == "wait" {
+					waits++
+				}
+			}
+			if waits >= 3 {
+				break
+			}
+			time.Sleep(50 * time.Millisecond)
+		}
+		_ = os.Remove(filepath.Join(f.state, "review_never"))
+		deadline = time.Now().Add(30 * time.Second)
+		for fmt.Sprint(f.header(id)["review"]) != "1" && time.Now().Before(deadline) {
+			time.Sleep(100 * time.Millisecond)
+		}
+		if fmt.Sprint(f.header(id)["review"]) != "1" {
+			_ = first.cmd.Process.Kill()
+			got := f.waitBackground(first)
+			t.Fatalf("review did not record a round: %s %s", got.stdout, got.stderr)
+		}
+		got := f.waitBackground(first)
+		if got.code != 0 {
+			t.Fatalf("review exited %d: %s", got.code, got.stderr)
+		}
+	})
+
+	t.Run("an unchanged partial header is not cut off while working", func(t *testing.T) {
+		f := newFixture(t)
+		f.makeSpace("work")
+		id, _ := f.working("Search box")
+		f.report(0, 0, 0)
+		f.fact("review_partial", true)
+		f.fact("review_partial_working", true)
+		f.fact("ls.json", map[string]any{"terminals": []any{map[string]any{
+			"address": "t10", "state": "live", "status": map[string]any{"state": "working"},
+			"first_message": map[string]any{"sent": true},
+		}}})
+		f.ok("review", id)
+		wantField(t, f.header(id), "review", 1)
+	})
+
+	t.Run("a final snapshot that lost its body does not record the earlier draft", func(t *testing.T) {
+		f := newFixture(t)
+		f.makeSpace("work")
+		id, _ := f.working("Search box")
+		f.report(1, 0, 0)
+		f.fact("review_header_staged", true)
+		f.fact("wait_exit", true)
+		f.fact("ls.json", map[string]any{"terminals": []any{map[string]any{
+			"address": "t10", "state": "live", "status": map[string]any{"state": "working"},
+			"first_message": map[string]any{"sent": true},
+		}}})
+		wantIn(t, f.refused("review", id), "counts but no findings")
+		if _, ok := f.header(id)["review"]; ok {
+			t.Error("a round was recorded")
+		}
+	})
+
+	t.Run("an already-finished reviewer with no delivery turn is refused, not waited on", func(t *testing.T) {
+		f := newFixture(t)
+		f.makeSpace("work")
+		id, _ := f.working("Search box")
+		f.report(0, 0, 0)
+		f.fact("review_never", true)
+		f.fact("get.json", map[string]any{"state": "live", "status": map[string]any{"state": "idle"}, "turn": 1, "first_message": map[string]any{"sent": true}})
+		wantIn(t, f.refused("review", id), "without writing")
+	})
+
+	t.Run("a complete report survives the terminal vanishing after a wait", func(t *testing.T) {
+		f := newFixture(t)
+		f.makeSpace("work")
+		id, _ := f.working("Search box")
+		f.report(0, 0, 0)
+		f.fact("review_late", true)
+		f.fact("get_fails_after_wait", true)
+		f.fact("get.json", map[string]any{"state": "live", "status": map[string]any{"state": "working"}, "first_message": map[string]any{"sent": true}})
+		f.ok("review", id)
+		wantField(t, f.header(id), "review", 1)
+	})
+
+	t.Run("an unchanged startup done through the first wait does not end the review", func(t *testing.T) {
+		f := newFixture(t)
+		f.makeSpace("work")
+		id, _ := f.working("Search box")
+		f.report(0, 0, 0)
+		f.fact("review_never", true)
+		f.fact("ls.json", map[string]any{"terminals": []any{map[string]any{
+			"address": "t10", "state": "live", "status": map[string]any{"state": "done"}, "turn": 1,
+			"first_message": map[string]any{"sent": true, "turn": 1},
+		}}})
+		first := f.startBackground("review", id)
+		deadline := time.Now().Add(10 * time.Second)
+		for time.Now().Before(deadline) {
+			for _, call := range f.calls("hc.log") {
+				if len(call) > 0 && call[0] == "wait" {
+					goto switched
+				}
+			}
+			time.Sleep(50 * time.Millisecond)
+		}
+		t.Fatal("no wait before the deadline")
+	switched:
+		f.fact("ls.json", map[string]any{"terminals": []any{map[string]any{
+			"address": "t10", "state": "live", "status": map[string]any{"state": "working"}, "turn": 1,
+			"first_message": map[string]any{"sent": true, "turn": 1},
+		}}})
+		_ = os.Remove(filepath.Join(f.state, "review_never"))
+		got := f.waitBackground(first)
+		if got.code != 0 {
+			t.Fatalf("review exited %d: %s", got.code, got.stderr)
+		}
+		wantField(t, f.header(id), "review", 1)
+	})
+
+	t.Run("a block at turn zero after delivery ends the review", func(t *testing.T) {
+		f := newFixture(t)
+		f.makeSpace("work")
+		id, _ := f.working("Search box")
+		f.report(0, 0, 0)
+		f.fact("review_never", true)
+		f.fact("ls.json", map[string]any{"terminals": []any{map[string]any{
+			"address": "t10", "state": "live", "status": map[string]any{"state": "idle"}, "turn": 0,
+			"first_message": map[string]any{"sent": true},
+		}}})
+		first := f.startBackground("review", id)
+		deadline := time.Now().Add(10 * time.Second)
+		for time.Now().Before(deadline) {
+			for _, call := range f.calls("hc.log") {
+				if len(call) > 0 && call[0] == "wait" {
+					goto blocked
+				}
+			}
+			time.Sleep(50 * time.Millisecond)
+		}
+		t.Fatal("no wait before the deadline")
+	blocked:
+		f.fact("ls.json", map[string]any{"terminals": []any{map[string]any{
+			"address": "t10", "state": "live", "status": map[string]any{"state": "blocked"}, "turn": 0,
+			"first_message": map[string]any{"sent": true},
+		}}})
+		got := f.waitBackground(first)
+		if got.code == 0 {
+			t.Fatalf("review succeeded unexpectedly: %s", got.stdout)
+		}
+		wantIn(t, got.stderr, "ended without writing")
+	})
+
+	t.Run("an unavailable follow-up get does not record a draft", func(t *testing.T) {
+		f := newFixture(t)
+		f.makeSpace("work")
+		id, _ := f.working("Search box")
+		f.report(0, 0, 0)
+		f.fact("review_late", true)
+		f.fact("get_fails_after_wait", true)
+		f.fact("get_unavailable", true)
+		f.fact("get.json", map[string]any{"state": "live", "status": map[string]any{"state": "working"}, "first_message": map[string]any{"sent": true}})
+		wantIn(t, f.refused("review", id), "unavailable")
+		if _, ok := f.header(id)["review"]; ok {
+			t.Error("a round was recorded")
+		}
+	})
+
+	t.Run("idle past an unreported delivery turn ends a reportless review", func(t *testing.T) {
+		f := newFixture(t)
+		f.makeSpace("work")
+		id, _ := f.working("Search box")
+		f.report(0, 0, 0)
+		f.fact("review_never", true)
+		f.fact("ls.json", map[string]any{"terminals": []any{map[string]any{
+			"address": "t10", "state": "live", "status": map[string]any{"state": "working"}, "turn": 0,
+			"first_message": map[string]any{"sent": true},
+		}}})
+		first := f.startBackground("review", id)
+		deadline := time.Now().Add(10 * time.Second)
+		for time.Now().Before(deadline) {
+			for _, call := range f.calls("hc.log") {
+				if len(call) > 0 && call[0] == "wait" {
+					goto finished
+				}
+			}
+			time.Sleep(50 * time.Millisecond)
+		}
+		t.Fatal("no wait before the deadline")
+	finished:
+		f.fact("ls.json", map[string]any{"terminals": []any{map[string]any{
+			"address": "t10", "state": "live", "status": map[string]any{"state": "idle"}, "turn": 1,
+			"first_message": map[string]any{"sent": true},
+		}}})
+		got := f.waitBackground(first)
+		if got.code == 0 {
+			t.Fatalf("review succeeded without a report: %s", got.stdout)
+		}
+		wantIn(t, got.stderr, "ended without writing")
+	})
+
+	t.Run("a retry uses its own report file, not a refused attempt's", func(t *testing.T) {
+		f := newFixture(t)
+		f.makeSpace("work")
+		id, _ := f.working("Search box")
+		f.report(1, 0, 0)
+		f.fact("review_never", true)
+		f.fact("get.json", map[string]any{"state": "live", "status": map[string]any{"state": "blocked"}, "turn": 1, "first_message": map[string]any{"sent": true}})
+		wantIn(t, f.refused("review", id), "without writing")
+		_ = os.Remove(filepath.Join(f.state, "review_never"))
+		firstPath, _ := os.ReadFile(filepath.Join(f.state, "report_path"))
+		_ = os.Remove(filepath.Join(f.state, "get.json"))
+		f.report(0, 0, 0)
+		f.ok("review", id)
+		secondPath, _ := os.ReadFile(filepath.Join(f.state, "report_path"))
+		if string(firstPath) == string(secondPath) {
+			t.Errorf("both attempts used %s", firstPath)
+		}
+		wantField(t, f.header(id), "blocking", 0)
+	})
+
+	t.Run("a failed label kills the reviewer", func(t *testing.T) {
+		f := newFixture(t)
+		f.makeSpace("work")
+		id, _ := f.working("Search box")
+		f.report(0, 0, 0)
+		f.fact("label_fails", true)
+		_ = f.refused("review", id)
+		if !hasCall(f.calls("hc.log"), "kill", "t10") {
+			t.Errorf("reviewer not killed: %v", f.calls("hc.log"))
+		}
+	})
+
+	t.Run("a bare-shell agent is refused without sending its prompt", func(t *testing.T) {
+		f := newFixture(t)
+		f.makeSpace("work")
+		id := f.addTask("Search box")
+		f.fact("get.json", map[string]any{"state": "live", "pid": 1, "foreground": map[string]any{"pid": 1, "name": "bash"}, "first_message": map[string]any{"sent": false}})
+		wantIn(t, f.refused("start", id), "first message was not sent")
+		for _, call := range f.calls("hc.log") {
+			if len(call) > 0 && call[0] == "send" {
+				t.Errorf("prompt sent into a bare shell: %v", call)
+			}
+		}
+	})
+
+	t.Run("a header before the findings is not recorded until the turn ends", func(t *testing.T) {
+		f := newFixture(t)
+		f.makeSpace("work")
+		id, _ := f.working("Search box")
+		f.report(1, 0, 0)
+		f.fact("review_header_then_body", true)
+		f.ok("review", id)
+		kept, err := os.ReadFile(filepath.Join(f.store, "spaces", "work", id+".review-1.md"))
+		if err != nil {
+			t.Fatal(err)
+		}
+		wantIn(t, string(kept), "Findings.")
+		wantField(t, f.header(id), "blocking", 1)
+	})
+
 	t.Run("a report without counts records no round until reviewed records it", func(t *testing.T) {
 		f := newFixture(t)
 		f.makeSpace("work")
@@ -271,11 +1003,14 @@ func TestReview(t *testing.T) {
 		if _, ok := f.header(id)["review"]; ok {
 			t.Error("a round was recorded")
 		}
-		report := filepath.Join(f.root, "report.md")
-		if err := os.WriteFile(report, []byte("---\nblocker: 0\nmajor: 0\nminor: 0\n---\nLooks fine.\n"), 0o644); err != nil {
+		kept, err := os.ReadFile(filepath.Join(f.state, "report_path"))
+		if err != nil {
 			t.Fatal(err)
 		}
-		f.ok("reviewed", id, "--report", report)
+		if err := os.WriteFile(string(kept), []byte("---\nblocker: 0\nmajor: 0\nminor: 0\n---\nLooks fine.\n"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		f.ok("reviewed", id, "--report", string(kept))
 		head := f.header(id)
 		wantField(t, head, "review", 1)
 		wantField(t, head, "reviewed_commit", f.head(worktree))
@@ -473,6 +1208,28 @@ func TestAccept(t *testing.T) {
 		f.ok("accept", id, "--yes")
 		if !hasCall(f.calls("hc.log"), "kill", "t9") {
 			t.Errorf("no kill: %v", f.calls("hc.log"))
+		}
+	})
+
+	t.Run("accept from the task's Terminal tab does not kill itself", func(t *testing.T) {
+		f := newFixture(t)
+		f.makeSpace("work")
+		id, worktree := f.readyTask("Search box")
+		f.fact("ls.json", map[string]any{"terminals": []any{
+			map[string]any{"address": "t9", "state": "live", "labels": map[string]any{"herdr.role": "worker", "herdr.task": id}},
+			map[string]any{"address": "t-Terminal", "state": "live", "labels": map[string]any{"herdr.task": id}},
+		}})
+		f.env = append(f.env, "HC_TERMINAL_ID=t-Terminal")
+		f.ok("accept", id, "--yes")
+		if !hasCall(f.calls("hc.log"), "kill", "t9") {
+			t.Errorf("worker not killed: %v", f.calls("hc.log"))
+		}
+		if hasCall(f.calls("hc.log"), "kill", "t-Terminal") {
+			t.Errorf("accept killed its own terminal: %v", f.calls("hc.log"))
+		}
+		wantField(t, f.header(id), "status", "done")
+		if exists(worktree) {
+			t.Error("cleanup stopped: the worktree was kept")
 		}
 	})
 }

@@ -203,11 +203,18 @@ func agentTabs() (tabs []agentTab, failed bool, err error) {
 	return tabs, failed, nil
 }
 
+// bareShell reports whether only the shell itself is in front, as after
+// the agent wrapped in bash -ic exits: a live terminal, no agent.
+func bareShell(reply map[string]any) bool {
+	front, _ := reply["foreground"].(map[string]any)
+	return front != nil && front["pid"] != nil && front["pid"] == reply["pid"]
+}
+
 // foreground is the program running in a terminal's shell, empty only when
 // the shell itself is in front.
 func foreground(reply map[string]any) string {
 	front, _ := reply["foreground"].(map[string]any)
-	if front != nil && front["pid"] == reply["pid"] {
+	if bareShell(reply) {
 		return ""
 	}
 	if program, _ := front["name"].(string); program != "" {

@@ -89,16 +89,38 @@ func fact(state, name string) any {
 func fakeHC(state string, args []string) int {
 	switch args[0] {
 	case "get":
+		if exists(filepath.Join(state, "get_fails_after_wait")) && exists(filepath.Join(state, "wait_done")) {
+			if exists(filepath.Join(state, "get_unavailable")) {
+				fmt.Fprintln(os.Stderr, `{"error": {"kind": "unavailable", "message": "core is down"}}`)
+			} else {
+				fmt.Fprintln(os.Stderr, `{"error": {"kind": "not_found", "message": "no such terminal"}}`)
+			}
+			return 1
+		}
 		reply := fact(state, "get.json")
 		if reply == nil {
 			reply = fakeTerminal(state, args[len(args)-1])
 		}
 		printJSON(reply)
+	case "label":
+		if exists(filepath.Join(state, "label_fails")) {
+			return 1
+		}
+		fmt.Println("{}")
 	case "read":
 		fmt.Println("screen")
 	case "wait":
-		writeReport(state)
-		printJSON(map[string]any{"ended": false, "reason": "timeout", "turn": 0, "children": []any{}})
+		_ = os.WriteFile(filepath.Join(state, "wait_done"), nil, 0o644)
+		if code := writeReport(state); code != 0 {
+			return code
+		}
+		if exists(filepath.Join(state, "wait_status_done")) {
+			printJSON(map[string]any{"ended": true, "reason": "status", "status": "done", "turn": 1, "children": []any{}})
+		} else if exists(filepath.Join(state, "wait_exit")) || exists(filepath.Join(state, "wait_exit_report")) {
+			printJSON(map[string]any{"ended": true, "reason": "exit", "turn": 1, "children": []any{}})
+		} else {
+			printJSON(map[string]any{"ended": false, "reason": "timeout", "turn": 0, "children": []any{}})
+		}
 	case "ls":
 		wanted := map[string]string{}
 		for i, arg := range args {
@@ -154,6 +176,22 @@ func fakeTerminal(state, address string) map[string]any {
 		reply["foreground"] = map[string]any{"pid": 2, "name": "claude"}
 		reply["status"] = map[string]any{"app": "claude-code"}
 	}
+	// Unless a fixture scripts a status, a completed default report means done.
+	explicit := false
+	for _, item := range all {
+		if terminal, _ := item.(map[string]any); terminal["address"] == address {
+			_, explicit = terminal["status"]
+		}
+	}
+	if !explicit {
+		if path, err := os.ReadFile(filepath.Join(state, "report_path")); err == nil && len(path) > 0 {
+			if data, err := os.ReadFile(string(path)); err == nil && strings.Contains(string(data), "Findings.") {
+				turn, _ := reply["turn"].(float64)
+				reply["status"] = map[string]any{"state": "done"}
+				reply["turn"] = turn + 1
+			}
+		}
+	}
 	return reply
 }
 
@@ -175,7 +213,7 @@ func fakeApp(state string, args []string) int {
 	if args[0] == "ls" {
 		listed := fact(state, "spaces.json")
 		if listed == nil {
-			listed = map[string]any{"spaces": []any{}}
+			listed = map[string]any{"spaces": []any{map[string]any{"id": "sp-test"}}}
 		}
 		printJSON(listed)
 		return 0
@@ -192,6 +230,17 @@ func fakeApp(state string, args []string) int {
 	case args[1] == "tab.new" && exists(filepath.Join(state, "tabs_fail")):
 		fmt.Println(`{"error": "no such space"}`)
 		return 1
+	case args[1] == "tab.new" && (strings.Contains(args[2], `"name":"Terminal"`) || strings.Contains(args[2], `"name":"Files"`) || strings.Contains(args[2], `"name":"Changes"`) || strings.Contains(args[2], `"name":"PR"`)):
+		var named struct {
+			Name string
+			Mod  string
+		}
+		_ = json.Unmarshal([]byte(args[2]), &named)
+		if named.Mod != "" { // a mod tab has no terminal of its own
+			fmt.Printf("{\"space\": \"sp-test\", \"tab\": \"tb-%s\"}\n", named.Name)
+		} else {
+			fmt.Printf("{\"space\": \"sp-test\", \"tab\": \"tb-%s\", \"terminal\": \"t-%s\"}\n", named.Name, named.Name)
+		}
 	case args[1] == "space.new" && strings.Contains(args[2], `"argv"`):
 		if exists(filepath.Join(state, "app_slow")) {
 			time.Sleep(2 * time.Second)
@@ -258,7 +307,7 @@ func newFixture(t *testing.T) *fixture {
 	}
 	f.store = filepath.Join(f.home, ".herdr", "simple")
 	for _, entry := range os.Environ() {
-		if strings.HasPrefix(entry, "GIT_") {
+		if strings.HasPrefix(entry, "GIT_") || strings.HasPrefix(entry, "HC_TERMINAL_ID=") {
 			continue
 		}
 		f.env = append(f.env, entry)
@@ -477,6 +526,39 @@ func TestSpaceStart(t *testing.T) {
 		}
 		if !hasCall(f.calls("hc.log"), "label", "t20", "herdr.role=coordinator") {
 			t.Errorf("the Assistant was not labelled: %v", f.calls("hc.log"))
+		}
+	})
+
+	t.Run("Assistant tab does not take focus; failed label or deliver kills it", func(t *testing.T) {
+		f := newFixture(t)
+		f.makeSpace("work")
+		f.ok("space", "start", "work")
+		for _, call := range f.calls("app.log") {
+			if len(call) == 3 && call[1] == "tab.new" && strings.Contains(call[2], `"name":"Assistant"`) && !strings.Contains(call[2], `"focus":false`) {
+				t.Errorf("Assistant tab without focus:false: %s", call[2])
+			}
+		}
+		f2 := newFixture(t)
+		f2.makeSpace("work")
+		f2.fact("label_fails", true)
+		_ = f2.refused("space", "start", "work")
+		if !hasCall(f2.calls("hc.log"), "kill", "t20") {
+			t.Errorf("Assistant not killed after label failure: %v", f2.calls("hc.log"))
+		}
+		f3 := newFixture(t)
+		f3.makeSpace("work")
+		f3.fact("send_fails", true)
+		f3.fact("get.json", map[string]any{"state": "live", "first_message": map[string]any{"sent": false}})
+		_ = f3.refused("space", "start", "work")
+		if !hasCall(f3.calls("hc.log"), "kill", "t20") {
+			t.Errorf("Assistant not killed after deliver failure: %v", f3.calls("hc.log"))
+		}
+		f4 := newFixture(t)
+		f4.makeSpace("work")
+		f4.fact("get.json", map[string]any{"state": "live", "pid": 1, "foreground": map[string]any{"pid": 1, "name": "bash"}, "first_message": map[string]any{"sent": true}})
+		wantIn(t, f4.refused("space", "start", "work"), "Assistant exited right after launch")
+		if !hasCall(f4.calls("hc.log"), "kill", "t20") {
+			t.Errorf("bare-shell Assistant not killed: %v", f4.calls("hc.log"))
 		}
 	})
 
@@ -1434,6 +1516,7 @@ func TestQueue(t *testing.T) {
 			t.Errorf("second tick started %q", got)
 		}
 		f.setStatus(first, "done")
+		f.fact("spaces.json", map[string]any{"spaces": []any{}})
 		if got := strings.TrimSpace(f.ok("tick")); got != second {
 			t.Errorf("third tick started %q, want %s", got, second)
 		}
