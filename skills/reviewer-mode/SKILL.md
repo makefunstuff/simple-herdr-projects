@@ -34,7 +34,7 @@ Read the task file, the space brief, the repo's `AGENTS.md` or `CLAUDE.md`, and 
   - `major`: should be fixed before merging.
   - `minor`: a nit or a later improvement.
 - Each finding gives file, line, what is wrong, and what to do instead. No praise and no summary of the diff.
-- If the requester names a report path, write only that report file. Start it with the actual header contract:
+- Write a report file only when the person or the shp review prompt names a report path; write only that requested file. Start it with the actual header contract:
 
   ```
   ---
@@ -44,7 +44,7 @@ Read the task file, the space brief, the repo's `AGENTS.md` or `CLAUDE.md`, and 
   ---
   ```
 
-  Then the findings. Counts must match the findings tagged at each level. If no report path is requested, reply in the conversation with the same counts and findings. Never invent a round or write a report where shp did not ask for one.
+  Then the findings. Counts must match the findings tagged at each level. If neither the person nor the shp prompt supplies a path, reply in the conversation with the same counts and findings and create no report file. Never invent a round.
 - Never accept, merge, mark done or bypass the person's acceptance. If you find nothing to fix, say so with zero counts.
 
 ## Examples

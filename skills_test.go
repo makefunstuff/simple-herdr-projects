@@ -226,8 +226,8 @@ func TestInstallSkills(t *testing.T) {
 		wants := map[string][]string{
 			"coordinator-mode": {"/coordinator-mode work", "Never write or edit code", "Only the person accepts", "shp say", "shp list --space", "folder-only", "pwd -P"},
 			"implementer-mode": {"/implementer-mode WORK-3", "Never self-review", "Never accept, merge", "shp status", "shp ask", "shp review", "shp ready", "Only the person accepts", "herdr.role=worker", "sole live terminal", "shp say", "PAUSED:", "STOPPED:"},
-			"reviewer-mode":    {"/reviewer-mode WORK-3", "blocker: <n>", "major: <n>", "minor: <n>", "Never edit files", "self-review", "/tmp/report.md", "git status --porcelain", "pinned", "named commit", "--commit"},
-			"shp-project-init": {"/shp-project-init", "--expect-folder", "--worker", "--reviewer", "--coordinator", "do not start any tasks", "global config", "folder-only", "worktree", "--model", "explicit path", "shp space --help"},
+			"reviewer-mode":    {"/reviewer-mode WORK-3", "blocker: <n>", "major: <n>", "minor: <n>", "Never edit files", "self-review", "/tmp/report.md", "git status --porcelain", "pinned", "named commit", "--commit", "person or the shp review prompt"},
+			"shp-project-init": {"/shp-project-init", "--expect-folder", "--worker", "--reviewer", "--coordinator", "do not start any tasks", "global config", "folder-only", "worktree", "--model", "explicit path", "shp space --help", "path-format=absolute", "common dir"},
 		}
 		for name, lists := range wants {
 			data, err := os.ReadFile(filepath.Join("skills", name, "SKILL.md"))
