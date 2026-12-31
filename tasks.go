@@ -933,8 +933,8 @@ func unwrapEnv(argv []string) ([]string, error) {
 // /proc/self/fd/0. A relative path is taken from folder, where the agent
 // runs, when it is known.
 func readsTerminal(word, folder string) bool {
-	if word == "-" {
-		return true
+	if word == "-" || slices.Contains(strings.Split(word, "/"), "..") {
+		return true // stdin, or a parent step only the filesystem can resolve
 	}
 	path := word
 	if !filepath.IsAbs(path) {
@@ -1301,7 +1301,12 @@ func sayCmd(raw []string) error {
 	if legacy {
 		legacyPrompt = launchedPrompt(reply, id)
 		if full := launchedArgv(reply, argv, legacyPrompt); full != nil {
-			argv = full // an adopted worker keeps only its program in the task
+			// An adopted worker keeps only its program in the task: what it
+			// really runs must be safe to type into too.
+			if err := typeSafe(full, expand(t.head.text("worktree"))); err != nil {
+				return refuse("%s: %v", id, err)
+			}
+			argv = full
 		}
 	}
 	expectedPID, _ := t.head.number("agent_pid")

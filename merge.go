@@ -457,6 +457,10 @@ func reopenDone(t task) error {
 	if err := needRepo(t.space, spaceHead); err != nil {
 		return err
 	}
+	// Its role or workflow must still launch before git or the task changes.
+	if _, err := prepareLaunch(t, spaceHead); err != nil {
+		return err
+	}
 	repo := expand(spaceHead.text("folder"))
 	branch := t.head.text("branch")
 	worktree := t.head.text("worktree")
@@ -486,7 +490,12 @@ func reopenDone(t task) error {
 	started, err := start(t.id, false)
 	if err != nil {
 		// A launch that fails leaves the task done, as it was.
-		_, _ = update(t.id, func(cur *task) error { return move(cur, "todo", "done") })
+		_, _ = update(t.id, func(cur *task) error {
+			for _, key := range []string{"branch", "worktree", "reviewed_commit"} {
+				cur.head.set(key, t.head.val(key))
+			}
+			return move(cur, "todo", "done")
+		})
 		return err
 	}
 	fmt.Println(taskLine(started.head))

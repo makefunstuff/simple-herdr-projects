@@ -131,6 +131,9 @@ func lockTaskFile(id, kind string, wait bool) (func(), error) {
 	return lockStoreFile("."+id+"."+kind+".lock", id, wait)
 }
 
+// busy is a lock another shp holds: the operation is under way elsewhere.
+type busy struct{ error }
+
 // lockStoreFile holds an exclusive lock on a file in the store until the
 // returned func runs; without wait, a held lock is refused for what.
 func lockStoreFile(name, what string, wait bool) (func(), error) {
@@ -149,7 +152,7 @@ func lockStoreFile(name, what string, wait bool) (func(), error) {
 	if err := syscall.Flock(int(file.Fd()), flags); err != nil {
 		file.Close()
 		if errors.Is(err, syscall.EWOULDBLOCK) {
-			return nil, refuse("%s has a launch, handoff or review operation in progress", what)
+			return nil, busy{refuse("%s has a launch, handoff or review operation in progress", what)}
 		}
 		return nil, wrap(path, err)
 	}

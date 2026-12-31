@@ -957,7 +957,7 @@ func tickCmd(raw []string) error {
 			}
 			// Another tick may hold this task's launch; report errors only
 			// for work still waiting or left in an unknown state.
-			if strings.Contains(err.Error(), "operation in progress") {
+			if errors.As(err, new(busy)) {
 				continue
 			}
 			if current, readErr := loadTask(t.id); readErr == nil &&

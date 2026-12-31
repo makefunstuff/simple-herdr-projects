@@ -3567,3 +3567,71 @@ func TestDoneDuringWorktreeCreationLaunchesNothing(t *testing.T) {
 	}
 	wantField(t, f.header(id), "status", "done")
 }
+
+func TestAdoptedInvocationMustBeTypeSafe(t *testing.T) {
+	f := newFixture(t)
+	f.makeSpace("work")
+	f.writeConfig("---\nworker: [\"python3\", \"agent.py\"]\n---\n")
+	id := f.addTask("Adopted inspect")
+	f.setStatus(id, "working")
+	f.worker(id)
+	f.ok("ask", id, "Which?")
+	prompt := "Work on " + id + " please."
+	invocation := []any{"python3", "-i", "agent.py", prompt}
+	f.fact("get.json", map[string]any{"state": "live", "pid": 1,
+		"argv":       append([]any{"/usr/bin/bash", "-ic", "x", "/usr/bin/bash"}, invocation...),
+		"foreground": map[string]any{"pid": 2, "name": "python3", "argv": invocation}})
+	wantIn(t, f.refused("say", id, "print(1)"), "script comes first")
+	if len(f.sent("t9")) != 0 || f.header(id)["status"] != "needs" {
+		t.Error("an answer was typed into an interactive python")
+	}
+}
+
+func TestParentStepsInScriptPathsAreRefused(t *testing.T) {
+	for _, script := range []string{"/var/run/../dev/stdin", "tools/../../dev/stdin"} {
+		f := newFixture(t)
+		f.makeSpace("work")
+		argv := []any{"python3", script}
+		id := f.addTask("Parent step", "--agent", `["python3","agent.py"]`)
+		f.ok("start", id)
+		f.worker(id)
+		f.ok("ask", id, "Which?")
+		f.setLaunchArgv(id, argv)
+		f.fact("get.json", map[string]any{"state": "live", "pid": 1, "foreground": map[string]any{"pid": 2, "name": "python3", "argv": argv}})
+		wantIn(t, f.refused("say", id, "print(1)"), "from the terminal")
+		if len(f.sent("t9")) != 0 || f.header(id)["status"] != "needs" {
+			t.Errorf("%s: an answer was typed", script)
+		}
+	}
+}
+
+func TestReopenWithAMissingRoleChangesNothing(t *testing.T) {
+	f := newFixture(t)
+	f.makeSpace("work")
+	f.writeStore("roles/solo.md", "Solo it.\n")
+	id := f.addTask("Gone role", "--role", "solo")
+	f.ok("start", id)
+	f.fact("ls.json", map[string]any{"terminals": []any{}})
+	f.setHeader(id, map[string]any{"reviewed_commit": "abc1234"})
+	f.ok("done", id)
+	if err := os.RemoveAll(f.worktree(id)); err != nil {
+		t.Fatal(err)
+	}
+	f.gitAt(f.repo, "worktree", "prune")
+	f.gitAt(f.repo, "branch", "-D", fmt.Sprint(f.header(id)["branch"]))
+	before := f.header(id)
+	worktrees := f.gitAt(f.repo, "worktree", "list")
+	if err := os.Remove(filepath.Join(f.store, "roles", "solo.md")); err != nil {
+		t.Fatal(err)
+	}
+	f.refused("reopen", id)
+	after := f.header(id)
+	for _, key := range []string{"status", "branch", "worktree", "reviewed_commit"} {
+		if fmt.Sprint(after[key]) != fmt.Sprint(before[key]) {
+			t.Errorf("%s changed: %v -> %v", key, before[key], after[key])
+		}
+	}
+	if got := f.gitAt(f.repo, "worktree", "list"); got != worktrees {
+		t.Errorf("worktrees changed:\n%s\n%s", worktrees, got)
+	}
+}
