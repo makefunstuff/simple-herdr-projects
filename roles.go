@@ -822,6 +822,7 @@ func openStepTab(t task, step string, argv []string, workspace, prompt string) (
 		"folder": expand(t.head.text("worktree")),
 		"argv":   argv,
 		"task":   prompt,
+		"focus":  false, // a new step never takes the person's focus
 	})
 	terminal, _ := reply["terminal"].(string)
 	if err != nil {

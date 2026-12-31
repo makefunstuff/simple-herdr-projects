@@ -330,7 +330,7 @@ func posixShell(name string) bool {
 // the shell itself is in front.
 func foreground(reply map[string]any) string {
 	front, _ := reply["foreground"].(map[string]any)
-	if front != nil && front["pid"] == reply["pid"] {
+	if bareShell(reply) {
 		return ""
 	}
 	if program, _ := front["name"].(string); program != "" {

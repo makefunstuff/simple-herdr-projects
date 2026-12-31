@@ -6,6 +6,7 @@ import (
 	"os"
 	"path/filepath"
 	"slices"
+	"strconv"
 	"strings"
 	"testing"
 )
@@ -137,7 +138,9 @@ func TestTaskTabs(t *testing.T) {
 		launch := f.launch()
 		wantField(t, launch, "folder", worktree)
 		wantField(t, launch, "tab", "Chat")
-		repo := f.order("herdr-app", "do", "space.new", fmt.Sprintf(`{"folder":%q,"name":"work"}`, f.repo))
+		repo := slices.IndexFunc(f.calls("all.log"), func(call []string) bool {
+			return len(call) == 4 && call[2] == "space.new" && strings.Contains(call[3], `"folder":`+strconv.Quote(f.repo)) && strings.Contains(call[3], `"name":"work"`)
+		})
 		launched := slices.IndexFunc(f.calls("all.log"), func(call []string) bool { return isLaunch(call[1:]) })
 		if repo < 0 || repo > launched {
 			t.Errorf("the repo's space at %d, the launch at %d: %v", repo, launched, f.calls("all.log"))
@@ -228,6 +231,7 @@ func TestRemoval(t *testing.T) {
 		f := newFixture(t)
 		f.makeSpace("work")
 		id, _ := f.working("Search box")
+		f.fact("spaces.json", map[string]any{"spaces": []any{}})
 		got := f.shp("", "done", id)
 		if got.code != 0 || got.stderr != "" {
 			t.Errorf("exit %d: %s", got.code, got.stderr)
@@ -342,6 +346,54 @@ func TestTickClosesDoneSpaces(t *testing.T) {
 		f.ok("tick")
 		if got := closedIDs(f); !slices.Equal(got, []string{"sp-imported"}) {
 			t.Errorf("closed %v", got)
+		}
+	})
+
+	t.Run("a later tick kills verified task terminals and closes a retained space", func(t *testing.T) {
+		f := newFixture(t)
+		f.makeSpace("work")
+		id, worktree := f.working("Search box")
+		f.setStatus(id, "done")
+		f.setWorkspace(id, "sp-live")
+		space := herdrSpaceAt("sp-live", worktree, "Terminal")
+		space["tabs"].([]any)[0].(map[string]any)["terminals"] = []any{
+			map[string]any{"terminal": "t9"}, map[string]any{"terminal": "t-Terminal"},
+		}
+		f.openSpaces(herdrSpaceAt("sp-repo", f.repo), space)
+		f.fact("ls.json", map[string]any{"terminals": []any{
+			map[string]any{"address": "t9", "state": "live", "pid": 1, "foreground": map[string]any{"pid": 1, "name": "bash"}, "labels": map[string]any{"herdr.task": id}},
+			map[string]any{"address": "t-Terminal", "state": "live", "pid": 1, "foreground": map[string]any{"pid": 1, "name": "bash"}, "labels": map[string]any{"herdr.task": id}},
+			map[string]any{"address": "t-other", "state": "live", "pid": 1, "foreground": map[string]any{"pid": 1, "name": "bash"}, "labels": map[string]any{"herdr.task": id}},
+		}})
+		f.ok("tick")
+		if !hasCall(f.calls("hc.log"), "kill", "t9") || !hasCall(f.calls("hc.log"), "kill", "t-Terminal") {
+			t.Errorf("task terminals not killed: %v", f.calls("hc.log"))
+		}
+		if hasCall(f.calls("hc.log"), "kill", "t-other") {
+			t.Errorf("killed a same-task terminal outside the space: %v", f.calls("hc.log"))
+		}
+		if got := closedIDs(f); len(got) != 0 {
+			t.Errorf("closed %v on the same tick as the kills", got)
+		}
+	})
+
+	t.Run("a tick defers while a shell in a retained space has a job running", func(t *testing.T) {
+		f := newFixture(t)
+		f.makeSpace("work")
+		id, worktree := f.working("Search box")
+		f.setStatus(id, "done")
+		f.setWorkspace(id, "sp-live")
+		space := herdrSpaceAt("sp-live", worktree, "Terminal")
+		space["tabs"].([]any)[0].(map[string]any)["terminals"] = []any{map[string]any{"terminal": "t-Terminal"}}
+		f.openSpaces(herdrSpaceAt("sp-repo", f.repo), space)
+		f.fact("ls.json", map[string]any{"terminals": []any{map[string]any{
+			"address": "t-Terminal", "state": "live", "pid": 1,
+			"foreground": map[string]any{"pid": 2, "name": "git"},
+			"labels":     map[string]any{"herdr.task": id},
+		}}})
+		f.ok("tick")
+		if hasCall(f.calls("hc.log"), "kill", "t-Terminal") || len(closedIDs(f)) != 0 {
+			t.Errorf("tick interrupted a busy shell: kills %v closes %v", f.calls("hc.log"), closedIDs(f))
 		}
 	})
 

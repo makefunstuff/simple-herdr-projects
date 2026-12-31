@@ -688,8 +688,18 @@ func foregroundPID(reply map[string]any) int {
 // quietExit is an agent that left, or never showed it got its first
 // message, with nothing reported against delivery: no failed or malformed
 // acknowledgement and no error reading the terminal. Only then may a quick
-// reviewer's report stand in for the acknowledgement.
-type quietExit struct{ error }
+// reviewer's report stand in for the acknowledgement. It keeps the last
+// reply, so a caller can tell a finished terminal from a live one.
+type quietExit struct {
+	error
+	reply map[string]any
+}
+
+// exited reports whether the agent is gone: its terminal finished, or its
+// shell is back in front.
+func (q quietExit) exited() bool {
+	return q.reply["state"] != "live" || bareShell(q.reply)
+}
 
 // delivery is how a first message reached its agent: the agent's PID, and
 // whether shp typed it after hc reported it unsent.
@@ -697,13 +707,25 @@ type delivery struct {
 	pid     int
 	program string
 	retried bool
+	turn    float64 // the turn the message went in on, for the review's wait
+	state   string  // the status the terminal showed then
 }
 
-// deliveredTo is the agent in a reply's foreground, as a delivery.
+// deliveredTo is the agent in a reply's foreground, as a delivery, with the
+// turn its first message took when hc says, else the terminal's turn.
 func deliveredTo(reply map[string]any) delivery {
 	front, _ := reply["foreground"].(map[string]any)
 	program, _ := front["name"].(string)
-	return delivery{pid: foregroundPID(reply), program: program}
+	turn, _ := reply["turn"].(float64)
+	if first, _ := reply["first_message"].(map[string]any); first != nil {
+		// A prompt that never started has no turn of its own.
+		if started, known := first["started"].(bool); !known || started {
+			if at, ok := first["turn"].(float64); ok {
+				turn = at
+			}
+		}
+	}
+	return delivery{pid: foregroundPID(reply), program: program, turn: turn, state: deliveryState(reply)}
 }
 
 // setAgent records the process a task's agent runs as, or forgets it.
@@ -742,11 +764,13 @@ func awaitMessage(terminal, id string, who agent, text string, attempts int, lau
 	// failed: a failure was reported, and only a fresh success clears it.
 	// The launch reply speaks for the terminal only until the terminal does.
 	failed, terminalSpoke := false, false
+	var seen map[string]any // the last reply, for a quiet exit's caller
 	for check := range attempts {
 		reply, err := hcJSON("get", terminal)
 		if err != nil {
 			return delivery{}, err
 		}
+		seen = reply
 		ackVal, present := firstMessage(reply)
 		if present {
 			terminalSpoke = true
@@ -768,7 +792,7 @@ func awaitMessage(terminal, id string, who agent, text string, attempts int, lau
 			if failed {
 				return delivery{}, refuse("%s: the agent exited after its first message was not sent", id)
 			}
-			return delivery{}, quietExit{refuse("%s: the agent exited right after launch", id)}
+			return delivery{}, quietExit{refuse("%s: the agent exited right after launch", id), reply}
 		}
 		// The first process seen as the agent is the one to deliver to.
 		if who.pid == 0 && who.runsIn(reply) {
@@ -779,7 +803,7 @@ func awaitMessage(terminal, id string, who agent, text string, attempts int, lau
 		case sent:
 			if bareShell(reply) {
 				// Back at its own shell: a quick agent that got its message and left.
-				return delivery{}, quietExit{refuse("%s: the first message went in but the agent is no longer running", id)}
+				return delivery{}, quietExit{refuse("%s: the first message went in but the agent is no longer running", id), reply}
 			}
 			if !who.runsIn(reply) {
 				return delivery{}, refuse("%s: the first message went in but the agent is no longer running", id)
@@ -804,7 +828,7 @@ func awaitMessage(terminal, id string, who agent, text string, attempts int, lau
 		}
 	}
 	if !failed {
-		return delivery{}, quietExit{refuse("%s: no evidence the agent in %s received its first message", id, terminal)}
+		return delivery{}, quietExit{refuse("%s: no evidence the agent in %s received its first message", id, terminal), seen}
 	}
 	// Before typing it again, read the screen and look once more: delivery,
 	// the agent and any dialog are judged on that last reply.
@@ -835,13 +859,24 @@ func awaitMessage(terminal, id string, who agent, text string, attempts int, lau
 		if retryPID <= 0 {
 			return delivery{}, refuse("%s: the agent's PID is unknown; not retrying delivery", id)
 		}
-		if stdout, stderr, err := run("hc", "send", "--", terminal, text); err != nil {
+		before := deliveredTo(last)
+		stdout, stderr, err := run("hc", "send", "--", terminal, text)
+		if err != nil {
 			return delivery{}, refuse("%s: the agent's first message was not sent: %s", id, reason(stderr, stdout))
 		}
 		who.pid = retryPID
 		if reply, err := hcJSON("get", terminal); err == nil && who.runsIn(reply) {
 			retried := deliveredTo(reply)
 			retried.retried = true
+			// The turn and status before the send, unless hc send names the
+			// turn the prompt took: the send may already have finished it.
+			retried.turn, retried.state = before.turn, before.state
+			var sent map[string]any
+			if json.Unmarshal([]byte(stdout), &sent) == nil {
+				if at, ok := sent["turn"].(float64); ok {
+					retried.turn, retried.state = at, deliveryState(sent)
+				}
+			}
 			return retried, nil
 		}
 		return delivery{}, refuse("%s: the agent took the first message but is no longer running", id)

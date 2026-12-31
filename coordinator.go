@@ -166,6 +166,7 @@ func startCoordinator(name string) error {
 		"folder": folder,
 		"argv":   argv,
 		"task":   prompt,
+		"focus":  false,
 	})
 	terminal, _ := reply["terminal"].(string)
 	if terminal != "" {
@@ -188,9 +189,17 @@ func startCoordinator(name string) error {
 		return failedAssistant(terminal, name, err)
 	}
 	if _, err := awaitMessage(terminal, name, agent{argv: argv, folder: folder}, prompt, deliveryAttempts, reply); err != nil {
+		var quiet quietExit
+		if errors.As(err, &quiet) && quiet.exited() {
+			err = refuse("space %s: the Assistant exited right after launch", name)
+		}
 		return failedAssistant(terminal, name, err)
 	}
-
+	if reply, err := hcJSON("get", terminal); err != nil {
+		return failedAssistant(terminal, name, err)
+	} else if reply["state"] != "live" || bareShell(reply) {
+		return failedAssistant(terminal, name, refuse("space %s: the Assistant exited right after launch", name))
+	}
 	if err := os.Remove(pending); err != nil {
 		return wrap(pending, err)
 	}

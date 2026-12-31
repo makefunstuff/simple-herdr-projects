@@ -452,6 +452,7 @@ func TestFastReviewerReportStillRecords(t *testing.T) {
 	if err := os.WriteFile(filepath.Join(f.state, "review.md"), []byte("---\nblocker: 0\nmajor: 0\nminor: 0\n---\nClean.\n"), 0o644); err != nil {
 		t.Fatal(err)
 	}
+	f.fact("review_at_launch", true)
 	f.fact("reviewer_exited", true)
 	f.ok("review", id)
 	wantField(t, f.header(id), "review", float64(1))
@@ -465,7 +466,7 @@ func TestSingleWorkflowRequiresConfirmedAgentOnStart(t *testing.T) {
 	shellReply := shell("t9", nil)
 	shellReply["first_message"] = map[string]any{"sent": true}
 	f.fact("get.json", shellReply)
-	wantIn(t, f.refused("start", id), "no longer running")
+	wantIn(t, f.refused("start", id), "exited right after launch")
 	if len(f.sent("t9")) != 0 || f.header(id)["status"] != "todo" {
 		t.Fatal("single worker prompt reached a shell or task was not restored")
 	}
@@ -1874,6 +1875,7 @@ func TestReviewerShellAfterReportStillRecords(t *testing.T) {
 	f.gitAt(worktree, "add", ".")
 	f.gitAt(worktree, "-c", "user.name=Test", "-c", "user.email=[EMAIL]", "commit", "-qm", "x")
 	os.WriteFile(filepath.Join(f.state, "review.md"), []byte("---\nblocker: 0\nmajor: 0\nminor: 0\n---\nClean.\n"), 0o644)
+	f.fact("review_at_launch", true)
 	f.fact("reviewer_shell", true)
 	f.ok("review", id)
 	wantField(t, f.header(id), "review", float64(1))
@@ -1933,6 +1935,7 @@ func TestFastReviewerWithFailedLaunchIsNotRecorded(t *testing.T) {
 			if err := os.WriteFile(filepath.Join(f.state, "review.md"), []byte("---\nblocker: 0\nmajor: 0\nminor: 0\n---\n"), 0o644); err != nil {
 				t.Fatal(err)
 			}
+			f.fact("review_at_launch", true)
 			f.fact("review_launch_unsent", true)
 			f.fact("get.json", terminal)
 			launch := fmt.Sprint(f.header(id)["launch_id"])
@@ -2464,6 +2467,7 @@ func TestFastReviewerAfterFailedAckIsNotRecorded(t *testing.T) {
 	if err := os.WriteFile(filepath.Join(f.state, "review.md"), []byte("---\nblocker: 0\nmajor: 0\nminor: 0\n---\n"), 0o644); err != nil {
 		t.Fatal(err)
 	}
+	f.fact("review_at_launch", true)
 	_ = os.Remove(filepath.Join(f.state, "waited"))
 	f.fact("get.json", map[string]any{"state": "live", "pid": 1,
 		"first_message": map[string]any{"sent": false, "reason": "not ready"},
@@ -2525,6 +2529,7 @@ func TestFailedAckThenReadErrorIsNotAFastReviewer(t *testing.T) {
 	if err := os.WriteFile(filepath.Join(f.state, "review.md"), []byte("---\nblocker: 0\nmajor: 0\nminor: 0\n---\n"), 0o644); err != nil {
 		t.Fatal(err)
 	}
+	f.fact("review_at_launch", true)
 	_ = os.Remove(filepath.Join(f.state, "waited"))
 	f.fact("get.json", map[string]any{"state": "live", "pid": 1,
 		"first_message": map[string]any{"sent": false, "reason": "not ready"},
@@ -2643,6 +2648,7 @@ func TestFinishedReviewerWithFailedAckIsNotRecorded(t *testing.T) {
 	if err := os.WriteFile(filepath.Join(f.state, "review.md"), []byte("---\nblocker: 0\nmajor: 0\nminor: 0\n---\n"), 0o644); err != nil {
 		t.Fatal(err)
 	}
+	f.fact("review_at_launch", true)
 	f.fact("get_sequence.json", []any{
 		map[string]any{"state": "finished", "first_message": map[string]any{"sent": false}},
 		map[string]any{"state": "finished"},
@@ -3072,6 +3078,7 @@ func TestImmediateReportWithLostDeliveryRecordsNoRound(t *testing.T) {
 	if err := os.WriteFile(filepath.Join(f.state, "review.md"), []byte("---\nblocker: 0\nmajor: 0\nminor: 0\n---\n"), 0o644); err != nil {
 		t.Fatal(err)
 	}
+	f.fact("review_at_launch", true)
 	f.fact("reviewer_ack_lost", true)
 	wantIn(t, f.refused("review", id), "did not get its first message")
 	if got := f.header(id); got["review"] != nil {
@@ -3172,8 +3179,9 @@ func TestReportBesideAnUnknownReviewerStateRecordsNoRound(t *testing.T) {
 	if err := os.WriteFile(filepath.Join(f.state, "review.md"), []byte("---\nblocker: 0\nmajor: 0\nminor: 0\n---\n"), 0o644); err != nil {
 		t.Fatal(err)
 	}
+	f.fact("review_at_launch", true)
 	f.fact("reviewer_then_empty", true)
-	wantIn(t, f.refused("review", id), "did not get its first message")
+	wantIn(t, f.refused("review", id), "unknown state")
 	if got := f.header(id); got["review"] != nil {
 		t.Fatalf("a round was recorded: %v", got)
 	}

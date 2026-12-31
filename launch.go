@@ -112,6 +112,8 @@ func liveTerminals(labels ...string) ([]string, error) {
 			return nil, refuse("hc ls listed a terminal without a state")
 		case state == "live" && address == "":
 			return nil, refuse("hc ls listed a live terminal without an address")
+		case state == "live" && strings.Contains(address, "/"):
+			// local terminals only; machine-qualified ones belong elsewhere
 		case state == "live":
 			alive = append(alive, address)
 		}
@@ -624,6 +626,7 @@ func launch(spaceHead header, t task, plan workerLaunch) (string, string, error)
 		"tab":    "Chat",
 		"argv":   plan.argv,
 		"task":   plan.prompt,
+		"focus":  false,
 	})
 	terminal, _ := reply["terminal"].(string)
 	workspace, _ := reply["space"].(string)
@@ -646,8 +649,15 @@ func launch(spaceHead header, t task, plan workerLaunch) (string, string, error)
 	if plan.separate && workspace == "" {
 		return "", terminal, refuse("herdr-app made no workspace for %s's separate workflow", t.id)
 	}
-	if _, err := hc(append([]string{"label", terminal, "herdr.task=" + t.id}, plan.labels...)...); err != nil {
+	// A terminal that did not take its task is stopped at once, before its
+	// space is closed.
+	stop := func(err error) (string, string, error) {
+		kill([]string{terminal})
 		return workspace, terminal, err
+	}
+	exited := refuse("%s: the worker exited right after launch", t.id)
+	if _, err := hc(append([]string{"label", terminal, "herdr.task=" + t.id}, plan.labels...)...); err != nil {
+		return stop(err)
 	}
 	if _, err := update(t.id, func(cur *task) error {
 		status := cur.head.text("status")
@@ -673,15 +683,22 @@ func launch(spaceHead header, t task, plan workerLaunch) (string, string, error)
 	}
 	delivered, err := awaitMessage(terminal, t.id, worker, plan.prompt, attempts, reply)
 	if err != nil {
-		return workspace, terminal, err
+		var quiet quietExit
+		if errors.As(err, &quiet) && quiet.exited() {
+			err = exited
+		}
+		return stop(err)
 	}
 	reply, err = hcJSON("get", terminal)
 	if err != nil {
-		return workspace, terminal, err
+		return stop(err)
 	}
 	worker.promptHash = textHash(plan.prompt)
 	if !delivered.holds(worker, reply) {
-		return workspace, terminal, refuse("%s: the worker is not running the acknowledged agent", t.id)
+		if reply["state"] != "live" || bareShell(reply) {
+			return stop(exited)
+		}
+		return stop(refuse("%s: the worker is not running the acknowledged agent", t.id))
 	}
 	if len(t.head.list("asks")) > 0 {
 		if _, err := update(t.id, func(cur *task) error {
@@ -693,6 +710,19 @@ func launch(spaceHead header, t task, plan workerLaunch) (string, string, error)
 			return workspace, terminal, err
 		}
 	}
+	if workspace != "" {
+		openTaskTabs(t, workspace)
+	}
+	// The agent may have exited while its tabs opened.
+	reply, err = hcJSON("get", terminal)
+	if err != nil {
+		killTerminals(t.id) // also the shells opened for this task's tabs
+		return workspace, terminal, err
+	}
+	if !delivered.holds(worker, reply) {
+		killTerminals(t.id)
+		return workspace, terminal, refuse("%s: the worker exited during launch", t.id)
+	}
 	if _, err := update(t.id, func(cur *task) error {
 		cur.head.set("pending_launch", nil)
 		cur.head.set("uncertain", nil)
@@ -700,9 +730,6 @@ func launch(spaceHead header, t task, plan workerLaunch) (string, string, error)
 		return nil
 	}); err != nil {
 		return workspace, terminal, err
-	}
-	if workspace != "" {
-		openTaskTabs(t, workspace)
 	}
 	return workspace, terminal, nil
 }
@@ -977,4 +1004,18 @@ func tickCmd(raw []string) error {
 		return exitCode(1)
 	}
 	return nil
+}
+
+// deliveryState is the status state a terminal reported when its first
+// message was delivered, if any.
+func deliveryState(reply map[string]any) string {
+	if status, _ := reply["status"].(map[string]any); status != nil {
+		if state, _ := status["state"].(string); state != "" {
+			return state
+		}
+	}
+	if state, _ := reply["status"].(string); state != "" { // hc send's reply
+		return state
+	}
+	return ""
 }

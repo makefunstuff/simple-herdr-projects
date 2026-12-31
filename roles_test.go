@@ -340,7 +340,7 @@ func TestSeparateStartDoesNotTypeIntoShell(t *testing.T) {
 	bare := shell("t9", nil)
 	bare["first_message"] = map[string]any{"sent": true}
 	f.fact("get.json", bare)
-	if got := f.refused("start", id); !strings.Contains(got, "agent is no longer running") {
+	if got := f.refused("start", id); !strings.Contains(got, "exited right after launch") {
 		t.Fatalf("historical acknowledgement on a bare shell: %s", got)
 	}
 	if err := os.Remove(filepath.Join(f.state, "get.json")); err != nil {

@@ -9,6 +9,7 @@ import (
 	"slices"
 	"strconv"
 	"strings"
+	"syscall"
 	"time"
 )
 
@@ -49,6 +50,14 @@ func reviewCmd(raw []string) error {
 		return usage("review takes one task id")
 	}
 	id := a.words[0]
+	if _, err := loadTask(id); err != nil {
+		return err
+	}
+	reviewing, err := reviewLock(id)
+	if err != nil {
+		return err
+	}
+	defer reviewing()
 	unlock, err := taskOperation(id)
 	if err != nil {
 		return err
@@ -116,12 +125,23 @@ func runReview(id string, again, finalHandoff bool, reviewer roleDef, cfg header
 	if err != nil {
 		return err
 	}
-	dir, err := os.MkdirTemp("", "shp-round-")
+	// Each attempt gets its own directory: a reviewer left alive by a
+	// refused attempt may still write its report, and it must never land
+	// in the retry's file.
+	dir, err := os.MkdirTemp("", fmt.Sprintf("shp-review-%s-%d-", id, round))
 	if err != nil {
 		return err
 	}
-	defer func() { _ = os.Remove(dir) }()
 	report := filepath.Join(dir, fmt.Sprintf("shp-review-%s-%d.md", id, round))
+	var terminal string
+	recorded, launched := false, false
+	defer func() { // a live reviewer may still be writing into a failed attempt
+		if recorded || !launched {
+			os.RemoveAll(dir)
+			return
+		}
+		fmt.Fprintf(os.Stderr, "shp: kept %s for reviewer %s; it may still be writing\n", dir, terminal)
+	}()
 
 	// The last round's reviewer stays with its report until this one is in.
 	previous, err := liveTerminals("herdr.task="+id, "herdr.role=reviewer")
@@ -129,12 +149,26 @@ func runReview(id string, again, finalHandoff bool, reviewer roleDef, cfg header
 		return err
 	}
 	prompt := reviewPrompt(t, spaceHead, head, report, reviewerInstructions(t, reviewer.body), finalHandoff)
-	payload := map[string]any{"name": "Review", "folder": worktree, "argv": reviewerArgv, "task": prompt}
-	if workspace := t.head.text("workspace"); workspace != "" {
+	payload := map[string]any{"name": "Review", "folder": worktree, "argv": reviewerArgv, "task": prompt, "focus": false}
+	workspace := t.head.text("workspace")
+	if workspace == "" {
+		if repo, err := repoSpace(t.space, expand(spaceHead.text("folder"))); err != nil {
+			return err
+		} else {
+			payload["space"] = repo
+		}
+	} else if open, err := openSpace(workspace); err != nil {
+		return err
+	} else if open != nil {
 		payload["space"] = workspace
+	} else if repo, err := repoSpace(t.space, expand(spaceHead.text("folder"))); err != nil {
+		return err
+	} else {
+		payload["space"] = repo // closed by hand: the local repo space, never the selected one
 	}
 	reply, err := herdrApp("tab.new", payload)
-	terminal, _ := reply["terminal"].(string)
+	terminal, _ = reply["terminal"].(string)
+	launched = terminal != ""
 	if err != nil {
 		return cleanupTerminal(terminal, err)
 	}
@@ -147,23 +181,40 @@ func runReview(id string, again, finalHandoff bool, reviewer roleDef, cfg header
 	reviewing := agent{argv: reviewerArgv, folder: worktree, promptHash: textHash(prompt)}
 	delivered, err := awaitMessage(terminal, id, reviewing, prompt, deliveryAttempts, reply)
 	if err != nil {
-		quiet := errors.As(err, new(quietExit))
-		if quiet && isFile(report) && reviewerExitedAfterDelivery(terminal, reply) {
+		var quiet quietExit
+		switch {
+		case !errors.As(err, &quiet):
+			return cleanupTerminal(terminal, err)
+		case isFile(report) && reviewerExitedAfterDelivery(terminal, reply):
 			// A fast reviewer wrote its report and exited, and nothing said
 			// its first message failed.
-		} else if quiet && strings.Contains(err.Error(), "exited right after launch") && !isFile(report) {
+		case quiet.reply["state"] != "live": // finished: nothing left to stop
 			return refuse("the reviewer in %s ended without writing %s; no round recorded", terminal, report)
-		} else {
+		case quiet.exited():
+			return cleanupTerminal(terminal, refuse("the reviewer in %s ended without writing %s; no round recorded", terminal, report))
+		default:
 			return cleanupTerminal(terminal, err)
 		}
 	}
+	if self := os.Getenv("HC_TERMINAL_ID"); self != "" {
+		previous = slices.DeleteFunc(previous, func(address string) bool { return address == self })
+	}
 	kill(previous)
 	fmt.Printf("%s: round %d is with the reviewer in %s\n", id, round, terminal)
-	if err := awaitReport(terminal, report, reviewing, delivered); err != nil {
+	text, err := awaitReport(terminal, report, reviewing, delivered)
+	if err != nil {
+		if isFile(report) {
+			if _, _, cerr := reportCounts(report, ""); cerr != nil {
+				// A report shp cannot use: the person may repair it while its
+				// commit is current; a role's or workflow's verdicts come from
+				// shp review only.
+				if now, herr := gitHead(worktree); herr == nil && now == head && t.head.text("role") == "" && t.head.text("workflow") == "" {
+					fmt.Fprintf(os.Stderr, "shp: kept %s, reviewed commit %s; only the person may repair it and record it by hand\n", report, head)
+				}
+				err = fmt.Errorf("%w (%s)", err, reviewRecovery(t, finalHandoff))
+			}
+		}
 		return err
-	}
-	if err := reportStands(terminal, reviewing, delivered); err != nil {
-		return cleanupTerminal(terminal, err)
 	}
 	now, err := gitHead(worktree)
 	if err != nil {
@@ -172,10 +223,10 @@ func runReview(id string, again, finalHandoff bool, reviewer roleDef, cfg header
 	if now != head {
 		return refuse("%s moved from %.7s to %.7s during round %d; no round recorded, review again", id, head, now, round)
 	}
-	if err := recordRound(t, round, head, report, finalHandoff); err != nil {
+	if err := recordRound(t, round, head, report, text, finalHandoff); err != nil {
 		return err
 	}
-	_ = os.Remove(report)
+	recorded = true
 	return nil
 }
 
@@ -200,44 +251,124 @@ func reviewRole(t task) (roleDef, error) {
 }
 
 // awaitReport waits for the reviewer's report however long it takes; it gives
-// up only when the reviewer has ended without writing one.
-func awaitReport(terminal, report string, reviewer agent, delivered delivery) error {
-	for !isFile(report) {
-		started := time.Now()
-		// A report written as the reviewer ended is reviewerWait's to accept;
-		// any failure it reports stands, even if a file appears meanwhile.
-		if err := reviewerWait(terminal, report, reviewer, delivered); err != nil {
-			return err
+// up only when the reviewer has ended without writing one. A file that has
+// just appeared may still be being written, so it must parse cleanly before
+// it counts. One poll per iteration: the timeout is short once a file
+// exists, long while it is absent. It returns exactly the text that passed.
+func awaitReport(terminal, report string, reviewer agent, delivered delivery) (string, error) {
+	baseline, delivery := delivered.turn, delivered.state
+	fresh := false  // some status other than the delivery one has been seen
+	partial := 0    // unparsable reads of unchanged content only
+	stable := 0     // unchanged, parseable reads while settling
+	idleStreak := 0 // repeated settled statuses with no turn advance
+	var lastBad, lastText string
+	var startupSince time.Time
+	for {
+		timeout := "60"
+		if isFile(report) {
+			timeout = "5"
 		}
+		started := time.Now()
+		ended, state, turn, err := reviewerWait(terminal, timeout, reviewer, delivered, fresh)
+		if state != "" && state != delivery && (state == "working" || turn > 0) {
+			fresh = true
+		}
+		if err != nil {
+			if errors.Is(err, errTerminalGone) && isFile(report) {
+				return finalSnapshot(report, terminal) // it vanished after writing
+			}
+			return "", err
+		}
+		// A settled status that has not advanced the turn counts toward a
+		// bounded startup grace, then the review is refused. Idle gets a full
+		// normal wait interval because hc may return an idle wait immediately.
+		const startupGrace = 65 * time.Second
+		settled := state == "idle" || state == "done" || state == "blocked" || state == "error"
+		if settled && !isFile(report) && turn <= baseline {
+			if state == "idle" || state == "done" {
+				if startupSince.IsZero() {
+					startupSince = time.Now()
+				}
+				if time.Since(startupSince) >= startupGrace {
+					return "", refuse("the reviewer in %s stayed %s without writing %s; no round recorded", terminal, state, report)
+				}
+			} else {
+				idleStreak++
+				if idleStreak >= 3 {
+					return "", refuse("the reviewer in %s stayed %s without writing %s; no round recorded", terminal, state, report)
+				}
+			}
+		} else {
+			idleStreak, startupSince = 0, time.Time{}
+		}
+		if ended {
+			if isFile(report) {
+				return finalSnapshot(report, terminal)
+			}
+			return "", refuse("the reviewer in %s ended without writing %s; no round recorded", terminal, report)
+		}
+		if isFile(report) {
+			if counts, validated, err := reportCounts(report, ""); err == nil {
+				partial, lastBad = 0, "" // a valid snapshot resets malformed reads
+				if state == "working" {
+					stable, lastText = 0, "" // still rewriting: no stable draft
+				}
+				// A header can land before the findings: only trust it once
+				// the reviewer has finished, or once the file has sat
+				// unchanged through two settle waits.
+				if state == "" || state == "idle" || state == "done" || state == "blocked" || state == "error" {
+					if validated == lastText {
+						stable++
+					} else {
+						lastText, stable = validated, 0
+					}
+					if stable >= 4 {
+						if counts[0]+counts[1]+counts[2] == 0 || hasFindings(report, validated) {
+							return validated, nil
+						}
+					}
+					if stable >= 6 && counts[0]+counts[1]+counts[2] > 0 {
+						return "", refuse("the reviewer in %s left %s with counts but no findings; no round recorded", terminal, report)
+					}
+				}
+			} else {
+				stable, lastText = 0, "" // a changed or invalid snapshot breaks stability
+				if state == "working" {
+					partial = 0
+				}
+				if text, err := readText(report); err == nil && text != lastBad {
+					lastBad, partial = text, 0 // the file is advancing
+				}
+				partial++
+				if partial > 3 && state != "working" { // unchanged malformed content
+					return "", refuse("%s has no header of blocker, major and minor counts; no round recorded", tilde(report))
+				}
+			}
+			time.Sleep(time.Second)
+			continue
+		}
+		stable, partial, lastText, lastBad = 0, 0, "", ""
 		if time.Since(started) < 5*time.Second {
 			time.Sleep(5 * time.Second) // an idle reviewer ends a wait at once
 		}
 	}
-	return nil
 }
 
-// reportStands looks at the reviewer once its report is there: nothing may
-// say it never got its first message, neither a failed or malformed
-// acknowledgement (unless shp's own retry answered one) nor another program
-// in its place. A reviewer that finished or went back to its shell is done.
-func reportStands(terminal string, reviewer agent, delivered delivery) error {
-	reply, err := hcJSON("get", terminal)
+// finalSnapshot validates the report as it stands when the reviewer has
+// ended, returning exactly the text that passed.
+func finalSnapshot(report, terminal string) (string, error) {
+	text, err := readText(report)
 	if err != nil {
-		return err
+		return "", err
 	}
-	unconfirmed := refuse("the reviewer in %s did not get its first message; no round recorded", terminal)
-	switch {
-	case reply["state"] == "finished" || bareShell(reply):
-		// Done: only its acknowledgement is left to check.
-	case delivered.holds(reviewer, reply):
-		return nil
-	default:
-		return unconfirmed
+	counts, _, err := reportCountsText(report, text, "")
+	if err != nil {
+		return "", refuse("%s has no header of blocker, major and minor counts; no round recorded", tilde(report))
 	}
-	if delivered.ackFailed(reply) {
-		return unconfirmed
+	if counts[0]+counts[1]+counts[2] > 0 && !hasFindings(report, text) {
+		return "", refuse("the reviewer in %s ended with counts but no findings in %s; no round recorded", terminal, report)
 	}
-	return nil
+	return text, nil
 }
 
 // reviewerExitedAfterDelivery accepts a fast reviewer that wrote its report
@@ -261,29 +392,124 @@ func reviewerExitedAfterDelivery(terminal string, launchReply map[string]any) bo
 	return reply["state"] == "finished" || bareShell(reply)
 }
 
-// reviewerWait waits once on a reviewer, refusing one that has ended.
-func reviewerWait(terminal, report string, reviewer agent, delivered delivery) error {
-	reply, err := hcJSON("get", terminal)
-	if err != nil {
-		return err
-	}
-	// The process and program seen at delivery, as later reads must show.
+// reviewerWait waits once on a reviewer, reporting whether it has ended and
+// the terminal's last status state ("" when hc reports none), plus the turn.
+// "done", "blocked" and "error" end it once the delivery status has moved
+// on or the turn has advanced; "idle" only past the delivery turn. A
+// definitive result from the wait itself (exit, or a status change) is
+// honored before the next get, so a replacement program or a vanished
+// terminal cannot mask it. Every read must still show the process and
+// program seen at delivery, and no report that its first message failed.
+func reviewerWait(terminal, timeout string, reviewer agent, delivered delivery, fresh bool) (bool, string, float64, error) {
+	baseline, delivery := delivered.turn, delivered.state
 	pinned := reviewer
 	pinned.pid, pinned.program = delivered.pid, delivered.program
-	if reply["state"] != "live" || !pinned.runsIn(reply) {
-		switch {
-		case delivered.ackFailed(reply):
-			return cleanupTerminal(terminal, refuse("the reviewer in %s did not get its first message; no round recorded", terminal))
-		case isFile(report): // written just before the reviewer ended
-			return nil
+	finished := func(state any, turn float64) bool {
+		switch state {
+		case "done", "blocked", "error":
+			if state == "done" && turn == 0 && !fresh {
+				return false // a turn cannot have completed yet
+			}
+			if !fresh && state == delivery && turn <= baseline {
+				return false // unchanged startup status: awaitReport's bounded grace
+			}
+			return true
+		case "idle":
+			// Past the observed delivery turn, idle means the turn is
+			// over, whether or not the delivery turn was reported.
+			return turn > baseline
 		}
-		return refuse("the reviewer in %s ended without writing %s; no round recorded", terminal, report)
+		return false
 	}
-	if !delivered.holds(reviewer, reply) {
-		return cleanupTerminal(terminal, refuse("the reviewer in %s did not get its first message; no round recorded", terminal))
+	ended := func(reply map[string]any) bool {
+		if reply["state"] != "live" || bareShell(reply) || !pinned.runsIn(reply) {
+			return true // gone, back at its shell, or another program in its place
+		}
+		status, _ := reply["status"].(map[string]any)
+		turn, _ := reply["turn"].(float64)
+		return finished(status["state"], turn)
 	}
-	_, err = hcJSON("wait", terminal, "--timeout", "60")
-	return err
+	read := func() (map[string]any, error) {
+		reply, err := hcJSON("get", terminal)
+		if err != nil {
+			if terminalGone(err) {
+				return nil, fmt.Errorf("%w: %w", errTerminalGone, err)
+			}
+			return nil, err
+		}
+		if delivered.ackFailed(reply) {
+			return nil, cleanupTerminal(terminal, refuse("the reviewer in %s did not get its first message; no round recorded", terminal))
+		}
+		if state := reply["state"]; state != "live" && state != "finished" {
+			return nil, cleanupTerminal(terminal, refuse("the reviewer in %s is in an unknown state; no round recorded", terminal))
+		}
+		return reply, nil
+	}
+	reply, err := read()
+	if err != nil {
+		return false, "", 0, err
+	}
+	turn, _ := reply["turn"].(float64)
+	if ended(reply) {
+		return true, deliveryState(reply), turn, nil
+	}
+	if state := deliveryState(reply); state != "" && state != delivery && (state == "working" || turn > 0) {
+		fresh = true // a different status was seen: delivery status is stale
+	}
+	waited, err := hcJSON("wait", terminal, "--timeout", timeout)
+	if err != nil {
+		if terminalGone(err) {
+			return false, "", 0, fmt.Errorf("%w: %w", errTerminalGone, err)
+		}
+		return false, "", 0, err
+	}
+	if endedWait, _ := waited["ended"].(bool); endedWait {
+		switch waited["reason"] {
+		case "exit":
+			return true, "", 0, nil
+		case "status":
+			state, _ := waited["status"].(string)
+			turn, _ := waited["turn"].(float64)
+			if state != "" && finished(state, turn) { // the same rule as a get
+				return true, state, turn, nil
+			}
+		}
+	}
+	reply, err = read()
+	if err != nil {
+		return false, "", 0, err
+	}
+	turn, _ = reply["turn"].(float64)
+	return ended(reply), deliveryState(reply), turn, nil
+}
+
+// terminalGone reports whether hc failed because the terminal is missing.
+func terminalGone(err error) bool { return strings.Contains(err.Error(), "not_found") }
+
+// errTerminalGone marks a follow-up get failing after a wait: the terminal
+// disappeared, which is an exit, not an unrelated hc failure.
+var errTerminalGone = errors.New("terminal gone")
+
+// reviewLock lets one review of a task run at a time, so two never race on
+// the same round number or report file.
+func reviewLock(id string) (func(), error) {
+	dir := store()
+	if err := os.MkdirAll(dir, 0o755); err != nil {
+		return nil, wrap(dir, err)
+	}
+	path := filepath.Join(dir, ".review-"+id+".lock")
+	file, err := os.OpenFile(path, os.O_CREATE|os.O_RDWR, 0o644)
+	if err != nil {
+		return nil, wrap(path, err)
+	}
+	if err := syscall.Flock(int(file.Fd()), syscall.LOCK_EX|syscall.LOCK_NB); err != nil {
+		file.Close()
+		if errors.Is(err, syscall.EWOULDBLOCK) {
+			return nil, refuse("another shp review of %s is already running", id)
+		}
+		return nil, wrap(path, err)
+	}
+	return func() { file.Close() }, nil
 }
 
 // Role and workflow tasks cannot advance while paused. In separate mode the last
@@ -337,12 +563,20 @@ func reviewedCmd(raw []string) error {
 		return usage("reviewed takes one task id and --report FILE")
 	}
 	id := a.words[0]
+	if _, err := loadTask(id); err != nil {
+		return err
+	}
+	reviewing, err := reviewLock(id)
+	if err != nil {
+		return err
+	}
+	defer reviewing()
 	unlock, err := taskOperation(id)
 	if err != nil {
 		return err
 	}
 	defer unlock()
-	t, err := loadTask(id)
+	t, err := loadTask(id) // fresh, under the lock: a review may have rounded
 	if err != nil {
 		return err
 	}
@@ -371,7 +605,11 @@ func reviewedCmd(raw []string) error {
 		return refuse("%s uses workflow %s; its verdicts come from shp review, not a manual report", t.id, t.head.text("workflow"))
 	}
 	done, _ := t.head.number("review")
-	return recordRound(t, done+1, head, expand(report), false)
+	text, err := readText(expand(report))
+	if err != nil {
+		return err
+	}
+	return recordRound(t, done+1, head, expand(report), text, false)
 }
 
 // reviewable refuses a task that has no work under way to review.
@@ -383,15 +621,9 @@ func reviewable(t task) error {
 }
 
 // recordRound copies a report beside its task and records the round's counts
-// and the commit it reviewed.
-func recordRound(t task, round int, head, report string, finalHandoff bool) error {
-	recovery := "run shp review " + t.id + " again, or ask the person: only they record a report by hand"
-	if finalHandoff {
-		recovery = "retry the final handoff to get an independent report"
-	} else if t.head.text("role") != "" || t.head.text("workflow") != "" {
-		recovery = "run shp review " + t.id + " to get an independent report"
-	}
-	counts, text, err := reportCounts(report, recovery)
+// and the commit it reviewed: exactly the snapshot that was validated.
+func recordRound(t task, round int, head, report, snapshot string, finalHandoff bool) error {
+	counts, text, err := reportCountsText(report, snapshot, reviewRecovery(t, finalHandoff))
 	if err != nil {
 		return err
 	}
@@ -433,12 +665,35 @@ func recordRound(t task, round int, head, report string, finalHandoff bool) erro
 	return nil
 }
 
-// reportCounts reads a report's blocker, major and minor counts and its text.
+// reviewRecovery says how to get a usable report after an unusable one.
+func reviewRecovery(t task, finalHandoff bool) string {
+	switch {
+	case finalHandoff:
+		return "retry the final handoff to get an independent report"
+	case t.head.text("role") != "" || t.head.text("workflow") != "":
+		return "run shp review " + t.id + " to get an independent report"
+	}
+	return "run shp review " + t.id + " again, or ask the person: only they record a report by hand"
+}
+
+// hasFindings reports whether a parseable report has a body after its header.
+func hasFindings(report, text string) bool {
+	_, body, err := parseText(report, text)
+	return err == nil && strings.TrimSpace(body) != ""
+}
+
+// reportCounts reads a report file and validates its counts.
 func reportCounts(report, recovery string) ([]int, string, error) {
 	text, err := readText(report)
 	if err != nil {
 		return nil, "", err
 	}
+	return reportCountsText(report, text, recovery)
+}
+
+// reportCountsText is reportCounts on text already read, for a validated
+// snapshot; recovery says how to get a usable report.
+func reportCountsText(report, text, recovery string) ([]int, string, error) {
 	noCounts := refuse("%s has no header of blocker, major and minor counts; no round recorded (%s)", tilde(report), recovery)
 	head, _, err := parseText(report, text)
 	if err != nil {
@@ -560,12 +815,17 @@ func clean(dir string, untracked bool) error {
 	return refuse("%s has uncommitted changes", tilde(dir))
 }
 
-// killTerminals ends a task's live terminals.
+// killTerminals ends a task's live terminals, never the one running this
+// shp: a Terminal tab is labelled too, and killing it would stop the
+// cleanup itself. The final space close ends it instead.
 func killTerminals(id string) {
 	alive, err := liveTerminals("herdr.task=" + id)
 	if err != nil {
 		fmt.Fprintf(os.Stderr, "shp: %v\n", err)
 		return
+	}
+	if self := os.Getenv("HC_TERMINAL_ID"); self != "" {
+		alive = slices.DeleteFunc(alive, func(address string) bool { return address == self })
 	}
 	kill(alive)
 }

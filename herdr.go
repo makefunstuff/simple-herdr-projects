@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"slices"
 )
 
 // herdrSpace is a space as herdr-app ls lists it; Machine is empty on this computer.
@@ -14,7 +15,9 @@ type herdrSpace struct {
 	Machine string
 	Tabs    []struct {
 		Name      string
-		Terminals []struct{}
+		Terminals []struct {
+			Terminal string `json:"terminal"`
+		}
 	}
 }
 
@@ -69,7 +72,7 @@ func repoSpace(name, repo string) (string, error) {
 			return s.ID, nil
 		}
 	}
-	reply, err := herdrApp("space.new", map[string]any{"name": name, "folder": repo})
+	reply, err := herdrApp("space.new", map[string]any{"name": name, "folder": repo, "focus": false})
 	if err != nil {
 		return "", err
 	}
@@ -81,17 +84,27 @@ func repoSpace(name, repo string) (string, error) {
 }
 
 // openTab adds a tab to a task's space: the mod when it is installed, else a
-// shell in the worktree.
-func openTab(workspace, worktree, name, mod string) error {
-	payload := map[string]any{"name": name, "space": workspace}
+// shell in the worktree. The terminal is labelled with the task so
+// killTerminals cleans it up too.
+func openTab(workspace, worktree, name, mod, id string) error {
+	payload := map[string]any{"name": name, "space": workspace, "focus": false}
 	if mod != "" && isFile(filepath.Join(appHome(), "mods", mod, "main.js")) {
 		payload["mod"] = mod
 		payload["props"] = map[string]any{"folder": worktree} // px-pr reads it; the others follow the space
 	} else {
 		payload["folder"] = worktree
 	}
-	_, err := herdrApp("tab.new", payload)
-	return err
+	reply, err := herdrApp("tab.new", payload)
+	if err != nil {
+		return err
+	}
+	if terminal, _ := reply["terminal"].(string); terminal != "" {
+		if _, err := hc("label", terminal, "herdr.task="+id); err != nil {
+			kill([]string{terminal})
+			return err
+		}
+	}
+	return nil
 }
 
 // appHome is herdr-app's own folder, where its mods are installed.
@@ -106,7 +119,7 @@ func appHome() string {
 // open is named and left out.
 func openTaskTabs(t task, workspace string) {
 	for _, tab := range taskTabs {
-		if err := openTab(workspace, expand(t.head.text("worktree")), tab.name, tab.mod); err != nil {
+		if err := openTab(workspace, expand(t.head.text("worktree")), tab.name, tab.mod, t.id); err != nil {
 			fmt.Fprintf(os.Stderr, "shp: %v; %s has no %s tab\n", err, t.id, tab.name)
 		}
 	}
@@ -127,7 +140,7 @@ func openPRTab(t task) error {
 			return nil
 		}
 	}
-	return openTab(workspace, expand(t.head.text("worktree")), "PR", "px-pr")
+	return openTab(workspace, expand(t.head.text("worktree")), "PR", "px-pr", t.id)
 }
 
 // closeSpace closes a task's Herdr space, if it is still open, ending
@@ -153,7 +166,8 @@ func closeSpace(id, workspace string) {
 // by its recorded id or, with none recorded, by its folder being the task's
 // worktree; only then can one made by hand at that worktree go too. The
 // repo's space stays, a worktree never being the checkout, and so does any
-// space with a live terminal.
+// space with a live terminal, except a done task's own bare shells: those
+// are killed and the (now empty) space closed on a later tick.
 func closeDoneSpaces(tasks []task) []string {
 	var done []task
 	for _, t := range tasks {
@@ -171,12 +185,28 @@ func closeDoneSpaces(tasks []task) []string {
 	}
 	var closed []string
 	for _, s := range listed {
-		if s.Machine != "" || hasTerminal(s) {
+		if s.Machine != "" {
 			continue
 		}
 		for _, t := range done {
 			if !ownsSpace(t, s) {
 				continue
+			}
+			if hasTerminal(s) {
+				// A space.close that kept the space leaves only the
+				// task's own terminals: kill those, then close again.
+				// Anything unverified, or a shell with a job running
+				// (an accept in progress), keeps the space open.
+				alive, err := liveTerminals("herdr.task=" + t.id)
+				if err != nil || !allTaskTerminals(s, alive) {
+					continue
+				}
+				shown := spaceTerminals(s)
+				if busyShell(shown) {
+					continue
+				}
+				kill(shown) // only the verified space's terminals, never others
+				continue    // close on a fresh listing, once they are gone
 			}
 			if _, err := herdrApp("space.close", map[string]any{"id": s.ID, "confirmed": true}); err != nil {
 				fmt.Fprintf(os.Stderr, "shp: %v; %s's space %s may still be open\n", err, t.id, s.ID)
@@ -187,6 +217,44 @@ func closeDoneSpaces(tasks []task) []string {
 		}
 	}
 	return closed
+}
+
+// busyShell reports whether any terminal is not positively known to be a
+// bare shell: a missing or unknown foreground defers cleanup, so a shell
+// running a job (or a terminal being inspected mid-accept) is never killed.
+func busyShell(addresses []string) bool {
+	for _, address := range addresses {
+		reply, err := hcJSON("get", address)
+		if err != nil || !bareShell(reply) {
+			return true
+		}
+		// A matching PID alone is not a shell: `exec nvim` keeps the PID.
+		// Require a recognized shell name, deferring on anything else.
+		if front, _ := reply["foreground"].(map[string]any); !slices.Contains([]string{"bash", "sh", "zsh", "fish"}, fmt.Sprint(front["name"])) {
+			return true
+		}
+	}
+	return false
+}
+
+// spaceTerminals are the addresses of the terminals shown in a space.
+func spaceTerminals(s herdrSpace) []string {
+	var shown []string
+	for _, tab := range s.Tabs {
+		for _, terminal := range tab.Terminals {
+			shown = append(shown, terminal.Terminal)
+		}
+	}
+	return shown
+}
+
+// allTaskTerminals reports whether every terminal shown in the space is
+// one of the task's live terminals.
+func allTaskTerminals(s herdrSpace, alive []string) bool {
+	shown := spaceTerminals(s)
+	return len(shown) > 0 && slices.IndexFunc(shown, func(address string) bool {
+		return !slices.Contains(alive, address)
+	}) < 0
 }
 
 // hasTerminal reports whether a space still shows a terminal in any tab.
