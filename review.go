@@ -250,7 +250,7 @@ func reviewerExitedAfterDelivery(terminal string, launchReply map[string]any) bo
 		return false
 	}
 	for _, source := range []map[string]any{launchReply, reply} {
-		if ackVal, present := source["first_message"]; present && ackVal != nil {
+		if ackVal, present := firstMessage(source); present {
 			ack, ok := ackVal.(map[string]any)
 			sent, boolOK := ack["sent"].(bool)
 			if !ok || !boolOK || !sent {

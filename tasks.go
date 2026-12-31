@@ -636,6 +636,17 @@ func askCmd(raw []string) error {
 }
 
 // newAskID is a short random id for an ask.
+// newLaunchID is a launch id other than the current one, so a new launch's
+// files never take the place of the running one's.
+func newLaunchID(current string) (string, error) {
+	for {
+		id, err := newAskID()
+		if err != nil || id != current {
+			return id, err
+		}
+	}
+}
+
 func newAskID() (string, error) {
 	bytes := make([]byte, 3)
 	if _, err := rand.Read(bytes); err != nil {
@@ -717,7 +728,7 @@ func (d delivery) holds(who agent, reply map[string]any) bool {
 // ackFailed reports a failed or malformed acknowledgement in reply that
 // shp's own retry did not answer.
 func (d delivery) ackFailed(reply map[string]any) bool {
-	ackVal, present := reply["first_message"]
+	ackVal, present := firstMessage(reply)
 	if !present || d.retried {
 		return false
 	}
@@ -736,11 +747,11 @@ func awaitMessage(terminal, id string, who agent, text string, attempts int, lau
 		if err != nil {
 			return delivery{}, err
 		}
-		ackVal, present := reply["first_message"]
+		ackVal, present := firstMessage(reply)
 		if present {
 			terminalSpoke = true
-		} else if !terminalSpoke && launchReply != nil {
-			ackVal, present = launchReply["first_message"]
+		} else if !terminalSpoke {
+			ackVal, present = firstMessage(launchReply)
 		}
 		sent := false
 		if present {
@@ -804,7 +815,7 @@ func awaitMessage(terminal, id string, who agent, text string, attempts int, lau
 	if err != nil {
 		return delivery{}, err
 	}
-	if ackVal, present := last["first_message"]; present {
+	if ackVal, present := firstMessage(last); present {
 		sent, _, ok := readAck(ackVal)
 		if !ok {
 			return delivery{}, refuse("%s: malformed first-message acknowledgement from %s", id, terminal)
@@ -840,6 +851,12 @@ func awaitMessage(terminal, id string, who agent, text string, attempts int, lau
 		why = " (" + lastReason + ")"
 	}
 	return delivery{}, refuse("%s: the agent's first message was not sent%s", id, why)
+}
+
+// firstMessage is hc's first_message record in a reply; null is no record.
+func firstMessage(reply map[string]any) (any, bool) {
+	value := reply["first_message"]
+	return value, value != nil
 }
 
 // readAck reads hc's first_message record: whether it was sent, and why not.
@@ -967,9 +984,10 @@ func typeSafe(argv []string, folder string) error {
 		}
 	}
 	rest := eff[1:]
+	module := false // a module name, not a path
 	switch {
 	case pythonName.MatchString(exe) && len(rest) > 1 && rest[0] == "-m":
-		rest = rest[1:]
+		rest, module = rest[1:], true
 	case (exe == "deno" || exe == "bun") && len(rest) > 0 && rest[0] == "run":
 		rest = rest[1:]
 		for exe == "deno" && len(rest) > 0 && denoPermission.MatchString(rest[0]) {
@@ -978,7 +996,7 @@ func typeSafe(argv []string, folder string) error {
 	case exe == "deno":
 		rest = nil // deno runs a script only with run
 	}
-	if len(rest) > 0 && readsTerminal(rest[0], folder) {
+	if len(rest) > 0 && !module && readsTerminal(rest[0], folder) {
 		return refuse("shp does not type into %s reading its program from the terminal", exe)
 	}
 	if len(rest) == 0 || strings.HasPrefix(rest[0], "-") || exe == "bun" && !strings.ContainsAny(rest[0], "./") {

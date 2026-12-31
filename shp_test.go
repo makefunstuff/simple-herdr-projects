@@ -349,6 +349,9 @@ func fakeTerminal(state, address string) map[string]any {
 		}
 		reply["status"] = status
 	}
+	if exists(filepath.Join(state, "null_ack")) {
+		reply["first_message"] = nil
+	}
 	if address == "t11" && exists(filepath.Join(state, "successor_exits")) {
 		reply["state"] = "finished"
 		reply["first_message"] = map[string]any{"sent": false}
@@ -1601,12 +1604,20 @@ worktree: %s
 		}
 	})
 
-	t.Run("a missing first-message acknowledgement fails safely", func(t *testing.T) {
+	t.Run("a null acknowledgement is no record", func(t *testing.T) {
 		f := newFixture(t)
 		f.makeSpace("work")
+		// With the agent in front and the prompt in its launch, it is delivered.
+		f.fact("null_ack", true)
+		delivered := f.addTask("Delivered")
+		f.ok("start", delivered)
+		if got := f.sent("t9"); len(got) > 0 {
+			t.Errorf("unexpected terminal send: %v", got)
+		}
+		f.unset("null_ack")
 		id := f.addTask("Add a search box")
 		f.fact("get.json", map[string]any{"state": "live", "first_message": nil})
-		if got := f.refused("start", id); !strings.Contains(got, "malformed first-message acknowledgement") {
+		if got := f.refused("start", id); !strings.Contains(got, "no evidence") {
 			t.Errorf("%q", got)
 		}
 		for _, call := range f.calls("hc.log") {

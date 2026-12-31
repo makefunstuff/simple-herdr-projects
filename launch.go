@@ -503,7 +503,7 @@ func prepareLaunch(t task, spaceHead header) (workerLaunch, error) {
 	if err != nil {
 		return p, err
 	}
-	p.launchID, err = newAskID()
+	p.launchID, err = newLaunchID(t.head.text("launch_id"))
 	if err != nil {
 		return p, err
 	}
@@ -598,6 +598,10 @@ func launch(spaceHead header, t task, plan workerLaunch) (string, string, error)
 		killTerminals(t.id)
 	}
 	if _, err := update(t.id, func(cur *task) error {
+		// Nothing launches for a task changed meanwhile, as by shp done.
+		if status := cur.head.text("status"); status != "working" {
+			return refuse("%s changed during launch (now %s)", t.id, status)
+		}
 		stage := plan.role
 		if saved := cur.head.text("stage"); saved != "" && cur.head.text("workflow") != "" && !plan.separate {
 			stage = saved // one session does every step, and reports which

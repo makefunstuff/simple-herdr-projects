@@ -687,7 +687,7 @@ func launchNext(t task, wf workflow, r roleDef, argv []string, previous string) 
 	if workspace == "" {
 		return refuse("%s has no workspace yet; start it first", id)
 	}
-	launchID, err := newAskID()
+	launchID, err := newLaunchID(t.head.text("launch_id"))
 	if err != nil {
 		return err
 	}
@@ -696,7 +696,6 @@ func launchNext(t task, wf workflow, r roleDef, argv []string, previous string) 
 	// Record the pending successor before asking Herdr for its tab, so a
 	// lost reply or crash cannot lead to a second successor on retry.
 	if err := setSuccessor(id, "pending"); err != nil {
-		removeLaunchArgv(id, launchID)
 		return err
 	}
 	terminal, tabReply, err := openStepTab(t, step, argv, workspace, prompt)
@@ -708,12 +707,10 @@ func launchNext(t task, wf workflow, r roleDef, argv []string, previous string) 
 				return refuse("%s: the successor launch failed and its terminal %s could not be stopped: %v; close it, then remove the successor and successor_uncertain lines from %s and retry", id, terminal, stopErr, tilde(t.path))
 			}
 			_ = setSuccessor(id, "")
-			removeLaunchArgv(id, launchID)
 			return err
 		}
 		if errors.As(err, &reported) && reported.structured {
 			_ = setSuccessor(id, "")
-			removeLaunchArgv(id, launchID)
 			return err
 		}
 		_ = setSuccessorUncertain(id, "herdr-app gave no definite reply")
@@ -722,7 +719,6 @@ func launchNext(t task, wf workflow, r roleDef, argv []string, previous string) 
 	// Until it takes over, the task names the new terminal, so no retry
 	// starts a second successor beside one that would not stop.
 	if err := setSuccessor(id, terminal); err != nil {
-		removeLaunchArgv(id, launchID)
 		if stopErr := stopTerminal(terminal); stopErr != nil {
 			return errors.Join(err, stopErr)
 		}
@@ -732,7 +728,6 @@ func launchNext(t task, wf workflow, r roleDef, argv []string, previous string) 
 		if stopErr := stopTerminal(terminal); stopErr != nil {
 			return errors.Join(err, stopErr)
 		}
-		removeLaunchArgv(id, launchID)
 		return errors.Join(err, setSuccessor(id, ""))
 	}
 	if _, err := hc("label", terminal, "herdr.task="+t.id, "herdr.role="+step, "herdr.stage="+step, "herdr.launch="+launchID); err != nil {
@@ -752,6 +747,7 @@ func launchNext(t task, wf workflow, r roleDef, argv []string, previous string) 
 		return fail(refuse("%s: the successor is not running the acknowledged agent", id))
 	}
 	if err := writeArgvFile(launchArgvPath(id, launchID), argv); err != nil {
+		removeLaunchArgv(id, launchID)
 		return fail(err)
 	}
 	if _, err := update(id, func(cur *task) error {
@@ -772,6 +768,7 @@ func launchNext(t task, wf workflow, r roleDef, argv []string, previous string) 
 		setAgent(&cur.head, delivered.pid, delivered.program)
 		return nil
 	}); err != nil {
+		removeLaunchArgv(id, launchID)
 		return fail(err)
 	}
 	removeLaunchArgv(id, prevLaunchID)

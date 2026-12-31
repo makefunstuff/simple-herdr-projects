@@ -1580,6 +1580,13 @@ func TestPythonModuleEntryAndAnswer(t *testing.T) {
 	f.writeStore("roles/mod.md", "---\nagent: [\"python3\", \"-m\", \"agent\"]\n---\nBuild it.\n")
 	id := f.addTask("Python module", "--role", "mod")
 	f.ok("start", id)
+	// A real package in the checkout: agent/ is a directory, not a terminal.
+	if err := os.MkdirAll(filepath.Join(f.worktree(id), "agent"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(f.worktree(id), "agent", "__main__.py"), []byte("print(1)\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
 	f.worker(id)
 	f.ok("ask", id, "Which check?")
 	f.fact("get.json", map[string]any{"state": "live", "pid": 1,
@@ -3536,4 +3543,27 @@ func TestFIFOHandoffFilesAreRefused(t *testing.T) {
 	f.fact("ls.json", map[string]any{"terminals": []any{}})
 	f.setHeader(id, map[string]any{"status": "todo"})
 	wantIn(t, f.refused("start", id), "is not a regular file")
+}
+
+func TestDoneDuringWorktreeCreationLaunchesNothing(t *testing.T) {
+	f := newFixture(t)
+	f.makeSpace("work")
+	id := f.addTask("Cancelled early")
+	// git runs this as it checks out the new worktree.
+	hook := filepath.Join(f.repo, ".git", "hooks", "post-checkout")
+	if err := os.WriteFile(hook, []byte("#!/bin/sh\n[ -e '"+filepath.Join(f.state, "git_slow")+"' ] && sleep 2\nexit 0\n"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	f.fact("git_slow", true)
+	starting := f.startBackground("start", id)
+	time.Sleep(700 * time.Millisecond)
+	f.ok("done", id)
+	f.unset("git_slow")
+	if got := f.waitBackground(starting); got.code == 0 {
+		t.Fatalf("start went on: %+v", got)
+	}
+	if countLaunches(f.calls("app.log")) != 0 {
+		t.Error("a worker was launched for a task marked done")
+	}
+	wantField(t, f.header(id), "status", "done")
 }
