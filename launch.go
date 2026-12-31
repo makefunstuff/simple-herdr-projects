@@ -1,6 +1,7 @@
 package main
 
 import (
+	"encoding/json"
 	"errors"
 	"fmt"
 	"os"
@@ -178,14 +179,17 @@ func deliver(terminal, text, id string) (float64, error) {
 		if reply["state"] != "live" || bareShell(reply) {
 			break
 		}
-		if _, _, err := run("hc", "send", "--", terminal, text); err == nil {
-			if reply, err := hcJSON("get", terminal); err == nil {
-				if ft, ok := firstMessageTurn(reply); ok {
+		if out, _, err := run("hc", "send", "--", terminal, text); err == nil {
+			var sent map[string]any
+			if json.Unmarshal([]byte(out), &sent) == nil {
+				if ft, ok := firstMessageTurn(sent); ok {
 					return ft, nil
 				}
-				turn, _ = reply["turn"].(float64)
+				if st, ok := sent["turn"].(float64); ok {
+					return st, nil
+				}
 			}
-			return turn, nil
+			return turn, nil // pre-send turn: the send may already have completed it
 		}
 	}
 	why := ""
