@@ -726,7 +726,7 @@ func awaitMessage(terminal, id string, argv []string, text string, attempts int)
 
 func shellProgram(name string) bool {
 	switch strings.ToLower(filepath.Base(name)) {
-	case "bash", "sh", "dash", "zsh", "fish", "ksh", "csh", "tcsh", "nu", "nushell",
+	case "bash", "sh", "dash", "zsh", "fish", "ksh", "ash", "mksh", "yash", "csh", "tcsh", "nu", "nushell",
 		"pwsh", "powershell", "cmd", "cmd.exe":
 		return true
 	}
@@ -914,7 +914,7 @@ func agentForegroundFor(reply map[string]any, argv []string, promptHash, resumed
 
 func looksLikePrompt(args []string) bool {
 	for _, arg := range args {
-		if strings.HasPrefix(arg, "You are the ") || strings.HasPrefix(arg, "You are a ") {
+		if strings.HasPrefix(arg, "You ") {
 			return true
 		}
 	}

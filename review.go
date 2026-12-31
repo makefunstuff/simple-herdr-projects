@@ -280,7 +280,7 @@ func workflowGate(t task) error {
 	last := lastWorkingStep(wf)
 	if wf.mode == "single" {
 		if t.head.text("stage") != last {
-			return refuse("%s is at step %q of workflow %s; report %q with shp status %s --stage %s before review", t.id, t.head.text("stage"), wf.name, last, t.id, last)
+			return refuse("%s is at step %q of workflow %s; report %q with shp status %s --stage %s --launch %s before review", t.id, t.head.text("stage"), wf.name, last, t.id, last, t.head.text("launch_id"))
 		}
 		return nil
 	}

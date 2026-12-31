@@ -376,6 +376,8 @@ func resume(tab agentTab, session string) error {
 	if _, err := hc("keys", tab.terminal, "ctrl+e", "ctrl+u"); err != nil {
 		return err
 	}
+	beforeResume, _ := hcJSON("get", tab.terminal)
+	startedBare := beforeResume != nil && foreground(beforeResume) == ""
 	command := append(slices.Clone(tab.argv), "--resume", session)
 	if _, err := hc("send", "--", tab.terminal, shellLine(command)); err != nil {
 		return err
@@ -418,7 +420,7 @@ func resume(tab agentTab, session string) error {
 			return err
 		}
 		message = resumeMessage(current)
-		pid, err := verifyResumedForeground(tab, session)
+		pid, err := verifyResumedForeground(tab, session, startedBare)
 		if err != nil {
 			return err
 		}
@@ -433,7 +435,7 @@ func resume(tab agentTab, session string) error {
 		}
 	}
 	if tab.taskID == "" {
-		if _, err := verifyResumedForeground(tab, session); err != nil {
+		if _, err := verifyResumedForeground(tab, session, startedBare); err != nil {
 			return err
 		}
 	}
@@ -443,12 +445,22 @@ func resume(tab agentTab, session string) error {
 	return nil
 }
 
-func verifyResumedForeground(tab agentTab, session string) (int, error) {
+func verifyResumedForeground(tab agentTab, session string, startedBare bool) (int, error) {
 	reply, err := hcJSON("get", tab.terminal)
 	if err != nil {
 		return 0, err
 	}
-	if reply["state"] != "live" || !agentForegroundFor(reply, tab.argv, "", session, "", "", 0) {
+	ok := reply["state"] == "live" && agentForegroundFor(reply, tab.argv, "", session, "", "", 0)
+	if !ok && startedBare && reply["state"] == "live" {
+		front, _ := reply["foreground"].(map[string]any)
+		status, _ := reply["status"].(map[string]any)
+		name, _ := front["name"].(string)
+		_, hasArgv := front["argv"]
+		// Older hc replies may omit argv; a verified shell-to-Claude transition
+		// of our own typed command is positive evidence.
+		ok = !hasArgv && name == filepath.Base(tab.argv[0]) && status["app"] == "claude-code"
+	}
+	if !ok {
 		return 0, refuse("typed the resume of %s, but %s is not running the resumed session; it was not told of the restart", session, tab.terminal)
 	}
 	return foregroundPID(reply), nil

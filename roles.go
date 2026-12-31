@@ -336,10 +336,10 @@ func workerContract(t task, launch string) string {
 			"Report with: shp status %s --progress <0-100> --step \"<what you are doing>\" --left <e.g. 20m>\n"+
 			"If you need the person, run: shp ask %s \"<your question>\" and wait for the answer here.\n"+
 			"When your work is committed, run: shp review %s. Check the report's blocking count: fix blocking findings, commit and review again.\n"+
-			"The report records the blocking count (findings at or above must_fix). Once it is 0, run: shp ready %s --summary \"<what the person can now do, with verification evidence and outstanding limitations>\".\n"+
+			"The review command prints the \"to fix\" count (findings at or above must_fix), stored as blocking in shp show %s --json. Once blocking is 0, run: shp ready %s --summary \"<what the person can now do, with verification evidence and outstanding limitations>\".\n"+
 			"Review refuses past the rounds limit; then ask the person: only a person passes --again.\n",
 		expand(t.head.text("worktree")), t.head.text("branch"), tilde(t.path),
-		t.id, t.id, t.id, t.id)
+		t.id, t.id, t.id, t.id, t.id)
 }
 
 // dropLines removes boilerplate lines from a guide; blank runs are kept short.
@@ -401,7 +401,7 @@ func stepPrompt(t task, r roleDef, previous string, final bool, launchID string,
 		report := filepath.Join(filepath.Dir(t.path), fmt.Sprintf("%s.review-%d.md", t.id, round))
 		head += fmt.Sprintf("The final handoff is already recorded. Read %s. Fix blocking findings, commit and run shp review %s, not another handoff. Only the person authorizes extra rounds. After a clean round on your commit, run shp ready %s --summary SUMMARY.\n", tilde(report), t.id, t.id)
 	} else if final {
-		head += fmt.Sprintf("Verify and commit before handing off. The handoff runs the independent review. Read the report, use its recorded blocking count (findings at or above must_fix): fix those, commit and run shp review %s. Only the person can authorize extra rounds. Once blocking is 0, run shp ready %s --summary SUMMARY with evidence and outstanding limitations.\n", t.id, t.id)
+		head += fmt.Sprintf("Verify and commit before handing off. The handoff runs the independent review. Use the command's \"to fix\" count (findings at or above must_fix, stored as blocking in shp show %s --json): fix those, commit and run shp review %s. Only the person can authorize extra rounds. Once blocking is 0, run shp ready %s --summary SUMMARY with evidence and outstanding limitations.\n", t.id, t.id, t.id)
 	} else {
 		head += "After a successful handoff, stop: do not edit files again.\n"
 	}
@@ -667,6 +667,9 @@ func launchNext(t task, wf workflow, r roleDef, argv []string, previous string) 
 	live, err := hcJSON("get", terminal)
 	if err != nil {
 		return fail(err)
+	}
+	if live["state"] != "live" || !agentForegroundFor(live, argv, textHash(prompt), "", "", "", 0) {
+		return fail(refuse("%s: the successor is not running the acknowledged agent", id))
 	}
 	pid := foregroundPID(live)
 	if err := writeArgvFile(launchArgvPath(id, launchID), argv); err != nil {

@@ -561,7 +561,7 @@ func TestWorkerPromptSubstitutesEveryValueOnce(t *testing.T) {
 			"Report with: shp status " + id + " --progress <0-100> --step \"<what you are doing>\" --left <e.g. 20m>",
 			"If you need the person, run: shp ask " + id + " \"<your question>\" and wait for the answer here.",
 			"When your work is committed, run: shp review " + id + ".",
-			"The report records the blocking count (findings at or above must_fix). Once it is 0, run: shp ready " + id + " --summary",
+			"The review command prints the \"to fix\" count (findings at or above must_fix), stored as blocking in shp show " + id + " --json. Once blocking is 0, run: shp ready " + id + " --summary",
 		} {
 			wantIn(t, prompt, want)
 		}

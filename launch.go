@@ -616,8 +616,8 @@ func launch(spaceHead header, t task, plan workerLaunch) (string, string, error)
 	if err != nil {
 		return workspace, terminal, err
 	}
-	if reply["state"] != "live" {
-		return workspace, terminal, refuse("%s: the worker exited right after launch", t.id)
+	if reply["state"] != "live" || !agentForegroundFor(reply, plan.argv, textHash(plan.prompt), "", "", "", 0) {
+		return workspace, terminal, refuse("%s: the worker is not running the acknowledged agent", t.id)
 	}
 	if len(t.head.list("asks")) > 0 {
 		if _, err := update(t.id, func(cur *task) error {
