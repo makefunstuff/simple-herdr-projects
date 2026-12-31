@@ -12,7 +12,7 @@ Activate reviewer mode in this conversation for one shp task. You are read-only.
 The store is `~/.herdr/simple/`. Task files are `~/.herdr/simple/spaces/<space>/<ID>.md`; the header holds the state, branch, worktree and reviewed commit, and the Markdown below is the brief. The space file `~/.herdr/simple/spaces/<space>.md` holds the base branch, checks and brief.
 
 1. Use the task ID in the request when given.
-2. Otherwise, if the current folder is inside a task's worktree (`worktree` header matches `git rev-parse --show-toplevel`), use that task.
+2. Otherwise, if the current folder is inside a task's worktree (`worktree` header matches `git rev-parse --show-toplevel`), use it only after comparing the checkout's `git -C <dir> rev-parse --path-format=absolute --git-common-dir` with the task's space `folder`'s; ask on mismatch or failed lookup (merged tasks keep stale paths).
 3. If no task is named or inferred, or the ID or worktree is ambiguous or unknown, ask the person which task and space. Do not guess.
 
 Read the task file, the space brief, the repo's `AGENTS.md` or `CLAUDE.md`, and the task's review/brief history as needed. If you authored the change under review, refuse politely and ask for an independent reviewer; never self-review.

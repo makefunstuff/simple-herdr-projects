@@ -352,6 +352,9 @@ func expectFolder(name string, head header, flag string) error {
 	if err != nil {
 		return refuse("--expect-folder %s: %v", flag, err)
 	}
+	if !want.IsDir() {
+		return refuse("--expect-folder %s is not a folder", flag)
+	}
 	folder := expand(head.text("folder"))
 	got, err := os.Stat(folder)
 	if err != nil {

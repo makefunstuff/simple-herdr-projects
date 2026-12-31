@@ -12,7 +12,7 @@ Activate implementer mode in this conversation. This is the existing shp worker 
 The store is `~/.herdr/simple/`. Task files live at `~/.herdr/simple/spaces/<space>/<ID>.md`: the header is the task state, the Markdown below is the brief. Space files are `~/.herdr/simple/spaces/<space>.md` with the space brief and settings.
 
 1. If the request names a task ID (for example `WORK-3`), use it.
-2. Otherwise, if the current folder is inside a task's worktree (its `worktree` header matches `git rev-parse --show-toplevel`), use that task.
+2. Otherwise, if the current folder is inside a task's worktree (its `worktree` header matches `git rev-parse --show-toplevel`), use it only after comparing the checkout's `git -C <dir> rev-parse --path-format=absolute --git-common-dir` with the task's space `folder`'s; ask on mismatch or failed lookup (merged tasks keep stale paths).
 3. If there is no working directory context and no ID, or the ID is unknown, or several tasks or spaces match, ask the person which task and space. Do not guess or pick another task.
 
 Read the task header and brief, the space brief, and the repo's `AGENTS.md` or `CLAUDE.md` before changing anything. Also read the worker rules already in the conversation if present; the task file is the state.

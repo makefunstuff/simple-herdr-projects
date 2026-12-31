@@ -140,6 +140,25 @@ func TestSpaceConfigure(t *testing.T) {
 		wantIn(t, got, "--expect-folder needs a folder")
 	})
 
+	t.Run("expect-folder refuses a stale space whose folder is now a file", func(t *testing.T) {
+		f := newFixture(t)
+		stale := f.makeRepo("stale")
+		f.ok("space", "add", "stale", "--folder", stale)
+		if err := os.RemoveAll(stale); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(stale, []byte("now a file\n"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		path := filepath.Join(f.store, "spaces", "stale.md")
+		before := string(mustRead(t, path))
+		got := f.refused("space", "configure", "stale", "--worker", `["claude"]`, "--expect-folder", stale)
+		wantIn(t, got, "is not a folder")
+		if after := string(mustRead(t, path)); after != before {
+			t.Errorf("the stale space was changed:\n%s", after)
+		}
+	})
+
 	t.Run("legacy empty coordinator falls back to global and can be configured", func(t *testing.T) {
 		f := newFixture(t)
 		f.writeConfig("---\ncoordinator: [\"pi\", \"--model\", \"global\"]\nworker: [\"pi\"]\nreviewer: [\"pi\"]\n---\n")
