@@ -179,7 +179,9 @@ func agentTabs() (tabs []agentTab, failed bool, err error) {
 			if launch := t.head.text("launch_id"); launch != "" {
 				labels = append(labels, "herdr.launch="+launch)
 			}
-			if t.head.text("stage") != "worker" {
+			if launch := t.head.text("launch_id"); launch != "" {
+				opening = stageOpening(t, t.head.text("stage"), launch)
+			} else {
 				opening = "You are the " + t.head.text("stage") + " for task " + t.id + " "
 			}
 		}
@@ -256,7 +258,7 @@ func sessionFor(folder, opening string) (string, error) {
 			return strings.TrimSuffix(filepath.Base(path), ".jsonl"), nil
 		}
 	}
-	return "", refuse("no Claude session in %s starts with %q", tilde(dir), opening)
+	return "", refuse("no Claude session in %s starts with %q; close the bare task tab and restart the saved stage with shp start after setting it to todo", tilde(dir), opening)
 }
 
 // firstPrompt is the text of the first user message in a Claude transcript,

@@ -120,14 +120,14 @@ func lock() (func(), error) {
 // taskOperation excludes launches, handoffs and verdict recording without
 // holding the store lock across terminal calls. A dead caller releases it.
 func taskOperation(id string) (func(), error) {
-	return lockTaskOperation(id, false)
+	return lockTaskFile(id, "operation", false)
 }
 
-func lockTaskOperation(id string, wait bool) (func(), error) {
+func lockTaskFile(id, kind string, wait bool) (func(), error) {
 	if !taskID.MatchString(id) {
 		return nil, refuse("%s is not a task id", id)
 	}
-	path := filepath.Join(store(), "."+id+".lock")
+	path := filepath.Join(store(), "."+id+"."+kind+".lock")
 	file, err := os.OpenFile(path, os.O_CREATE|os.O_RDWR, 0o600)
 	if err != nil {
 		return nil, wrap(path, err)

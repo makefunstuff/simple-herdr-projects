@@ -213,6 +213,11 @@ func start(id string, queued bool) (task, error) {
 		return task{}, err
 	}
 	defer operation()
+	routing, err := lockTaskFile(id, "routing", false)
+	if err != nil {
+		return task{}, err
+	}
+	defer routing()
 	t, err := loadTask(id)
 	if err != nil {
 		return task{}, err
@@ -455,6 +460,12 @@ func launch(spaceHead header, t task) (string, error) {
 	workspace, _ := reply["space"].(string)
 	if terminal == "" {
 		return workspace, refuse("herdr-app made no terminal for %s", t.id)
+	}
+	if separate && workspace == "" {
+		if _, err := hc("kill", terminal); err != nil {
+			return "", err
+		}
+		return "", refuse("herdr-app made no workspace for %s's separate workflow", t.id)
 	}
 	if _, err := update(t.id, func(cur *task) error {
 		var recorded any

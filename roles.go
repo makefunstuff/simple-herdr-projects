@@ -55,7 +55,6 @@ type roleDef struct {
 	name  string
 	body  string
 	agent []string
-	from  string // where the body came from, for errors
 }
 
 // loadRole resolves a role by name. explicit means the person named it, so a
@@ -83,12 +82,12 @@ func loadRole(name string, explicit bool) (roleDef, error) {
 			if err := checkArgv(name, agent); err != nil {
 				return roleDef{}, err
 			}
-			return roleDef{name: name, body: body, agent: agent, from: tilde(path)}, nil
+			return roleDef{name: name, body: body, agent: agent}, nil
 		} else if !strings.HasPrefix(strings.TrimSpace(text), "---") {
 			if strings.TrimSpace(text) == "" {
 				return roleDef{}, refuse("%s: role %s has no prompt", tilde(path), name)
 			}
-			return roleDef{name: name, body: text, from: tilde(path)}, nil
+			return roleDef{name: name, body: text}, nil
 		}
 		return roleDef{}, perr
 	}
@@ -97,7 +96,7 @@ func loadRole(name string, explicit bool) (roleDef, error) {
 	if text, err := readText(path); err == nil {
 		body := stripFrontmatter(text)
 		if strings.TrimSpace(body) != "" && !(body == text && strings.HasPrefix(text, "---\n")) {
-			return roleDef{name: name, body: body, from: tilde(path)}, nil
+			return roleDef{name: name, body: body}, nil
 		}
 		if explicit {
 			return roleDef{}, refuse("%s: empty guide or malformed frontmatter", tilde(path))
@@ -106,7 +105,7 @@ func loadRole(name string, explicit bool) (roleDef, error) {
 		return roleDef{}, err
 	}
 	if embedded := embeddedGuide(name); embedded != "" {
-		return roleDef{name: name, body: embedded, from: "embedded"}, nil
+		return roleDef{name: name, body: embedded}, nil
 	}
 	if explicit {
 		return roleDef{}, refuse("no such role %q: create %s with the prompt, or use worker, reviewer or assistant", name, tilde(rolePath(name)))
@@ -246,7 +245,7 @@ func fillRole(body string, t task) string {
 func workerContract(t task) string {
 	return fmt.Sprintf(
 		"You are the worker for task %s in space %s.\n"+
-			"Work only in %s on branch %s; do not start other agents.\n"+
+			"Work only in %s on branch %s; do not start other agents. Only the person accepts, merges, marks done or removes the worktree.\n"+
 			"The task file is %s: its header is the state, the Markdown below is the brief.\n"+
 			"Report with: shp status %s --progress <0-100> --step \"<what you are doing>\" --left <e.g. 20m>\n"+
 			"If you need the person, run: shp ask %s \"<your question>\" and wait for the answer here.\n"+
@@ -257,15 +256,19 @@ func workerContract(t task) string {
 		t.id, t.id, t.id, t.id)
 }
 
+func stageOpening(t task, stage, launch string) string {
+	return fmt.Sprintf("You are the %s for task %s in space %s. Launch: %s.\n", stage, t.id, t.space, launch)
+}
+
 // stepPrompt is the first message for one step of a separate workflow.
 func stepPrompt(t task, r roleDef, previous string, final bool, launchID string, prevStage string) string {
 	step := r.name
-	head := fmt.Sprintf("You are the %s for task %s in space %s.\n", step, t.id, t.space)
+	head := stageOpening(t, step, launchID)
 	if prevStage != "" {
 		head += fmt.Sprintf("Before changing files, run: shp retire %s %s %s. If it fails, stop and ask the person; do not begin work.\n", t.id, prevStage, launchID)
 	}
 	output := tilde(filepath.Join(filepath.Dir(t.path), t.id+".output-"+step+".md"))
-	head += fmt.Sprintf("Work only in %s on branch %s. Read %s and the repo rules. Do not start other agents.\n"+
+	head += fmt.Sprintf("Make project changes only in %s on branch %s. Read %s and the repo rules. Do not start other agents. Only the person accepts, merges, marks done or removes the worktree.\n"+
 		"Report progress with shp status %s --step TEXT. If blocked, use shp ask %s QUESTION and wait.\n",
 		expand(t.head.text("worktree")), t.head.text("branch"), tilde(t.path), t.id, t.id)
 	if t.head.text("reviewed") != "1" {
@@ -280,6 +283,7 @@ func stepPrompt(t task, r roleDef, previous string, final bool, launchID string,
 	} else {
 		head += "After a successful handoff, stop: do not edit files again.\n"
 	}
+	head += "The stage lifecycle above takes precedence over any older workflow instructions below.\n"
 	body := fillRole(r.body, t)
 	if previous != "" {
 		body = "Previous step's handoff:\n" + previous + "\n\n" + body
@@ -391,7 +395,21 @@ func handoffCmd(raw []string) error {
 	if t.head.text("reviewed") == "1" {
 		return refuse("%s already completed its final handoff; use shp review for fixes", t.id)
 	}
+	var next roleDef
+	var argv []string
 	if index+1 < len(wf.steps) && wf.steps[index+1] != "reviewer" {
+		next, err = loadRole(wf.steps[index+1], true)
+		if err != nil {
+			return err
+		}
+		cfg, err := config()
+		if err != nil {
+			return err
+		}
+		argv = roleAgent(next.name, next, nil, cfg)
+		if err := checkArgv(next.name, argv); err != nil {
+			return err
+		}
 		live, err := liveTerminals("herdr.task="+t.id, "herdr.stage="+wf.steps[index+1])
 		if err != nil {
 			return err
@@ -413,9 +431,8 @@ func handoffCmd(raw []string) error {
 	if err := writeText(t.path, render(t.head, t.body)); err != nil {
 		return err
 	}
-	fmt.Printf("%s: %s handed off; starting the next step\n", t.id, wantStage)
 	unlock()
-	if err := advance(t.id, wf, index, token, a.bools["again"]); err != nil {
+	if err := advance(t.id, wf, index, token, a.bools["again"], next, argv); err != nil {
 		// Only the owning attempt clears its claim.
 		_, _ = update(t.id, func(cur *task) error {
 			if cur.head.text("handoff_claim") == wantStage+"@"+token {
@@ -425,12 +442,13 @@ func handoffCmd(raw []string) error {
 		})
 		return err
 	}
+	fmt.Printf("%s: %s handed off successfully\n", t.id, wantStage)
 	return nil
 }
 
 // advance launches the step after index, or the usual review when the
 // workflow is finished. Only the attempt holding the claim may advance.
-func advance(id string, wf workflow, index int, token string, again bool) error {
+func advance(id string, wf workflow, index int, token string, again bool, next roleDef, argv []string) error {
 	claim := wf.steps[index] + "@" + token
 	cur, err := loadTask(id)
 	if err != nil {
@@ -442,12 +460,18 @@ func advance(id string, wf workflow, index int, token string, again bool) error 
 	if index+1 >= len(wf.steps) || wf.steps[index+1] == "reviewer" {
 		return runReview(id, again, claim)
 	}
-	return launchNext(id, wf, index+1, token)
+	return launchNext(id, wf, index+1, token, next, argv)
 }
 
-// launchNext opens the next separate-workflow step in the task's workspace,
-// retiring the previous stage's terminals first.
-func launchNext(id string, wf workflow, index int, token string) error {
+// launchNext uses Herdr's agent-aware first message, never a raw terminal
+// send. The successor's first instruction waits for the transfer to finish,
+// then retires the predecessor before editing.
+func launchNext(id string, wf workflow, index int, token string, r roleDef, argv []string) error {
+	routing, err := lockTaskFile(id, "routing", false)
+	if err != nil {
+		return err
+	}
+	defer routing()
 	t, err := loadTask(id)
 	if err != nil {
 		return err
@@ -457,18 +481,6 @@ func launchNext(id string, wf workflow, index int, token string) error {
 		return refuse("%s: the handoff claim for %q is no longer held", id, wf.steps[index-1])
 	}
 	step := wf.steps[index]
-	r, err := loadRole(step, true)
-	if err != nil {
-		return err
-	}
-	cfg, err := config()
-	if err != nil {
-		return err
-	}
-	argv := roleAgent(step, r, nil, cfg)
-	if err := checkArgv(step, argv); err != nil {
-		return err
-	}
 	var previous string
 	if name := t.head.text("handoff"); name != "" {
 		want := fmt.Sprintf("%s.handoff-%s.md", t.id, wf.steps[index-1])
@@ -491,7 +503,7 @@ func launchNext(id string, wf workflow, index int, token string) error {
 	}
 	prompt := stepPrompt(t, r, previous, step == lastWorkingStep(wf), launchID, wf.steps[index-1])
 	prevLaunchID := t.head.text("launch_id")
-	terminal, err := openStepTab(t, step, argv, workspace)
+	terminal, err := openStepTab(t, step, argv, workspace, prompt)
 	if err != nil {
 		return err
 	}
@@ -502,11 +514,15 @@ func launchNext(id string, wf workflow, index int, token string) error {
 	if _, err := hc("label", terminal, "herdr.task="+t.id, "herdr.role="+step, "herdr.stage="+step, "herdr.launch="+launchID); err != nil {
 		return fail(err)
 	}
-	// Publish the new owner before delivering its prompt, so an ask from
-	// the successor routes to it, not to the outgoing stage.
+	if err := awaitStagePrompt(terminal); err != nil {
+		if stopErr := stopStage(id, step, launchID); stopErr != nil {
+			return fmt.Errorf("%w; could not retire failed successor: %v", err, stopErr)
+		}
+		return err
+	}
 	if _, err := update(id, func(cur *task) error {
 		if cur.head.text("status") != "working" || paused(cur.head.text("step")) || cur.head.text("handoff_claim") != claim {
-			return refuse("%s: state changed while launching %s; the new tab was retired", id, step)
+			return refuse("%s changed while launching %s", id, step)
 		}
 		cur.head.set("stage", step)
 		cur.head.set("role", step)
@@ -514,73 +530,22 @@ func launchNext(id string, wf workflow, index int, token string) error {
 		cur.head.set("previous_stage", wf.steps[index-1])
 		cur.head.set("previous_launch", prevLaunchID)
 		cur.head.set("handoff_in", fmt.Sprintf("%s.handoff-%s.md", t.id, wf.steps[index-1]))
+		cur.head.set("handoff_claim", nil)
 		cur.head.set("step", "workflow "+wf.name+": "+step)
 		return nil
 	}); err != nil {
 		return fail(err)
 	}
-	rollback := func(err error) error {
-		if stopErr := stopStage(id, step, launchID); stopErr != nil {
-			return fmt.Errorf("%w; could not roll back: %v", err, stopErr)
-		}
-		_, saveErr := update(id, func(cur *task) error {
-			if cur.head.text("launch_id") == launchID && cur.head.text("handoff_claim") == claim {
-				cur.head.set("stage", wf.steps[index-1])
-				cur.head.set("role", wf.steps[index-1])
-				if index > 1 {
-					cur.head.set("handoff_in", fmt.Sprintf("%s.handoff-%s.md", t.id, wf.steps[index-2]))
-				} else {
-					cur.head.set("handoff_in", nil)
-				}
-				if !paused(cur.head.text("step")) {
-					cur.head.set("step", "workflow "+wf.name+": "+wf.steps[index-1])
-				}
-				cur.head.set("handoff_claim", nil)
-				cur.head.set("launch_id", prevLaunchID)
-				cur.head.set("previous_stage", t.head.val("previous_stage"))
-				cur.head.set("previous_launch", t.head.val("previous_launch"))
-			}
-			return nil
-		})
-		if saveErr != nil {
-			return fmt.Errorf("%w; could not roll back: %v", err, saveErr)
-		}
-		return err
-	}
-	// The successor retires the outgoing owner on its first instruction:
-	// shp handoff itself runs inside the outgoing tab, so it cannot kill
-	// that tab before delivering the prompt.
-	if err := awaitStageAgent(terminal, filepath.Base(argv[0])); err != nil {
-		return rollback(err)
-	}
-	if _, err := update(id, func(cur *task) error {
-		if cur.head.text("status") != "working" || paused(cur.head.text("step")) || cur.head.text("handoff_claim") != claim || cur.head.text("launch_id") != launchID {
-			return refuse("%s changed before delivery to %s", id, step)
-		}
-		return nil
-	}); err != nil {
-		return rollback(err)
-	}
-	if _, err := hc("send", "--", terminal, prompt); err != nil {
-		return rollback(err)
-	}
-	_, err = update(id, func(cur *task) error {
-		if cur.head.text("launch_id") == launchID && cur.head.text("handoff_claim") == claim {
-			cur.head.set("handoff_claim", nil)
-		}
-		return nil
-	})
-	return err
+	return nil
 }
 
-// openStepTab opens a step's tab without its prompt: the caller publishes
-// the new owner and retires the old one, then delivers the prompt.
-func openStepTab(t task, step string, argv []string, workspace string) (string, error) {
+func openStepTab(t task, step string, argv []string, workspace, prompt string) (string, error) {
 	reply, err := herdrApp("tab.new", map[string]any{
 		"name":   strings.ToUpper(step[:1]) + step[1:],
 		"space":  workspace,
 		"folder": expand(t.head.text("worktree")),
 		"argv":   argv,
+		"task":   prompt,
 	})
 	if err != nil {
 		return "", err
@@ -592,8 +557,9 @@ func openStepTab(t task, step string, argv []string, workspace string) (string, 
 	return terminal, nil
 }
 
-// awaitStageAgent keeps a handoff out of the shell if the agent never starts.
-func awaitStageAgent(terminal, agent string) error {
+// Await acknowledgement from the launcher itself. A generic live terminal
+// could be a shell; never fall back to typing the handoff into it.
+func awaitStagePrompt(terminal string) error {
 	for range 30 {
 		reply, err := hcJSON("get", terminal)
 		if err != nil {
@@ -602,13 +568,13 @@ func awaitStageAgent(terminal, agent string) error {
 		if reply["state"] != "live" {
 			break
 		}
-		status, _ := reply["status"].(map[string]any)
-		if program := foreground(reply); status["state"] != "blocked" && program != "" && (program == agent || status["app"] == agent || agent == "claude" && status["app"] == "claude-code") {
+		first, _ := reply["first_message"].(map[string]any)
+		if first["sent"] == true {
 			return nil
 		}
 		time.Sleep(time.Second)
 	}
-	return refuse("%s: %s did not start in the successor terminal", terminal, agent)
+	return refuse("%s: successor did not receive its first message", terminal)
 }
 
 func stopStage(id, stage, launch string) error {
@@ -638,7 +604,7 @@ func retireCmd(raw []string) error {
 		return usage("retire takes a task id, predecessor stage and current launch id")
 	}
 	id, stage, launch := raw[0], raw[1], raw[2]
-	unlock, err := lockTaskOperation(id, true)
+	unlock, err := lockTaskFile(id, "operation", true)
 	if err != nil {
 		return err
 	}

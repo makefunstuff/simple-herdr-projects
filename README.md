@@ -53,7 +53,8 @@ optional `agent: ["argv", ...]` frontmatter. Built-ins are `worker`,
 `reviewer` and `assistant`; a file shadows a built-in, and
 `~/.config/herdr-core/templates/<name>.md` is the next lookup. Placeholders
 `{{id}}`, `{{space}}`, `{{worktree}}`, `{{branch}}` and `{{task}}` are filled
-in. shp always adds the task/space identity, lifecycle and review-gate
+in task prompts. Assistant prompts instead use `{{space}}`, `{{folder}}`
+and `{{file}}`. shp always adds the task/space identity, lifecycle and review-gate
 instructions, so a custom prompt never drops them. `--agent` on `shp add`
 wins over a role's agent; a role's agent wins over `config.md`.
 
@@ -76,7 +77,18 @@ mode: separate
 ---
 ```
 
-`shp add "Title" --workflow plan-build` picks it (not with `--role`). A single-worker workflow uses `mode: single` and `steps: ["planner", "worker"]` the same way. To see which guide is active, `shp show <id>` names the `role`/`workflow`/`stage`, and the prompt itself starts with the identity and lifecycle contract.
+Save this as `plan-build.md` and select it with `shp add "Title" --workflow plan-build`.
+For a single worker, save a second file, `plan-build-one.md`:
+
+```
+---
+steps: ["planner", "worker"]
+mode: single
+---
+```
+
+Select it with `shp add "Title" --workflow plan-build-one`. Neither workflow
+selector can be combined with `--role`.
 `mode: single` gives one worker every step's instructions in order;
 `mode: separate` launches a distinct agent per step, and each step hands off
 with `shp handoff <id> --stage <current-stage> --launch <launch-id> --file <output>`, which launches the next step (or the

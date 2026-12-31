@@ -1,6 +1,7 @@
 package main
 
 import (
+	"encoding/json"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -131,7 +132,21 @@ func TestSingleAndSeparateWorkflows(t *testing.T) {
 		t.Errorf("wrong-stage handoff: %s", got)
 	}
 	plannerLaunch := fmt.Sprint(f.header(id2)["launch_id"])
-	f.ok("handoff", id2, "--stage", "planner", "--launch", plannerLaunch, "--file", plan)
+	transition := []string{"handoff", id2, "--stage", "planner", "--launch", plannerLaunch, "--file", plan}
+	f.fact("successor_exits", true)
+	if got := f.refused(transition...); !strings.Contains(got, "first message") {
+		t.Errorf("exit during launch: %s", got)
+	}
+	if got := f.header(id2); got["stage"] != "planner" || got["launch_id"] != plannerLaunch {
+		t.Fatalf("failed delivery changed owner: %v", got)
+	}
+	if len(f.sent("t11")) != 0 {
+		t.Fatal("shp typed into the successor instead of using native delivery")
+	}
+	if err := os.Remove(filepath.Join(f.state, "successor_exits")); err != nil {
+		t.Fatal(err)
+	}
+	f.ok(transition...)
 	if got := f.header(id2); got["stage"] != "builder" {
 		t.Fatalf("stage after handoff: %v", got)
 	}
@@ -140,9 +155,21 @@ func TestSingleAndSeparateWorkflows(t *testing.T) {
 		t.Errorf("old launch ID accepted: %s", got)
 	}
 	var delivered string
-	for _, call := range f.calls("hc.log") {
-		if len(call) == 4 && call[0] == "send" && call[2] == "t11" {
-			delivered = call[3]
+	for _, call := range f.calls("app.log") {
+		if len(call) == 3 && call[1] == "tab.new" {
+			var payload struct {
+				Name, Task string
+				Argv       []string
+			}
+			if err := json.Unmarshal([]byte(call[2]), &payload); err != nil {
+				t.Fatal(err)
+			}
+			if payload.Name == "Builder" {
+				delivered = payload.Task
+				if fmt.Sprint(payload.Argv) != "[pi]" {
+					t.Errorf("builder argv: %v", payload.Argv)
+				}
+			}
 		}
 	}
 	for _, want := range []string{"You are the builder for task " + id2, "the plan", "SECOND-STEP-BUILD " + id2,
@@ -157,7 +184,7 @@ func TestSingleAndSeparateWorkflows(t *testing.T) {
 	}})
 	f.fact("track_kills", true)
 	f.ok("retire", id2, "planner", builderLaunch)
-	if !hasCall(f.calls("hc.log"), "kill", "t9") || hasCall(f.calls("hc.log"), "kill", "t11") {
+	if !hasCall(f.calls("hc.log"), "kill", "t9") {
 		t.Fatalf("retirement did not target the planner")
 	}
 	f.ok("ask", id2, "Which proof?")
@@ -203,9 +230,19 @@ func TestTaskOperationExcludesReviewAndReady(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer unlock()
-	for _, cmd := range [][]string{{"review", id, "--again"}, {"reviewed", id, "--report", "unused"}, {"ready", id}, {"say", id, "not during transfer"}} {
+	for _, cmd := range [][]string{{"review", id, "--again"}, {"reviewed", id, "--report", "unused"}, {"ready", id}} {
 		if got := f.refused(cmd...); !strings.Contains(got, "operation in progress") {
 			t.Errorf("%v: %s", cmd, got)
 		}
+	}
+	f.worker(id)
+	f.ok("say", id, "allowed during review")
+	routing, err := lockTaskFile(id, "routing", false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer routing()
+	if got := f.refused("say", id, "not during transfer"); !strings.Contains(got, "operation in progress") {
+		t.Errorf("say during transfer: %s", got)
 	}
 }

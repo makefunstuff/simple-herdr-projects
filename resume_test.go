@@ -60,6 +60,34 @@ func (f *fixture) sent(terminal string) []string {
 	return texts
 }
 
+func TestResumeMatchesWorkflowLaunch(t *testing.T) {
+	f := newFixture(t)
+	f.writeConfig(claudeConfig)
+	f.makeSpace("work")
+	path := filepath.Join(f.store, "workflows", "one.md")
+	if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(path, []byte("---\nsteps: [\"worker\"]\n---\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	id := f.addTask("Restarted workflow", "--workflow", "one")
+	f.ok("start", id)
+	launch := f.header(id)["launch_id"].(string)
+	f.fact("ls.json", map[string]any{"terminals": []any{
+		shell("t9", map[string]any{"herdr.stage": "worker", "herdr.task": id, "herdr.launch": launch}),
+	}})
+	opening := "You are the worker for task " + id + " in space work. Launch: "
+	worktree := f.worktree(id)
+	f.transcript(worktree, "s-old", opening+"old.\n", time.Minute)
+	failed := f.shp("", "resume")
+	if failed.code != 1 || !strings.Contains(failed.stdout, "no Claude session") || len(f.sent("t9")) != 0 {
+		t.Fatalf("resume without a matching launch: %+v, sends %v", failed, f.sent("t9"))
+	}
+	f.transcript(worktree, "s-current", opening+launch+".\n", time.Hour)
+	wantIn(t, f.ok("resume"), "resumed session s-current in t9")
+}
+
 func TestResume(t *testing.T) {
 	t.Run("brings back a bare Assistant and worker on their sessions", func(t *testing.T) {
 		f := newFixture(t)

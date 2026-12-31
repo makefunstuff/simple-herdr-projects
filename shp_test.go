@@ -160,11 +160,9 @@ func fakeTerminal(state, address string) map[string]any {
 		reply["foreground"] = map[string]any{"pid": 2, "name": "claude"}
 		reply["status"] = map[string]any{"app": "claude-code"}
 	}
-	if address == "t11" {
-		if agent, err := os.ReadFile(filepath.Join(state, "successor-agent")); err == nil {
-			reply["pid"] = 1
-			reply["foreground"] = map[string]any{"pid": 2, "name": string(agent)}
-		}
+	if address == "t11" && exists(filepath.Join(state, "successor_exits")) {
+		reply["state"] = "finished"
+		reply["first_message"] = map[string]any{"sent": false}
 	}
 	return reply
 }
@@ -205,11 +203,6 @@ func fakeApp(state string, args []string) int {
 		fmt.Println(`{"error": "no such space"}`)
 		return 1
 	case args[1] == "tab.new":
-		var payload struct{ Argv []string }
-		_ = json.Unmarshal([]byte(args[2]), &payload)
-		if len(payload.Argv) > 0 {
-			_ = os.WriteFile(filepath.Join(state, "successor-agent"), []byte(filepath.Base(payload.Argv[0])), 0o644)
-		}
 		fmt.Println(`{"space": "sp-test", "tab": "tb-step", "terminal": "t11"}`)
 	case args[1] == "space.new" && strings.Contains(args[2], `"argv"`):
 		if exists(filepath.Join(state, "app_slow")) {
