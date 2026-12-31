@@ -238,6 +238,9 @@ func addCmd(raw []string) error {
 		}
 	}
 	if hasRole {
+		if err := validName("role", chosenRole); err != nil {
+			return err
+		}
 		if err := validateTaskRole(chosenRole, "", ""); err != nil {
 			return err
 		}
@@ -509,8 +512,13 @@ func reportCmd(raw []string) error {
 	if err != nil {
 		return err
 	}
-	if launch, ok := a.value("launch"); ok && launch != t.head.text("launch_id") {
-		return refuse("%s: launch %q is not current; a stale status report was refused", a.words[0], launch)
+	if launch, ok := a.value("launch"); ok {
+		if launch != t.head.text("launch_id") {
+			return refuse("%s: launch %q is not current; a stale status report was refused", a.words[0], launch)
+		}
+		if paused(t.head.text("step")) {
+			return refuse("%s is paused (%s); only the person or the coordinator resumes it", a.words[0], t.head.text("step"))
+		}
 	}
 	if hasStage {
 		launch, hasLaunch := a.value("launch")
@@ -695,10 +703,19 @@ func awaitMessage(terminal, id string, argv []string, text string, attempts int,
 				}
 				continue
 			}
-			if agentForegroundFor(reply, argv, textHash(text), "", "", "", 0) {
+			// hc keeps first_message only when delivery failed. With none, the
+			// launch itself must show the prompt reached the agent: herdr-app
+			// passes it in the terminal's argv.
+			if agentForegroundFor(reply, argv, textHash(text), "", "", "", 0) && launchCarries(reply, launchReply, text) {
 				return foregroundPID(reply), nil
 			}
-			return 0, refuse("%s: the agent is not running after launch", id)
+			if check == attempts-1 {
+				break
+			}
+			if _, err := hcJSON("wait", terminal, "--timeout", "1"); err != nil {
+				return 0, err
+			}
+			continue
 		}
 		ack, ok := ackVal.(map[string]any)
 		if !ok {
@@ -731,7 +748,7 @@ func awaitMessage(terminal, id string, argv []string, text string, attempts int,
 		}
 	}
 	if !ackSeen {
-		return 0, refuse("%s: malformed first-message acknowledgement from %s", id, terminal)
+		return 0, refuse("%s: no evidence the agent in %s received its first message", id, terminal)
 	}
 	if !firstSent && last != nil && agentForegroundFor(last, argv, textHash(text), "", "", "", 0) && text != "" {
 		retryPID := foregroundPID(last)
@@ -834,17 +851,52 @@ func agentEntry(name string, argv []string) error {
 
 // scriptEntry allows an interpreter with a script or python's -m module and
 // rejects interpreter options that hide where the entry point is.
-// scriptEntry requires an interpreter to name what it runs: a script file
-// (by its extension) or python's -m module. Options are left to the
-// interpreter; without an entry point it would open an interactive prompt.
+// operandOptions are each runtime's options whose value is the next word,
+// so that word is never the script.
+var operandOptions = map[string][]string{
+	"python": {"-X", "-W", "--check-hash-based-pycs"},
+	"node":   {"-r", "--require", "--import", "--loader", "--experimental-loader", "-C", "--conditions", "--input-type", "--env-file"},
+	"ruby":   {"-I", "-r", "-E", "-C"},
+	"perl":   {"-I", "-M", "-m"},
+}
+
+// inlineCode are options that run code given on the command line.
+var inlineCode = []string{"-c", "-e", "-E", "--eval", "-p", "--print", "-r"}
+
+func runtimeFamily(exe string) string {
+	switch {
+	case strings.HasPrefix(exe, "python"):
+		return "python"
+	case exe == "node" || exe == "nodejs" || exe == "bun" || exe == "deno":
+		return "node"
+	}
+	return exe
+}
+
+// scriptEntry requires an interpreter to name what it runs: the first word
+// after its options, once their operands are consumed, must be a script file
+// (by its extension) or python's -m module. Anything else would leave an
+// interactive prompt, or run inline code, where shp could type.
 func scriptEntry(exe string, eff []string) error {
-	for i, arg := range eff[1:] {
-		if arg == "-m" && strings.HasPrefix(exe, "python") && i+2 < len(eff) && !strings.HasPrefix(eff[i+2], "-") {
+	family := runtimeFamily(exe)
+	for i := 1; i < len(eff); i++ {
+		arg := eff[i]
+		switch {
+		case arg == "-m" && family == "python":
+			if i+1 < len(eff) && !strings.HasPrefix(eff[i+1], "-") {
+				return nil
+			}
+		case slices.Contains(operandOptions[family], arg):
+			i++ // its operand
+			continue
+		case slices.Contains(inlineCode, arg) && !(family == "python" && arg == "-E"):
+			return refuse("agent %s runs inline code, not a script file or module", exe)
+		case strings.HasPrefix(arg, "-"):
+			continue
+		case scriptFile(arg):
 			return nil
 		}
-		if !strings.HasPrefix(arg, "-") && scriptFile(arg) {
-			return nil
-		}
+		break
 	}
 	return refuse("agent %s needs a script file or module to run, not an interactive prompt", exe)
 }
@@ -853,6 +905,17 @@ func scriptFile(arg string) bool {
 	switch strings.ToLower(filepath.Ext(arg)) {
 	case ".js", ".mjs", ".cjs", ".ts", ".mts", ".py", ".rb", ".pl", ".php", ".lua":
 		return true
+	}
+	return false
+}
+
+// launchCarries reports whether a launch put the prompt in the agent's
+// argv, per the terminal's own record or the launcher's reply.
+func launchCarries(reply, launchReply map[string]any, text string) bool {
+	for _, source := range []map[string]any{reply, launchReply} {
+		if words, ok := asStrings(source["argv"]); ok && text != "" && slices.Contains(words, text) {
+			return true
+		}
 	}
 	return false
 }
@@ -939,16 +1002,12 @@ func agentForegroundFor(reply map[string]any, argv []string, promptHash, resumed
 		return true
 	case len(rest) == 1 && legacyOpening != "" && strings.HasPrefix(rest[0], legacyOpening):
 		return true
-	case len(rest) == 2 && rest[0] == "--resume" && rest[1] != "":
-		if resumedSession != "" {
-			return rest[1] == resumedSession
-		}
+	case len(rest) == 2 && rest[0] == "--resume":
 		return legacySession != "" && rest[1] == legacySession
-	case len(rest) == 3 && rest[0] == "--resume" && rest[1] != "":
-		sessionOK := resumedSession != "" && rest[1] == resumedSession ||
-			resumedSession == "" && legacySession != "" && rest[1] == legacySession
-		return sessionOK && ((promptHash != "" && textHash(rest[2]) == promptHash) ||
-			(legacyOpening != "" && strings.HasPrefix(rest[2], legacyOpening)))
+	case len(rest) == 3 && rest[0] == "--resume":
+		return legacySession != "" && rest[1] == legacySession &&
+			(promptHash != "" && textHash(rest[2]) == promptHash ||
+				legacyOpening != "" && strings.HasPrefix(rest[2], legacyOpening))
 	default:
 		return false
 	}

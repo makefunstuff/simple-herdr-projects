@@ -10,6 +10,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -174,6 +175,15 @@ func fakeHC(state string, args []string) int {
 func fakeTerminal(state, address string) map[string]any {
 	reply := map[string]any{"state": "live"}
 	if argv, _ := fact(state, "argv-"+address).([]any); len(argv) > 0 {
+		launched := slices.Clone(argv)
+		data, _ := os.ReadFile(filepath.Join(state, "tasks-"+address))
+		for _, line := range strings.Split(strings.TrimSpace(string(data)), "\n") {
+			var task []string
+			if json.Unmarshal([]byte(line), &task) == nil && len(task) == 1 {
+				launched = append(launched, task[0])
+			}
+		}
+		reply["argv"] = launched
 		words, _ := asStrings(argv)
 		words = fakeEffectiveArgv(words)
 		if len(words) > 0 {
@@ -200,6 +210,17 @@ func fakeTerminal(state, address string) map[string]any {
 		}
 	}
 	slowClaude := exists(filepath.Join(state, "claude_slow")) && !exists(filepath.Join(state, "claude-ready"))
+	if exists(filepath.Join(state, "claude-in-"+address)) && !slowClaude {
+		if exitAt, ok := fact(state, "claude_exits_at").(float64); ok {
+			countPath := filepath.Join(state, "claude-gets-"+address)
+			data, _ := os.ReadFile(countPath)
+			count := len(data) + 1
+			_ = os.WriteFile(countPath, append(data, '.'), 0o644)
+			if float64(count) >= exitAt {
+				_ = os.Remove(filepath.Join(state, "claude-in-"+address))
+			}
+		}
+	}
 	if exists(filepath.Join(state, "claude-in-"+address)) && !slowClaude {
 		if exists(filepath.Join(state, "claude_conflict")) {
 			reply["foreground"] = map[string]any{"pid": 2, "name": "nu"}
@@ -322,7 +343,8 @@ func fakeApp(state string, args []string) int {
 	return 0
 }
 
-// fakeLaunch notes the argv an agent's tab runs, for hc get to report.
+// fakeLaunch notes the argv an agent's tab runs and its task, for hc get to
+// report: like herdr-app, the task is the agent's last argument.
 func fakeLaunch(state, address, payload string) {
 	var tab struct {
 		Argv []string
@@ -331,6 +353,10 @@ func fakeLaunch(state, address, payload string) {
 	if json.Unmarshal([]byte(payload), &tab) == nil && tab.Task != "" {
 		data, _ := json.Marshal(tab.Argv)
 		_ = os.WriteFile(filepath.Join(state, "argv-"+address), data, 0o644)
+		if !exists(filepath.Join(state, "promptless")) {
+			// Tests launch several agents into the same fake address.
+			logCall(filepath.Join(state, "tasks-"+address), []string{tab.Task})
+		}
 	}
 }
 

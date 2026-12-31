@@ -465,10 +465,11 @@ func resume(tab agentTab, session string) error {
 		return refuse("typed the resume of %s, but %v; it was not told of the restart", session, err)
 	}
 	_, _ = hcJSON("wait", tab.terminal, "--timeout", "60") // a resume still loading only delays the message
-	pid, err := verifyResumedForeground(tab, session, true)
+	resumed, err := verifyResumedForeground(tab, session, true, 0)
 	if err != nil {
 		return err
 	}
+	pid := foregroundPID(resumed)
 	message := tab.message
 	if tab.taskID != "" {
 		// Record the resumed owner before anything else can fail, so answers
@@ -487,9 +488,11 @@ func resume(tab agentTab, session string) error {
 			return refuse("it is back on %s, but its session could not be recorded: %v", session, err)
 		}
 	}
-	reply, err := hcJSON("get", tab.terminal)
+	// The last read before typing: the same session and process, and no
+	// dialog in front.
+	reply, err := verifyResumedForeground(tab, session, true, pid)
 	if err != nil {
-		return refuse("it is back on %s, but %v; it was not told of the restart", session, err)
+		return err
 	}
 	if status, _ := reply["status"].(map[string]any); status["app"] != "claude-code" || status["state"] == "blocked" {
 		return refuse("it is back on %s, but Claude is gone or waits on a dialog; it was not told of the restart", session)
@@ -512,10 +515,16 @@ func tabOwnsTask(tab agentTab, t task) error {
 	return launchConfirmed(t)
 }
 
-func verifyResumedForeground(tab agentTab, session string, startedBare bool) (int, error) {
+// verifyResumedForeground reads the terminal and checks it runs the resumed
+// session: by argv, or, when hc omits argv after shp's own typed command, by
+// name and app. A nonzero pid must match too.
+func verifyResumedForeground(tab agentTab, session string, startedBare bool, pid int) (map[string]any, error) {
 	reply, err := hcJSON("get", tab.terminal)
 	if err != nil {
-		return 0, err
+		return nil, err
+	}
+	if pid > 0 && foregroundPID(reply) != pid {
+		return nil, refuse("%s is no longer running the resumed session; it was not told of the restart", tab.terminal)
 	}
 	ok := reply["state"] == "live" && agentForegroundFor(reply, tab.argv, "", session, "", "", 0)
 	if !ok && startedBare && reply["state"] == "live" {
@@ -528,9 +537,9 @@ func verifyResumedForeground(tab agentTab, session string, startedBare bool) (in
 		ok = !hasArgv && name == filepath.Base(tab.argv[0]) && status["app"] == "claude-code"
 	}
 	if !ok {
-		return 0, refuse("typed the resume of %s, but %s is not running the resumed session; it was not told of the restart", session, tab.terminal)
+		return nil, refuse("typed the resume of %s, but %s is not running the resumed session; it was not told of the restart", session, tab.terminal)
 	}
-	return foregroundPID(reply), nil
+	return reply, nil
 }
 
 // awaitClaude waits up to a minute for a terminal to report Claude Code.

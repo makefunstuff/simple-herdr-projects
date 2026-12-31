@@ -335,12 +335,19 @@ func spaceConfigure(raw []string) error {
 	if err != nil {
 		return err
 	}
+	choices, err := spaceRoleChoices(head, cfg)
+	if err != nil {
+		return err
+	}
 	if update {
 		if err := writeText(path, render(head, body)); err != nil {
 			return err
 		}
 	}
-	return printSpaceRoles(name, head, cfg)
+	for _, c := range choices {
+		fmt.Printf("%s %s: %s (%s)\n", name, c.key, shellLine(c.argv), c.source)
+	}
+	return nil
 }
 
 // expectFolder refuses a configure aimed at a space that lives elsewhere.
@@ -420,16 +427,25 @@ func removeField(h *header, key string) {
 	h.fields = slices.DeleteFunc(h.fields, func(f field) bool { return f.key == key })
 }
 
-// printSpaceRoles shows a space's effective role argv over cfg.
-// printSpaceRoles shows the argv a launch would use for each role, with
+// roleChoice is the argv a launch would use for one of a space's roles, and
 // where it comes from: the space, the global role file or the config.
-func printSpaceRoles(name string, head, cfg header) error {
+type roleChoice struct {
+	key, source string
+	argv        []string
+}
+
+// spaceRoleChoices resolves each role as a launch would and checks its argv.
+func spaceRoleChoices(head, cfg header) ([]roleChoice, error) {
+	var choices []roleChoice
 	for _, setting := range []struct{ key, role string }{{"coordinator", "assistant"}, {"worker", "worker"}, {"reviewer", "reviewer"}} {
 		r, err := loadRole(setting.role, false)
 		if err != nil {
-			return err
+			return nil, err
 		}
 		argv := roleAgent(setting.role, r, nil, head, cfg)
+		if err := checkArgv(setting.role, argv); err != nil {
+			return nil, err
+		}
 		source := "config"
 		switch {
 		case len(head.words(setting.key)) > 0:
@@ -437,9 +453,9 @@ func printSpaceRoles(name string, head, cfg header) error {
 		case len(r.agent) > 0:
 			source = "roles/" + setting.role + ".md"
 		}
-		fmt.Printf("%s %s: %s (%s)\n", name, setting.key, shellLine(argv), source)
+		choices = append(choices, roleChoice{key: setting.key, source: source, argv: argv})
 	}
-	return nil
+	return choices, nil
 }
 
 // resolveDir makes a path absolute and follows symlinks as far as it can.

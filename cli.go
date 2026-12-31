@@ -485,7 +485,7 @@ options:
 `
 
 const statusHelp = `usage: shp status [-h] [--progress PROGRESS] [--step STEP] [--left LEFT]
-                  [--stage STAGE] id
+                  [--stage STAGE] [--launch LAUNCH] id
 
 positional arguments:
   id
@@ -496,17 +496,21 @@ options:
   --step STEP
   --left LEFT
   --stage STAGE        the step a single-worker workflow is on (needs --launch)
-  --launch LAUNCH      the launch id from the worker prompt
+  --launch LAUNCH      the launch id from the agent's prompt; a report from
+                       another launch is refused as stale, and so is one
+                       while the task is paused
 `
 
-const askHelp = `usage: shp ask [-h] id text
+const askHelp = `usage: shp ask [-h] [--launch LAUNCH] id text
 
 positional arguments:
   id
   text
 
 options:
-  -h, --help  show this help message and exit
+  -h, --help       show this help message and exit
+  --launch LAUNCH  the launch id from the agent's prompt; a question from
+                   another launch is refused as stale
 `
 
 const sayHelp = `usage: shp say [-h] [--ask ASK] id text

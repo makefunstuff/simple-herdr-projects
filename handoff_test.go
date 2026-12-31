@@ -41,6 +41,23 @@ func (f *fixture) writeStore(name, text string) {
 	}
 }
 
+// setHeader changes task header fields through the store's own parser and
+// renderer, so values keep their stored form.
+func (f *fixture) setHeader(id string, fields map[string]any) {
+	f.t.Helper()
+	path := f.taskPath(id)
+	head, body, err := parseFile(path)
+	if err != nil {
+		f.t.Fatal(err)
+	}
+	for key, value := range fields {
+		head.set(key, value)
+	}
+	if err := writeText(path, render(head, body)); err != nil {
+		f.t.Fatal(err)
+	}
+}
+
 func (f *fixture) unset(name string) {
 	f.t.Helper()
 	if err := os.Remove(filepath.Join(f.state, name)); err != nil {
@@ -1493,14 +1510,13 @@ func TestResumeOwnershipChangeDoesNotTellOldAgentToRerun(t *testing.T) {
 	for !exists(filepath.Join(f.state, "claude-in-t9")) && time.Now().Before(deadline) {
 		time.Sleep(10 * time.Millisecond)
 	}
-	data, err := os.ReadFile(f.taskPath(id))
-	if err != nil {
-		t.Fatal(err)
+	newLaunch := "abcdef"
+	if launch == newLaunch {
+		newLaunch = "fedcba"
 	}
-	text := strings.Replace(string(data), "stage: planner", "stage: builder", 1)
-	text = strings.Replace(text, "launch_id: "+launch, "launch_id: abcdef", 1)
-	if err := os.WriteFile(f.taskPath(id), []byte(text), 0o644); err != nil {
-		t.Fatal(err)
+	f.setHeader(id, map[string]any{"stage": "builder", "launch_id": newLaunch})
+	if got := f.header(id); got["stage"] != "builder" || got["launch_id"] != newLaunch {
+		t.Fatalf("owner change was not stored: %v", got)
 	}
 	f.fact("claude-ready", true)
 	got := f.waitBackground(resuming)
@@ -1933,7 +1949,8 @@ func TestInterpreterShebangScriptAgent(t *testing.T) {
 	f.writeStore("roles/scripted.md", "---\nagent: [\"myagent\", \"--fast\"]\n---\nDo it.\n")
 	id := f.addTask("Scripted agent", "--role", "scripted")
 	under := map[string]any{"state": "live", "pid": 1,
-		"foreground": map[string]any{"pid": 2, "name": "python3", "argv": []any{"python3", script, "--fast"}}}
+		"foreground":    map[string]any{"pid": 2, "name": "python3", "argv": []any{"python3", script, "--fast"}},
+		"first_message": map[string]any{"sent": true}}
 	f.fact("get.json", under)
 	f.ok("start", id)
 	f.worker(id)
@@ -2163,5 +2180,105 @@ func TestLauncherOptionsAreLeftToTheInterpreter(t *testing.T) {
 	}
 	for _, agent := range []string{`["env","-0","pi"]`, `["node","--require","fs"]`} {
 		f.refused("add", "Invalid "+agent, "--space", "work", "--agent", agent)
+	}
+}
+
+func TestInterpreterOptionOperandIsNotTheScript(t *testing.T) {
+	f := newFixture(t)
+	f.makeSpace("work")
+	wantIn(t, f.refused("add", "Operand", "--space", "work", "--agent", `["python3","-X","agent.py"]`), "script file or module")
+	f.writeTask("WORK-1", "---\nid: WORK-1\ntitle: Operand\nstatus: todo\nbranch: task/1-operand\nworktree: ~/.herdr/worktrees/work/task-1-operand\nagent: [\"python3\", \"-X\", \"agent.py\"]\n---\n")
+	wantIn(t, f.refused("start", "WORK-1"), "script file or module")
+	if countLaunches(f.calls("app.log")) != 0 {
+		t.Error("an interpreter whose script was an option operand launched")
+	}
+}
+
+func TestResumeFinalReadMustStillBeTheSession(t *testing.T) {
+	f := newFixture(t)
+	f.writeConfig(claudeConfig)
+	f.makeSpace("work")
+	id := f.addTask("Exits before the message")
+	f.setStatus(id, "working")
+	worktree := f.worktree(id)
+	if err := os.MkdirAll(worktree, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	f.transcript(worktree, "s-worker", "You are the worker for task "+id+" in space work.", time.Hour)
+	f.fact("ls.json", map[string]any{"terminals": []any{
+		shell("t6", map[string]any{"herdr.role": "worker", "herdr.task": id}),
+	}})
+	f.fact("claude_exits_at", 3)
+	got := f.shp("", "resume")
+	if got.code == 0 || !strings.Contains(got.stdout, "no longer running the resumed session") {
+		t.Fatalf("resume after Claude exited: %+v", got)
+	}
+	sent := f.sent("t6")
+	if len(sent) != 1 || !strings.Contains(sent[0], "--resume s-worker") {
+		t.Errorf("only the resume command may be typed: %q", sent)
+	}
+}
+
+func TestPromptlessLaunchIsNotDelivery(t *testing.T) {
+	f, id, handoff := startPlanned(t)
+	before := f.header(id)
+	f.fact("promptless", true)
+	f.refused(handoff...)
+	for _, key := range []string{"stage", "role", "launch_id"} {
+		wantField(t, f.header(id), key, before[key])
+	}
+
+	f2 := newFixture(t)
+	f2.makeSpace("work")
+	f2.fact("promptless", true)
+	other := f2.addTask("Promptless start")
+	wantIn(t, f2.refused("start", other), "no evidence")
+	if got := f2.header(other)["status"]; got != "todo" {
+		t.Errorf("promptless launch left status %v", got)
+	}
+}
+
+func TestSpaceConfigureValidatesBeforeWriting(t *testing.T) {
+	f := newFixture(t)
+	f.makeSpace("work")
+	path := filepath.Join(f.store, "spaces", "work.md")
+	before := string(mustRead(t, path))
+	wantIn(t, f.refused("space", "configure", "work", "--worker", `["bash"]`), "interactive shell")
+	if after := string(mustRead(t, path)); after != before {
+		t.Errorf("configure saved a worker launch refuses:\n%s", after)
+	}
+	f.writeStore("roles/reviewer.md", "---\nagent: []\n---\nReview.\n")
+	f.refused("space", "configure", "work", "--worker", `["claude"]`)
+	if after := string(mustRead(t, path)); after != before {
+		t.Errorf("configure wrote despite an invalid reviewer guide:\n%s", after)
+	}
+}
+
+func TestEmptyRoleFlagIsRefused(t *testing.T) {
+	f := newFixture(t)
+	f.makeSpace("work")
+	next := f.spaceHeader("work")["next"]
+	wantIn(t, f.refused("add", "Empty role", "--space", "work", "--role="), "invalid role name")
+	wantIn(t, f.refused("add", "Empty role", "--space", "work", "--role", ""), "invalid role name")
+	if exists(f.taskPath("WORK-1")) || f.spaceHeader("work")["next"] != next {
+		t.Error("an empty --role created a task or advanced next")
+	}
+}
+
+func TestLaunchScopedProgressCannotClearPause(t *testing.T) {
+	f, id, handoff := startPlanned(t)
+	launch := fmt.Sprint(f.header(id)["launch_id"])
+	f.ok("status", id, "--step", "PAUSED: hold")
+	wantIn(t, f.refused("status", id, "--launch", launch, "--step", "building"), "paused")
+	wantField(t, f.header(id), "step", "PAUSED: hold")
+	wantIn(t, f.refused(handoff...), "paused")
+	f.ok("status", id, "--step", "Resumed by the person")
+	f.ok("status", id, "--launch", launch, "--step", "building")
+}
+
+func TestImplementerSkillKnowsSeparateStageOwners(t *testing.T) {
+	text := string(mustRead(t, filepath.Join("skills", "implementer-mode", "SKILL.md")))
+	for _, want := range []string{"herdr.stage=<stage>", "herdr.launch=<launch_id>", "shp handoff", "--launch <launch_id>"} {
+		wantIn(t, text, want)
 	}
 }
