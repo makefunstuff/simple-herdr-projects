@@ -485,6 +485,9 @@ func prepareLaunch(t task) (workerLaunch, error) {
 		if !p.separate {
 			selected = firstRole
 		}
+		if err := validateWorkflowAgents(wf, t.head.words("agent"), cfg); err != nil {
+			return p, err
+		}
 		if p.separate {
 			var previous string
 			if index := slices.Index(wf.steps, stage); index > 0 {
@@ -500,7 +503,7 @@ func prepareLaunch(t task) (workerLaunch, error) {
 			p.prompt = stepPrompt(t, selected, previous, stage == lastWorkingStep(wf), p.launchID, "")
 			p.labels = []string{"herdr.role=" + stage, "herdr.stage=" + stage, "herdr.launch=" + p.launchID}
 		} else {
-			p.prompt = workerContract(t, p.launchID) + "\nFollow these steps in order. As you begin each one, run: shp status " + t.id + " --stage <step>\n"
+			p.prompt = workerContract(t, p.launchID) + "\nFollow these steps in order. As you begin each one, run: shp status " + t.id + " --stage <step> --launch " + p.launchID + "\n"
 			if saved := t.head.text("stage"); saved != "" {
 				p.prompt += "An earlier session had reached " + saved + "; check its work and continue from there.\n"
 			}
@@ -547,6 +550,7 @@ func launch(spaceHead header, t task, plan workerLaunch) (string, string, error)
 		cur.head.set("launch_id", plan.launchID)
 		cur.head.set("pending_launch", plan.launchID)
 		cur.head.set("orphan", nil)
+		cur.head.set("orphan_workspace", nil)
 		return nil
 	}); err != nil {
 		return "", "", err
@@ -659,11 +663,24 @@ func noPendingLaunch(t task) error {
 		return nil
 	}
 	if orphan := t.head.text("orphan"); orphan != "" {
-		if err := confirmStopped(orphan); err == nil {
-			return nil
+		if err := confirmStopped(orphan); err != nil {
+			return refuse("%s: its launch %s has not been confirmed; close terminal %s, then clear pending_launch, orphan and orphan_workspace in %s", t.id, launch, orphan, tilde(t.path))
 		}
 	}
-	return refuse("%s: its launch %s has not been confirmed; check Herdr for its workspace or tab, close it, then remove the pending_launch line from %s", t.id, launch, tilde(t.path))
+	oldWorkspace := t.head.text("orphan_workspace")
+	if oldWorkspace != "" {
+		open, err := openSpace(oldWorkspace)
+		if err != nil {
+			return refuse("%s: cannot confirm workspace %s is closed: %v", t.id, oldWorkspace, err)
+		}
+		if open != nil {
+			return refuse("%s: workspace %s from its failed launch is still open; close it before retrying", t.id, oldWorkspace)
+		}
+	}
+	if t.head.text("orphan") == "" && oldWorkspace == "" {
+		return refuse("%s: its launch %s has not been confirmed; check Herdr for its workspace or tab, close it, then remove the pending_launch line from %s", t.id, launch, tilde(t.path))
+	}
+	return nil
 }
 
 func noUncertain(t task) error {
@@ -688,14 +705,6 @@ func markOrphans(id, terminal, workspace string, workspaceOpen bool) error {
 	return err
 }
 
-func markOrphan(id, terminal string) error {
-	_, err := update(id, func(cur *task) error {
-		cur.head.set("orphan", terminal)
-		return nil
-	})
-	return err
-}
-
 func noOrphan(t task) error {
 	terminal := t.head.text("orphan")
 	if terminal == "" {
@@ -715,23 +724,6 @@ func launchConfirmed(t task) error {
 	return nil
 }
 
-// stopTerminal kills a terminal and confirms it is gone, so nothing else is
-// started beside an agent that may still be writing.
-// spaceOpen checks Herdr's live space list; a close can be acknowledged and
-// still leave the space open.
-func spaceOpen(id string) (bool, error) {
-	spaces, err := herdrSpaces()
-	if err != nil {
-		return false, err
-	}
-	for _, space := range spaces {
-		if space.ID == id {
-			return true, nil
-		}
-	}
-	return false, nil
-}
-
 // cleanupTerminal stops a partially created terminal and names it if it will
 // not stop.
 func cleanupTerminal(terminal string, cause error) error {
@@ -744,6 +736,8 @@ func cleanupTerminal(terminal string, cause error) error {
 	return cause
 }
 
+// stopTerminal kills a terminal and confirms it is gone, so nothing else is
+// started beside an agent that may still be writing.
 func stopTerminal(terminal string) error {
 	if _, err := hc("kill", terminal); err != nil {
 		return refuse("cannot stop %s: %v; close it before retrying", terminal, err)
@@ -771,9 +765,9 @@ func release(before task, previous, workspace, terminal, launchID string) error 
 	if workspace != "" {
 		_, closeErr = herdrApp("space.close", map[string]any{"id": workspace, "confirmed": true})
 		if closeErr == nil {
-			if open, lsErr := spaceOpen(workspace); lsErr != nil {
+			if open, lsErr := openSpace(workspace); lsErr != nil {
 				closeErr = lsErr
-			} else if open {
+			} else if open != nil {
 				closeErr = refuse("workspace %s is still open", workspace)
 			}
 		}

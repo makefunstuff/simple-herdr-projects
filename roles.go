@@ -166,6 +166,37 @@ func validArgvShape(value any) bool {
 	return true
 }
 
+// validateWorkflowAgents checks the argv every launched step (and the
+// reviewer) will really use.
+func validateWorkflowAgents(wf workflow, override []string, cfg header) error {
+	for i, step := range wf.steps {
+		r, err := loadRole(step, true)
+		if err != nil {
+			return err
+		}
+		if wf.mode == "single" && i > 0 && step != "reviewer" {
+			continue
+		}
+		var ov []string
+		if wf.mode == "single" && i == 0 {
+			ov = override
+		}
+		if err := checkArgv(step, roleAgent(step, r, ov, cfg)); err != nil {
+			return err
+		}
+	}
+	if wf.steps[len(wf.steps)-1] != "reviewer" {
+		r, err := loadRole("reviewer", true)
+		if err != nil {
+			return err
+		}
+		if err := checkArgv("reviewer", roleAgent("reviewer", r, nil, cfg)); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
 // checkArgv validates a role's agent: a non-empty list of non-empty words.
 // It is argv, never a shell string, so nothing is evaluated.
 func checkArgv(name string, argv []string) error {
@@ -301,8 +332,8 @@ func workerContract(t task, launch string) string {
 			"The task file is %s: its header is the state, the Markdown below is the brief.\n"+
 			"Report with: shp status %s --progress <0-100> --step \"<what you are doing>\" --left <e.g. 20m>\n"+
 			"If you need the person, run: shp ask %s \"<your question>\" and wait for the answer here.\n"+
-			"When your work is committed, run: shp review %s. Fix what a round finds, commit and review again.\n"+
-			"Once a round leaves nothing to fix, run: shp ready %s --summary \"<what the person can now do>\".\n"+
+			"When your work is committed, run: shp review %s. Check the report's blocking count: fix blocking findings, commit and review again.\n"+
+			"A minor-only or clean report leaves blocking at 0. Once blocking is 0, run: shp ready %s --summary \"<what the person can now do, with verification evidence and outstanding limitations>\".\n"+
 			"Review refuses past the rounds limit; then ask the person: only a person passes --again.\n",
 		expand(t.head.text("worktree")), t.head.text("branch"), tilde(t.path),
 		t.id, t.id, t.id, t.id)
@@ -331,10 +362,12 @@ func ownInstructions(r roleDef, t task, launch string) string {
 	oldOpening := fmt.Sprintf("You are the worker for task %s in space %s.", t.id, t.space)
 	oldWork := fmt.Sprintf("Work only in %s on branch %s; do not start other agents.",
 		expand(t.head.text("worktree")), t.head.text("branch"))
+	oldReview := fmt.Sprintf("When your work is committed, run: shp review %s. Fix what a round finds, commit and review again.", t.id)
+	oldReady := fmt.Sprintf("Once a round leaves nothing to fix, run: shp ready %s --summary \"<what the person can now do>\".", t.id)
 	var own []string
 	for _, line := range strings.Split(fillRole(r.body, t), "\n") {
 		trimmed := strings.TrimSpace(line)
-		old := trimmed == oldOpening || trimmed == oldWork
+		old := trimmed == oldOpening || trimmed == oldWork || trimmed == oldReview || trimmed == oldReady
 		if trimmed == "" || !contract[trimmed] && !old {
 			own = append(own, line)
 		}

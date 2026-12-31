@@ -150,7 +150,9 @@ func fakeHC(state string, args []string) int {
 			return 1
 		}
 		if strings.HasPrefix(args[len(args)-1], "claude ") {
-			_ = os.WriteFile(filepath.Join(state, "claude-in-"+args[len(args)-2]), nil, 0o644)
+			address := args[len(args)-2]
+			_ = os.WriteFile(filepath.Join(state, "claude-in-"+address), nil, 0o644)
+			_ = os.WriteFile(filepath.Join(state, "claude-cmd-"+address), []byte(args[len(args)-1]), 0o644)
 		}
 		fmt.Println("{}")
 	default:
@@ -171,6 +173,18 @@ func fakeTerminal(state, address string) map[string]any {
 			reply["foreground"] = map[string]any{"pid": 2, "name": filepath.Base(words[0]), "argv": words}
 		}
 	}
+	if address == "t10" && exists(filepath.Join(state, "reviewer_shell")) {
+		reply["state"] = "live"
+		reply["pid"] = 1
+		reply["foreground"] = map[string]any{"pid": 1, "name": "bash"}
+		reply["first_message"] = map[string]any{"sent": true}
+	}
+	if address == "t10" && exists(filepath.Join(state, "reviewer_shell")) {
+		reply["state"] = "live"
+		reply["pid"] = 1
+		reply["foreground"] = map[string]any{"pid": 1, "name": "bash"}
+		reply["first_message"] = map[string]any{"sent": true}
+	}
 	if address == "t10" && exists(filepath.Join(state, "reviewer_exited")) {
 		reply["state"] = "finished"
 		reply["first_message"] = map[string]any{"sent": true}
@@ -189,7 +203,16 @@ func fakeTerminal(state, address string) map[string]any {
 		if exists(filepath.Join(state, "claude_conflict")) {
 			reply["foreground"] = map[string]any{"pid": 2, "name": "nu"}
 		} else {
-			reply["foreground"] = map[string]any{"pid": 2, "name": "claude"}
+			front := map[string]any{"pid": 2, "name": "claude"}
+			if cmd, err := os.ReadFile(filepath.Join(state, "claude-cmd-"+address)); err == nil {
+				words := strings.Fields(string(cmd))
+				argv := make([]any, len(words))
+				for i, w := range words {
+					argv[i] = w
+				}
+				front["argv"] = argv
+			}
+			reply["foreground"] = front
 		}
 		reply["status"] = map[string]any{"app": "claude-code"}
 	}

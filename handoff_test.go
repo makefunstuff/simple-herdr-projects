@@ -558,7 +558,7 @@ func TestWorkerPromptSubstitutesEveryValueOnce(t *testing.T) {
 			"Report with: shp status " + id + " --progress <0-100> --step \"<what you are doing>\" --left <e.g. 20m>",
 			"If you need the person, run: shp ask " + id + " \"<your question>\" and wait for the answer here.",
 			"When your work is committed, run: shp review " + id + ".",
-			"Once a round leaves nothing to fix, run: shp ready " + id + " --summary",
+			"A minor-only or clean report leaves blocking at 0. Once blocking is 0, run: shp ready " + id + " --summary",
 		} {
 			wantIn(t, prompt, want)
 		}
@@ -1846,7 +1846,7 @@ func TestReviewerShellAfterReportStillRecords(t *testing.T) {
 	f.gitAt(worktree, "add", ".")
 	f.gitAt(worktree, "-c", "user.name=Test", "-c", "user.email=[EMAIL]", "commit", "-qm", "x")
 	os.WriteFile(filepath.Join(f.state, "review.md"), []byte("---\nblocker: 0\nmajor: 0\nminor: 0\n---\nClean.\n"), 0o644)
-	f.fact("reviewer_exited", true)
+	f.fact("reviewer_shell", true)
 	f.ok("review", id)
 	wantField(t, f.header(id), "review", float64(1))
 }

@@ -218,8 +218,8 @@ func addCmd(raw []string) error {
 	}
 	parent := a.optional("parent")
 	after := a.values["after"]
-	if len(a.values["role"]) > 1 || len(a.values["workflow"]) > 1 {
-		return refuse("choose each of --role and --workflow at most once")
+	if len(a.values["role"]) > 1 || len(a.values["workflow"]) > 1 || len(a.values["agent"]) > 1 {
+		return refuse("choose each of --role, --workflow and --agent at most once")
 	}
 	chosenRole, hasRole := a.value("role")
 	wfName, hasWorkflow := a.value("workflow")
@@ -248,8 +248,27 @@ func addCmd(raw []string) error {
 		}
 	}
 	if hasRole || hasWorkflow {
-		if _, err := config(); err != nil {
+		cfg, err := config()
+		if err != nil {
 			return err
+		}
+		words, _ := asStrings(agent)
+		if hasRole {
+			r, err := loadRole(chosenRole, true)
+			if err != nil {
+				return err
+			}
+			if err := checkArgv(chosenRole, roleAgent(chosenRole, r, words, cfg)); err != nil {
+				return err
+			}
+			if err := validateReviewerFor(task{id: "new"}, cfg); err != nil {
+				return err
+			}
+		}
+		if hasWorkflow {
+			if err := validateWorkflowAgents(wf, words, cfg); err != nil {
+				return err
+			}
 		}
 	}
 	unlock, err := lock()
@@ -462,7 +481,7 @@ func showCmd(raw []string) error {
 }
 
 func reportCmd(raw []string) error {
-	a, err := parseArgs(raw, []string{"progress", "step", "left", "stage"}, nil)
+	a, err := parseArgs(raw, []string{"progress", "step", "left", "stage", "launch"}, nil)
 	if err != nil {
 		return err
 	}
@@ -497,7 +516,7 @@ func reportCmd(raw []string) error {
 		return err
 	}
 	if hasStage {
-		if err := reportStage(&t, stage); err != nil {
+		if err := reportStage(&t, stage, a.optional("launch")); err != nil {
 			return err
 		}
 	}
@@ -519,7 +538,10 @@ func reportCmd(raw []string) error {
 
 // reportStage records the step a single-worker workflow is on. A separate
 // workflow changes stage only by a handoff.
-func reportStage(t *task, stage string) error {
+func reportStage(t *task, stage, launch string) error {
+	if launch != "" && launch != t.head.text("launch_id") {
+		return refuse("%s: launch %q is not current; a stale stage report was refused", t.id, launch)
+	}
 	if err := launchConfirmed(*t); err != nil {
 		return err
 	}
@@ -776,10 +798,12 @@ func scriptEntry(exe string, eff []string) error {
 	}
 	at := 1
 	for at < len(eff) && strings.HasPrefix(eff[at], "-") {
-		if strings.HasPrefix(exe, "python") && (eff[at] == "-W" || eff[at] == "-X") {
+		switch eff[at] {
+		case "--no-warnings", "--enable-source-maps", "--trace-warnings", "--no-deprecation", "--preserve-symlinks":
+			at++
+		default:
 			return refuse("interpreter option %q is not supported; pass the script or module directly", eff[at])
 		}
-		at++
 	}
 	if at >= len(eff) {
 		return refuse("agent %s needs a script or module to run", exe)
@@ -818,6 +842,9 @@ func agentForegroundFor(reply map[string]any, argv []string, promptHash, resumed
 	}
 	actual, ok := asStrings(front["argv"])
 	if !ok || len(actual) == 0 {
+		if resumedSession != "" {
+			return false
+		}
 		// No argv from hc: only the executable name can be checked, and
 		// never for an interpreter.
 		return !scriptRuntime(name)
@@ -826,6 +853,13 @@ func agentForegroundFor(reply map[string]any, argv []string, promptHash, resumed
 		return false
 	}
 	rest := actual[len(eff):]
+	if resumedSession != "" {
+		if len(rest) == 2 && rest[0] == "--resume" && rest[1] == resumedSession {
+			return true
+		}
+		return len(rest) == 3 && rest[0] == "--resume" && rest[1] == resumedSession &&
+			promptHash != "" && textHash(rest[2]) == promptHash
+	}
 	switch {
 	case len(rest) == 0:
 		return true
@@ -918,9 +952,6 @@ func sayCmd(raw []string) error {
 		return err
 	}
 	if terminal == "" {
-		if t.head.text("pending_launch") != "" || t.head.text("uncertain") != "" {
-			return refuse("%s has no confirmed live worker; check Herdr for its workspace or tab, close it, then remove pending_launch and uncertain from %s before restarting", id, tilde(t.path))
-		}
 		return refuse("%s has no live worker; edit its status to todo or queued and start it", id)
 	}
 	reply, err := hcJSON("get", terminal)

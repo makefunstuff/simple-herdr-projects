@@ -443,8 +443,7 @@ func verifyResumedForeground(tab agentTab, session string) error {
 	if err != nil {
 		return err
 	}
-	expected := append(slices.Clone(tab.argv), "--resume", session)
-	if reply["state"] != "live" || !agentForegroundFor(reply, expected, "", session, "", "") {
+	if reply["state"] != "live" || !agentForegroundFor(reply, tab.argv, "", session, "", "") {
 		return refuse("typed the resume of %s, but %s is not running the resumed session; it was not told of the restart", session, tab.terminal)
 	}
 	return nil

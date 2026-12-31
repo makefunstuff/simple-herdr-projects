@@ -85,6 +85,9 @@ func runReview(id string, again, finalHandoff bool, reviewer roleDef, cfg header
 		if err != nil {
 			return err
 		}
+		if err := checkArgv("reviewer", roleAgent("reviewer", reviewer, nil, cfg)); err != nil {
+			return err
+		}
 	}
 	done, _ := t.head.number("review")
 	limit, _ := cfg.number("rounds")
@@ -98,6 +101,11 @@ func runReview(id string, again, finalHandoff bool, reviewer roleDef, cfg header
 	}
 	if err := needRepo(t.space, spaceHead); err != nil {
 		return err
+	}
+	if t.head.text("workflow") != "" {
+		if err := verifyWorktree(spaceHead, t); err != nil {
+			return err
+		}
 	}
 	worktree := expand(t.head.text("worktree"))
 	if err := clean(worktree, true); err != nil {
@@ -433,6 +441,18 @@ func readyCmd(raw []string) error {
 	t, err := loadTask(a.words[0])
 	if err != nil {
 		return err
+	}
+	if t.head.text("workflow") != "" {
+		_, spaceHead, _, err := loadSpace(t.space)
+		if err != nil {
+			return err
+		}
+		if err := needRepo(t.space, spaceHead); err != nil {
+			return err
+		}
+		if err := verifyWorktree(spaceHead, t); err != nil {
+			return err
+		}
 	}
 	head, err := gitHead(expand(t.head.text("worktree")))
 	if err != nil {
