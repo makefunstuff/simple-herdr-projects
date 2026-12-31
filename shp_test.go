@@ -120,7 +120,7 @@ func fakeHC(state string, args []string) int {
 				terminal, _ := item.(map[string]any)
 				address, _ := terminal["address"].(string)
 				if matchesLabels(terminal, wanted) && !exists(filepath.Join(state, "killed-"+address)) {
-					terminals = append(terminals, terminal)
+					terminals = append(terminals, map[string]any{"address": terminal["address"], "state": terminal["state"]})
 				}
 			}
 		}

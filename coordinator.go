@@ -180,7 +180,11 @@ func coordinatorTerminals(workspace, space string) (labelled, legacy []string, e
 		if terminal["state"] != "live" || address == "" {
 			continue
 		}
-		labels, _ := terminal["labels"].(map[string]any)
+		detail, err := hcJSON("get", address)
+		if err != nil {
+			return nil, nil, err
+		}
+		labels, _ := detail["labels"].(map[string]any)
 		name, _ := labels["herdr.space_name"].(string)
 		switch {
 		case name == space:

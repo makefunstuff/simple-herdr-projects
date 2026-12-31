@@ -226,14 +226,18 @@ func addCmd(raw []string) error {
 	if hasRole && hasWorkflow {
 		return refuse("--role and --workflow are ambiguous; pick one")
 	}
+	var chosenRoleDef, chosenReviewer roleDef
 	if hasRole {
 		if err := validateTaskRole(chosenRole, "", ""); err != nil {
 			return err
 		}
-		if _, err := loadRole(chosenRole, true); err != nil {
+		var err error
+		chosenRoleDef, err = loadRole(chosenRole, true)
+		if err != nil {
 			return err
 		}
-		if _, err := loadRole("reviewer", false); err != nil {
+		chosenReviewer, err = loadRole("reviewer", false)
+		if err != nil {
 			return err
 		}
 	}
@@ -254,14 +258,10 @@ func addCmd(raw []string) error {
 		}
 		words, _ := asStrings(agent)
 		if hasRole {
-			r, err := loadRole(chosenRole, true)
-			if err != nil {
+			if err := checkArgv(chosenRole, roleAgent(chosenRole, chosenRoleDef, words, cfg)); err != nil {
 				return err
 			}
-			if err := checkArgv(chosenRole, roleAgent(chosenRole, r, words, cfg)); err != nil {
-				return err
-			}
-			if err := validateReviewerFor(task{id: "new"}, cfg); err != nil {
+			if err := checkArgv("reviewer", roleAgent("reviewer", chosenReviewer, nil, cfg)); err != nil {
 				return err
 			}
 		}
@@ -276,9 +276,6 @@ func addCmd(raw []string) error {
 		return err
 	}
 	defer unlock()
-	if err := ensureStore(); err != nil {
-		return err
-	}
 	path, head, body, err := loadSpace(spaceName)
 	if err != nil {
 		return err
@@ -303,6 +300,9 @@ func addCmd(raw []string) error {
 		if err := checkArgv("reviewer", roleAgent("reviewer", reviewer, nil, cfg)); err != nil {
 			return err
 		}
+	}
+	if err := ensureStore(); err != nil {
+		return err
 	}
 	if parent != "" {
 		if _, err := loadTask(parent); err != nil {

@@ -500,9 +500,6 @@ func prepareLaunch(t task) (workerLaunch, error) {
 		if err := validateWorkflowAgents(wf, t.head.words("agent"), cfg); err != nil {
 			return p, err
 		}
-		if err := checkArgv("reviewer", roleAgent("reviewer", wf.roles["reviewer"], nil, cfg)); err != nil {
-			return p, err
-		}
 		if p.separate {
 			var previous string
 			if index := slices.Index(wf.steps, stage); index > 0 {

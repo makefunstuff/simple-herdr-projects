@@ -376,8 +376,14 @@ func resume(tab agentTab, session string) error {
 	if _, err := hc("keys", tab.terminal, "ctrl+e", "ctrl+u"); err != nil {
 		return err
 	}
-	beforeResume, _ := hcJSON("get", tab.terminal)
-	startedBare := beforeResume != nil && foreground(beforeResume) == ""
+	beforeResume, err := hcJSON("get", tab.terminal)
+	if err != nil {
+		return refuse("could not check %s before resuming: %v", tab.terminal, err)
+	}
+	if foreground(beforeResume) != "" {
+		return refuse("%s is no longer the bare shell it was; not resuming into it", tab.terminal)
+	}
+	startedBare := true
 	command := append(slices.Clone(tab.argv), "--resume", session)
 	if _, err := hc("send", "--", tab.terminal, shellLine(command)); err != nil {
 		return err

@@ -173,22 +173,7 @@ func validArgvShape(value any) bool {
 func validateWorkflowAgents(wf workflow, override []string, cfg header) error {
 	roles := wf.roles
 	if roles == nil {
-		roles = map[string]roleDef{}
-		for _, step := range wf.steps {
-			r, err := loadRole(step, true)
-			if err != nil {
-				return err
-			}
-			roles[step] = r
-		}
-		explicitReviewer := wf.steps[len(wf.steps)-1] == "reviewer"
-		if !explicitReviewer {
-			r, err := loadRole("reviewer", false)
-			if err != nil {
-				return err
-			}
-			roles["reviewer"] = r
-		}
+		return refuse("workflow %s: roles were not resolved", wf.name)
 	}
 	for i, step := range wf.steps {
 		if wf.mode == "single" && i > 0 && step != "reviewer" {
