@@ -31,6 +31,7 @@ func reviewPrompt(t task, spaceHead header, head, report string) string {
 		"You review task %s, %q, read-only: never edit files, commit or push.\n"+
 			"%s"+
 			"The task file is %s. Review commit %s in %s: git diff %s...HEAD. Checks: %s.\n"+
+			"Publish the report atomically: write a sibling temporary file and rename it to the requested path when complete.\n"+
 			"Write your report to %s: first a header of counts,\n"+
 			"---\nblocker: <n>\nmajor: <n>\nminor: <n>\n---\n"+
 			"then each finding with its level, file, line and what to do. Then stop.",
@@ -194,7 +195,7 @@ func awaitReport(terminal, report string, baseline float64, delivery string) (st
 		}
 		started := time.Now()
 		ended, state, turn, err := reviewerWait(terminal, timeout, baseline, delivery, fresh)
-		if state != "" && state != delivery {
+		if state != "" && state != delivery && !(state == "done" && turn == 0) {
 			fresh = true
 		}
 		if err != nil {
@@ -309,6 +310,9 @@ func reviewerWait(terminal, timeout string, baseline float64, delivery string, f
 		switch status["state"] {
 		case "done", "blocked", "error":
 			turn, _ := reply["turn"].(float64)
+			if status["state"] == "done" && turn == 0 && !fresh {
+				return false // a turn cannot have completed yet
+			}
 			if !fresh && status["state"] == delivery && turn <= baseline {
 				return false // unchanged startup status: awaitReport's bounded grace
 			}
@@ -332,7 +336,7 @@ func reviewerWait(terminal, timeout string, baseline float64, delivery string, f
 	if ended(reply) {
 		return true, deliveryState(reply), turn, nil
 	}
-	if state := deliveryState(reply); state != "" && state != delivery {
+	if state := deliveryState(reply); state != "" && state != delivery && !(state == "done" && turn == 0) {
 		fresh = true // a different status was seen: delivery status is stale
 	}
 	waited, err := hcJSON("wait", terminal, "--timeout", timeout)
