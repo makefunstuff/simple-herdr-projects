@@ -3208,3 +3208,80 @@ func TestResumeIgnoresUnrelatedConfigTrouble(t *testing.T) {
 	f.writeConfig(claudeConfig[:len(claudeConfig)-4] + "reviewer: []\n---\n")
 	wantIn(t, f.ok("resume"), "resumed session s-worker in t9")
 }
+
+func TestPythonInspectShebangScript(t *testing.T) {
+	f := newFixture(t)
+	f.makeSpace("work")
+	script := filepath.Join(f.bin, "myagent")
+	if err := os.WriteFile(script, []byte("#!/usr/bin/env python3\n"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	f.writeConfig("---\nworker: [\"env\", \"PYTHONINSPECT=1\", \"myagent\"]\n---\n")
+	id := f.addTask("Inspecting shebang")
+	front := map[string]any{"pid": 2, "name": "python3", "argv": []any{"python3", script}}
+	f.fact("get.json", map[string]any{"state": "live", "pid": 1, "first_message": map[string]any{"sent": false}, "foreground": front})
+	wantIn(t, f.refused("start", id), "PYTHONINSPECT")
+	if len(f.sent("t9")) != 0 {
+		t.Errorf("the first message was typed: %v", f.sent("t9"))
+	}
+	f.fact("get.json", map[string]any{"state": "live", "pid": 1, "first_message": map[string]any{"sent": true}, "foreground": front})
+	f.ok("start", id)
+	f.worker(id)
+	f.ok("ask", id, "Which?")
+	f.fact("get.json", map[string]any{"state": "live", "pid": 1, "foreground": front})
+	wantIn(t, f.refused("say", id, "print(1)"), "PYTHONINSPECT")
+	if len(f.sent("t9")) != 0 || f.header(id)["status"] != "needs" {
+		t.Error("an answer was typed into an inspecting python")
+	}
+}
+
+func TestPiNodeScriptSetsItsTitle(t *testing.T) {
+	f := newFixture(t)
+	f.makeSpace("work")
+	if err := os.WriteFile(filepath.Join(f.bin, "pi"), []byte("#!/usr/bin/env node\n"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	f.fact("node_then_pi", true)
+	id := f.addTask("Node then pi")
+	f.ok("start", id)
+	if got := f.header(id); fmt.Sprint(got["agent_program"]) != "node" {
+		t.Fatalf("delivery pinned %v", got["agent_program"])
+	}
+	f.ok("ask", id, "Which?")
+	f.fact("ls.json", map[string]any{"terminals": []any{map[string]any{"address": "t9", "state": "live",
+		"labels": map[string]any{"herdr.role": "worker", "herdr.task": id}}}})
+	f.ok("say", id, "This")
+	// Another program at that PID is still refused.
+	f.fact("get.json", map[string]any{"state": "live", "pid": 1, "foreground": map[string]any{"pid": 2, "name": "claude", "argv": []any{"claude"}}})
+	f.ok("ask", id, "Again?")
+	wantIn(t, f.refused("say", id, "That"), "no confirmed agent")
+}
+
+func TestUnsettledLaunchArgvIsPrunedOnRestart(t *testing.T) {
+	f := newFixture(t)
+	f.makeSpace("work")
+	id := f.addTask("Lost restart")
+	f.ok("start", id)
+	f.fact("ls.json", map[string]any{"terminals": []any{}})
+	f.setStatus(id, "todo")
+	f.fact("lost_reply", true)
+	f.refused("start", id)
+	f.unset("lost_reply")
+	snapshots := func() []string {
+		paths, _ := filepath.Glob(filepath.Join(f.store, "."+id+".launch-*.argv.json"))
+		return paths
+	}
+	if len(snapshots()) < 2 {
+		t.Fatalf("expected the old and the unsettled launch's argv: %v", snapshots())
+	}
+	// The person checks Herdr and clears the markers, as the refusal says.
+	f.setHeader(id, map[string]any{"pending_launch": nil, "uncertain": nil, "status": "todo"})
+	f.ok("start", id)
+	if got := snapshots(); len(got) != 1 {
+		t.Fatalf("a confirmed restart kept stale argv: %v", got)
+	}
+	f.ok("done", id)
+	if got := snapshots(); len(got) != 0 {
+		t.Fatalf("done kept argv: %v", got)
+	}
+}

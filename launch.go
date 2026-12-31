@@ -310,10 +310,8 @@ func start(id string, queued bool) (task, error) {
 		return task{}, err
 	}
 
-	// The old launch's argv goes only once nothing can roll back to it.
-	if old := t.head.text("launch_id"); old != "" && old != plan.launchID {
-		removeLaunchArgv(id, old)
-	}
+	// Earlier launches' argv goes only once nothing can roll back to it.
+	pruneLaunchArgv(id, plan.launchID)
 	t, err = loadTask(id)
 	if err != nil {
 		return task{}, err
@@ -393,6 +391,17 @@ func launchArgvPath(id, launch string) string {
 func removeLaunchArgv(id, launch string) {
 	if launch != "" {
 		_ = os.Remove(launchArgvPath(id, launch))
+	}
+}
+
+// pruneLaunchArgv removes every argv a task's launches left but keep's,
+// including those of launches whose outcome was never settled.
+func pruneLaunchArgv(id, keep string) {
+	paths, _ := filepath.Glob(filepath.Join(store(), "."+id+".launch-*.argv.json"))
+	for _, path := range paths {
+		if keep == "" || path != launchArgvPath(id, keep) {
+			_ = os.Remove(path)
+		}
 	}
 }
 

@@ -232,6 +232,16 @@ func fakeTerminal(state, address string) map[string]any {
 		reply["argv"] = launched
 		words, _ := asStrings(argv)
 		words = fakeEffectiveArgv(words)
+		if exists(filepath.Join(state, "node_then_pi")) && len(launched) > len(argv) {
+			// pi, a node script: node and its script first, then its own title.
+			seen := filepath.Join(state, "node-seen-"+address)
+			if exists(seen) {
+				words = []string{"pi"}
+			} else if script, err := exec.LookPath("pi"); err == nil {
+				words = []string{"node", script, fmt.Sprint(launched[len(launched)-1])}
+			}
+			_ = os.WriteFile(seen, nil, 0o644)
+		}
 		if exists(filepath.Join(state, "wrapper_execs_pi")) && len(launched) > len(argv) {
 			// A wrapper script that ran exec pi "$@".
 			words = []string{"pi", fmt.Sprint(launched[len(launched)-1])}

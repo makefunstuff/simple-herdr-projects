@@ -916,32 +916,6 @@ func unwrapEnv(argv []string) ([]string, error) {
 	return nil, refuse("env has no command")
 }
 
-// agentEntry checks the effective executable is an agent, not a shell or an
-// interpreter told to read its program from stdin. herdr-app passes the
-// first message as an argument, so nothing is typed at launch; typing
-// later is typeSafe's to allow.
-func agentEntry(name string, argv []string) error {
-	eff, err := unwrapEnv(argv)
-	if err != nil {
-		return refuse("role %s: %v", name, err)
-	}
-	exe := filepath.Base(eff[0])
-	if shellProgram(exe) {
-		return refuse("role %s: agent %q is an interactive shell, not an agent", name, exe)
-	}
-	if scriptRuntime(exe) {
-		for _, word := range eff[1:] {
-			if word == "-" {
-				return refuse("role %s: agent %s reads its program from stdin", name, exe)
-			}
-			if !strings.HasPrefix(word, "-") {
-				break
-			}
-		}
-	}
-	return nil
-}
-
 // typeSafe allows typing into an interpreter only when its argv plainly
 // names what it runs: the script (python's -m module, or the script after
 // deno or bun run) comes right after the interpreter. An option there could
@@ -953,14 +927,15 @@ func typeSafe(argv []string) error {
 		return err
 	}
 	exe := filepath.Base(eff[0])
-	if !scriptRuntime(exe) {
-		return nil
-	}
-	// Python drops into its prompt when the script ends if asked to inspect.
+	// Python drops into its prompt when the script ends if asked to inspect;
+	// any program may be a Python script by its shebang.
 	for _, word := range argv[:len(argv)-len(eff)] {
 		if name, value, _ := strings.Cut(word, "="); name == "PYTHONINSPECT" && value != "" {
 			return refuse("shp does not type into %s run with PYTHONINSPECT, which can leave it at its prompt", exe)
 		}
+	}
+	if !scriptRuntime(exe) {
+		return nil
 	}
 	rest := eff[1:]
 	switch {
@@ -1020,7 +995,7 @@ func (a agent) runsIn(reply map[string]any) bool {
 	if reply["state"] != "live" || foregroundPID(reply) == 0 || front["pid"] == reply["pid"] || program == "" || len(argv) == 0 {
 		return false
 	}
-	if expectedPID > 0 && foregroundPID(reply) != expectedPID || a.program != "" && program != a.program {
+	if expectedPID > 0 && foregroundPID(reply) != expectedPID {
 		return false
 	}
 	eff, err := unwrapEnv(argv)
@@ -1032,6 +1007,13 @@ func (a agent) runsIn(reply map[string]any) bool {
 		return false
 	}
 	actual, ok := asStrings(front["argv"])
+	// The program seen at delivery stays, but for one change at the same
+	// process: a script started under its interpreter (node) that then sets
+	// its process title to its own name alone, as Pi does.
+	if a.program != "" && program != a.program &&
+		!(expectedPID > 0 && scriptRuntime(a.program) && program == name && slices.Equal(actual, []string{name})) {
+		return false
+	}
 	// An executable script with an interpreter shebang runs under the
 	// interpreter's name; argv must then name the configured script.
 	viaInterpreter := program != name && scriptRuntime(program) && ok && len(actual) >= 2 &&

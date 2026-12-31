@@ -207,16 +207,36 @@ func checkArgv(name string, argv []string) error {
 	if len(argv) == 0 {
 		return refuse("role %s: agent is an empty argv list", name)
 	}
-	// The program env would run, or argv's own.
-	if eff, err := unwrapEnv(argv); err == nil && strings.TrimSpace(eff[0]) == "" {
-		return refuse("role %s: agent has no program", name)
-	}
 	for _, word := range argv {
 		if strings.ContainsAny(word, "\n\r\x00") {
 			return refuse("role %s: agent has an unsafe word", name)
 		}
 	}
-	return agentEntry(name, argv)
+	// What runs is the program env would run, or argv's own: an agent, not a
+	// shell or an interpreter told to read its program from stdin.
+	// herdr-app passes the first message as an argument, so nothing is typed
+	// at launch; typing later is typeSafe's to allow.
+	eff, err := unwrapEnv(argv)
+	if err != nil {
+		return refuse("role %s: %v", name, err)
+	}
+	exe := filepath.Base(eff[0])
+	switch {
+	case strings.TrimSpace(eff[0]) == "":
+		return refuse("role %s: agent has no program", name)
+	case shellProgram(exe):
+		return refuse("role %s: agent %q is an interactive shell, not an agent", name, exe)
+	case scriptRuntime(exe):
+		for _, word := range eff[1:] {
+			if word == "-" {
+				return refuse("role %s: agent %s reads its program from stdin", name, exe)
+			}
+			if !strings.HasPrefix(word, "-") {
+				break
+			}
+		}
+	}
+	return nil
 }
 
 // roleAgent is the argv a role runs. A task's own agent wins. For the
