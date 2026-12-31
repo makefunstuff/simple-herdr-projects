@@ -1091,7 +1091,11 @@ func (a agent) runsIn(reply map[string]any) bool {
 	if shellProgram(name) {
 		return false
 	}
-	actual, ok := asStrings(front["argv"])
+	rawArgv, hasArgv := front["argv"]
+	actual, ok := asStrings(rawArgv)
+	if hasArgv && (!ok || len(actual) == 0) {
+		return false // argv hc could not report cleanly is no evidence
+	}
 	// The program seen at delivery stays, but for one change at the same
 	// process: a script started under its interpreter (node) that then sets
 	// its process title to its own name alone, as Pi does.
@@ -1106,7 +1110,7 @@ func (a agent) runsIn(reply map[string]any) bool {
 	if program != name && !viaInterpreter {
 		return a.wrapped(reply, program, actual)
 	}
-	if !ok || len(actual) == 0 {
+	if !hasArgv {
 		if resumedSession != "" {
 			status, _ := reply["status"].(map[string]any)
 			if expectedPID > 0 && foregroundPID(reply) == expectedPID && status["app"] == "claude-code" && name == "claude" {
@@ -1324,25 +1328,29 @@ func sayCmd(raw []string) error {
 			}
 		}
 	}
-	if err := typeSafe(argv, expand(t.head.text("worktree"))); err != nil {
-		return refuse("%s: %v. Then close its terminal, set its status to todo and run shp start %s: the question stays open for shp say", id, err, id)
-	}
 	// Everything is resolved: this read, just before typing, decides.
 	reply, err := hcJSON("get", terminal)
 	if err != nil {
 		return err
 	}
-	legacyPrompt := ""
+	legacyPrompt, recorded, checked := "", argv, argv
 	if legacy {
 		legacyPrompt = launchedPrompt(reply, id)
+		// An adopted worker may keep only its program in the task: its
+		// terminal's own launch record has the whole invocation, which is
+		// judged under the task's env words.
 		if full := launchedArgv(reply, argv, legacyPrompt); full != nil {
-			// An adopted worker keeps only its program in the task: what it
-			// really runs must be safe to type into too.
-			if err := typeSafe(full, expand(t.head.text("worktree"))); err != nil {
-				return refuse("%s: %v", id, err)
-			}
+			eff, _ := unwrapEnv(argv)
+			checked = append(slices.Clone(argv[:len(argv)-len(eff)]), full...)
 			argv = full
 		}
+	}
+	if err := typeSafe(checked, expand(t.head.text("worktree"))); err != nil {
+		restart := "close its terminal, set its status to todo and run shp start " + id
+		if eff, _ := unwrapEnv(recorded); legacy && len(eff) == 1 {
+			restart = "put its whole command in the task's agent field, then " + restart
+		}
+		return refuse("%s: %v. Then %s: the question stays open for shp say", id, err, restart)
 	}
 	expectedPID, _ := t.head.number("agent_pid")
 	who := agent{argv: argv, folder: expand(t.head.text("worktree")), promptHash: t.head.text("prompt_sha"),

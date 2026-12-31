@@ -3643,3 +3643,125 @@ func TestReopenWithAMissingRoleChangesNothing(t *testing.T) {
 		t.Errorf("worktrees changed:\n%s\n%s", worktrees, got)
 	}
 }
+
+func TestMalformedForegroundArgvIsNoAgent(t *testing.T) {
+	for _, argv := range []any{[]any{"claude", "--resume", "other", nil}, []any{}, nil} {
+		f := newFixture(t)
+		f.makeSpace("work")
+		f.writeConfig("---\nworker: [\"claude\"]\n---\n")
+		id := f.addTask("Malformed argv")
+		f.ok("start", id)
+		f.worker(id)
+		f.ok("ask", id, "Which?")
+		f.fact("get.json", map[string]any{"state": "live", "pid": 1, "status": map[string]any{"app": "claude-code"},
+			"foreground": map[string]any{"pid": 2, "name": "claude", "argv": argv}})
+		wantIn(t, f.refused("say", id, "Use tests"), "no confirmed agent")
+		if len(f.sent("t9")) != 0 || f.header(id)["status"] != "needs" {
+			t.Errorf("argv %v: an answer was sent or the ask closed", argv)
+		}
+	}
+	// An older hc that leaves argv out still identifies the agent by name.
+	f := newFixture(t)
+	f.makeSpace("work")
+	f.writeConfig("---\nworker: [\"claude\"]\n---\n")
+	id := f.addTask("No argv")
+	f.ok("start", id)
+	f.worker(id)
+	f.ok("ask", id, "Which?")
+	f.fact("get.json", map[string]any{"state": "live", "pid": 1, "foreground": map[string]any{"pid": 2, "name": "claude"}})
+	f.ok("say", id, "Use tests")
+}
+
+func TestAdoptedProgramOnlyWorkerAnswersByItsLaunchRecord(t *testing.T) {
+	answer := func(t *testing.T, record, front []any) (*fixture, string, result) {
+		f := newFixture(t)
+		f.makeSpace("work")
+		f.writeTask("WORK-1", "---\nid: WORK-1\ntitle: Adopted\nstatus: working\nbranch: task/1-adopted\nworktree: ~/.herdr/worktrees/work/task-1-adopted\nagent: [\"node\"]\n---\nAdopted.\n")
+		if err := os.MkdirAll(filepath.Join(f.home, ".herdr", "worktrees", "work", "task-1-adopted"), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		f.ok("ask", "WORK-1", "Which?")
+		reply := map[string]any{"address": "t5", "state": "live", "pid": 1,
+			"argv":       append([]any{"/usr/bin/bash", "-ic", "x", "/usr/bin/bash"}, record...),
+			"foreground": map[string]any{"pid": 2, "name": "node", "argv": front},
+			"labels":     map[string]any{"herdr.role": "worker", "herdr.task": "WORK-1"}}
+		f.fact("ls.json", map[string]any{"terminals": []any{reply}})
+		return f, "WORK-1", f.shp("", "say", "WORK-1", "Use tests")
+	}
+	prompt := "Work on WORK-1 in space work."
+	whole := []any{"node", "agent.js", prompt}
+	f, id, got := answer(t, whole, whole)
+	if got.code != 0 || !hasCall(f.calls("hc.log"), "send", "--", "t5", "Use tests") {
+		t.Fatalf("the adopted node worker was not answered: %+v", got)
+	}
+	wantField(t, f.header(id), "status", "working")
+	for name, c := range map[string]struct {
+		record, front []any
+		want          string
+	}{
+		"bare interpreter":  {[]any{"node", prompt}, []any{"node", prompt}, "script comes first"},
+		"unsafe option":     {[]any{"node", "-i", "agent.js", prompt}, []any{"node", "-i", "agent.js", prompt}, "script comes first"},
+		"mismatched record": {[]any{"node", "other.js", prompt}, whole, "put its whole command in the task's agent field"},
+	} {
+		f, id, got := answer(t, c.record, c.front)
+		if got.code == 0 || !strings.Contains(got.stderr, c.want) {
+			t.Errorf("%s: %+v", name, got)
+		}
+		if len(f.sent("t5")) != 0 || f.header(id)["status"] != "needs" {
+			t.Errorf("%s: an answer was sent or the ask closed", name)
+		}
+	}
+}
+
+func TestFailedReopenKeepsItsFreshCheckoutForTheRetry(t *testing.T) {
+	f := newFixture(t)
+	f.makeSpace("work")
+	id := f.addTask("Reopen twice")
+	f.ok("start", id)
+	f.fact("ls.json", map[string]any{"terminals": []any{}})
+	f.ok("done", id)
+	if err := os.RemoveAll(f.worktree(id)); err != nil {
+		t.Fatal(err)
+	}
+	f.gitAt(f.repo, "worktree", "prune")
+	f.gitAt(f.repo, "branch", "-D", fmt.Sprint(f.header(id)["branch"]))
+	f.fact("app_fails", true)
+	f.refused("reopen", id)
+	f.unset("app_fails")
+	header := f.header(id)
+	wantField(t, header, "status", "done")
+	fresh := fmt.Sprint(header["worktree"])
+	if !strings.HasSuffix(fresh, "-2") || !exists(f.worktree(id)) {
+		t.Fatalf("the fresh checkout is not the task's: %v", header)
+	}
+	f.ok("reopen", id)
+	if got := fmt.Sprint(f.header(id)["worktree"]); got != fresh {
+		t.Errorf("the retry took another checkout: %s, not %s", got, fresh)
+	}
+	if list := f.gitAt(f.repo, "worktree", "list"); strings.Count(list, "\n") != 2 || strings.Contains(list, "-3") {
+		t.Errorf("checkouts after the retry:\n%s", list)
+	}
+}
+
+func TestFinishedReviewerIsNotKilled(t *testing.T) {
+	f := newFixture(t)
+	f.makeSpace("work")
+	id, _ := f.working("Finished reviewer")
+	f.report(0, 0, 0)
+	f.fact("review_never", true)
+	f.fact("get.json", map[string]any{"state": "finished"})
+	wantIn(t, f.refused("review", id), "ended without writing")
+	if hasCall(f.calls("hc.log"), "kill", "t10") {
+		t.Error("shp tried to stop a reviewer whose terminal had finished")
+	}
+}
+
+func TestStepTabsDoNotTakeFocus(t *testing.T) {
+	f, _, handoff := startPlanned(t)
+	f.ok(handoff...)
+	for _, call := range f.calls("app.log") {
+		if len(call) == 3 && call[1] == "tab.new" && strings.Contains(call[2], `"argv"`) && !strings.Contains(call[2], `"focus":false`) {
+			t.Errorf("a step tab takes focus: %s", call[2])
+		}
+	}
+}

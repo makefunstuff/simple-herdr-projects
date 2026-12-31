@@ -489,9 +489,15 @@ func reopenDone(t task) error {
 	}
 	started, err := start(t.id, false)
 	if err != nil {
-		// A launch that fails leaves the task done, as it was.
+		// A launch that fails leaves the task done, as it was. A fresh
+		// checkout it made stays the task's, so a retry reuses it rather
+		// than leaving it behind for another.
+		restore := []string{"branch", "worktree", "reviewed_commit"}
+		if worktree != t.head.text("worktree") && exists(expand(worktree)) {
+			restore = []string{"reviewed_commit"}
+		}
 		_, _ = update(t.id, func(cur *task) error {
-			for _, key := range []string{"branch", "worktree", "reviewed_commit"} {
+			for _, key := range restore {
 				cur.head.set(key, t.head.val(key))
 			}
 			return move(cur, "todo", "done")
