@@ -174,9 +174,7 @@ func awaitReport(terminal, report string, baseline float64, known bool, delivery
 	partial := 0    // unparsable reads of unchanged content only
 	stable := 0     // unchanged, parseable reads while settling
 	idleStreak := 0 // repeated settled statuses with no turn advance
-	var lastBad, lastState string
-	var lastSize int64
-	var lastMod time.Time
+	var lastBad, lastState, lastText string
 	for {
 		timeout := "60"
 		if isFile(report) {
@@ -196,7 +194,8 @@ func awaitReport(terminal, report string, baseline float64, known bool, delivery
 		// A settled status that has not advanced the turn counts toward a
 		// bounded startup grace, then the review is refused.
 		settled := state == "idle" || state == "done" || state == "blocked" || state == "error"
-		if settled && turn <= baseline && (!known || (state == delivery && state != "idle")) {
+		startupIdle := !known && state == "idle" && turn == 0 // never started: no refusal
+		if settled && !startupIdle && turn <= baseline && (!known || (state == delivery && state != "idle")) {
 			if state == lastState {
 				idleStreak++
 			} else {
@@ -223,10 +222,10 @@ func awaitReport(terminal, report string, baseline float64, known bool, delivery
 				// the reviewer has finished, or once the file has sat
 				// unchanged through two settle waits.
 				if state == "" || state == "idle" {
-					if info, err := os.Stat(report); err == nil && info.Size() == lastSize && info.ModTime().Equal(lastMod) {
+					if validated == lastText {
 						stable++
 					} else {
-						lastSize, lastMod, stable = info.Size(), info.ModTime(), 0
+						lastText, stable = validated, 0
 					}
 					if stable >= 2 {
 						if counts[0]+counts[1]+counts[2] == 0 || hasFindings(report, validated) {
