@@ -400,7 +400,7 @@ func removeLaunchArgv(id, launch string) {
 
 // taskArgv uses the launch snapshot for live routing and resume. Role edits
 // apply on the next launch, not to an agent which is already running.
-func taskArgv(t task, space, cfg header) ([]string, error) {
+func taskArgv(t task) ([]string, error) {
 	if launch := t.head.text("launch_id"); launch != "" {
 		argv, ok, err := readArgvFile(launchArgvPath(t.id, launch))
 		if err != nil {
@@ -411,13 +411,24 @@ func taskArgv(t task, space, cfg header) ([]string, error) {
 		}
 	}
 	// Tasks launched before argv snapshots keep the agent they were launched
-	// with: their own override or the worker config, never a newer role file.
+	// with: their own override or the worker setting, never a newer role
+	// file. Only they need the space and config to read.
 	if t.head.text("launch_id") == "" && t.head.text("workflow") == "" && t.head.text("role") == "" {
 		argv := t.head.words("agent")
 		if len(argv) == 0 {
+			// A space that will not read must not quietly fall back to the
+			// global worker, which could run the wrong agent.
+			_, space, _, err := loadSpace(t.space)
+			if err != nil {
+				return nil, refuse("%s: its space %s will not read: %v", t.id, t.space, err)
+			}
 			argv = space.words("worker")
 		}
 		if len(argv) == 0 {
+			cfg, err := config()
+			if err != nil {
+				return nil, err
+			}
 			argv = cfg.words("worker")
 		}
 		return argv, checkArgv(t.id, argv)

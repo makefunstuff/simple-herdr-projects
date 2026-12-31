@@ -255,15 +255,14 @@ func agentTabs() (tabs []agentTab, failed bool, err error) {
 			failed = true
 			continue
 		}
-		// A space that will not read must not quietly fall back to the
-		// global worker, which could run the wrong agent.
-		_, spaceHead, _, err := loadSpace(t.space)
-		if err != nil {
+		// A space that will not read is the person's to fix before anything
+		// is typed into its workers.
+		if _, _, _, err := loadSpace(t.space); err != nil {
 			fmt.Printf("%s: could not: its space %s will not read: %v\n", t.id, t.space, err)
 			failed = true
 			continue
 		}
-		argv, err := taskArgv(t, spaceHead, cfg)
+		argv, err := taskArgv(t)
 		if err != nil {
 			fmt.Printf("%s: could not: %v\n", t.id, err)
 			failed = true

@@ -3016,3 +3016,83 @@ func TestReviewPromptWithoutChecks(t *testing.T) {
 		}
 	}
 }
+
+func TestChangedProgramUnderTheSamePIDIsRefused(t *testing.T) {
+	f := newFixture(t)
+	f.makeSpace("work")
+	f.writeConfig("---\nworker: [\"pi-wrapper\"]\n---\n")
+	f.fact("wrapper_execs_pi", true)
+	id := f.addTask("Changed program")
+	f.ok("start", id)
+	f.ok("ask", id, "Which?")
+	record := fakeTerminal(f.state, "t9")
+	record["foreground"] = map[string]any{"pid": 2, "name": "claude", "argv": []any{"claude", "another prompt"}}
+	record["labels"] = map[string]any{"herdr.role": "worker", "herdr.task": id}
+	record["address"] = "t9"
+	f.fact("ls.json", map[string]any{"terminals": []any{record}})
+	wantIn(t, f.refused("say", id, "This"), "no confirmed agent")
+	if len(f.sent("t9")) != 0 || f.header(id)["status"] != "needs" {
+		t.Error("an answer reached a different program")
+	}
+}
+
+func TestMalformedForegroundPIDIsNoAgent(t *testing.T) {
+	for _, pid := range []any{0, 2.5, "2"} {
+		f := newFixture(t)
+		f.makeSpace("work")
+		id := f.addTask("Bad PID")
+		f.fact("get.json", map[string]any{"state": "live", "pid": 1, "first_message": map[string]any{"sent": true},
+			"foreground": map[string]any{"pid": pid, "name": "pi"}})
+		f.refused("start", id)
+		if got := f.header(id); got["status"] == "working" && got["pending_launch"] == nil {
+			t.Errorf("pid %v confirmed a launch: %v", pid, got)
+		}
+	}
+}
+
+func TestImmediateReportWithLostDeliveryRecordsNoRound(t *testing.T) {
+	f := newFixture(t)
+	f.makeSpace("work")
+	id := f.addTask("Immediate report")
+	f.ok("start", id)
+	worktree := f.worktree(id)
+	if err := os.WriteFile(filepath.Join(worktree, "x.txt"), []byte("x\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	f.gitAt(worktree, "add", ".")
+	f.gitAt(worktree, "-c", "user.name=Test", "-c", "user.email=[EMAIL]", "commit", "-qm", "x")
+	if err := os.WriteFile(filepath.Join(f.state, "review.md"), []byte("---\nblocker: 0\nmajor: 0\nminor: 0\n---\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	f.fact("reviewer_ack_lost", true)
+	wantIn(t, f.refused("review", id), "did not get its first message")
+	if got := f.header(id); got["review"] != nil {
+		t.Fatalf("a report beside a lost delivery recorded a round: %v", got)
+	}
+	f.refused("ready", id, "--summary", "x")
+}
+
+func TestEnvWithoutProgramIsRefused(t *testing.T) {
+	f := newFixture(t)
+	f.makeSpace("work")
+	next := f.spaceHeader("work")["next"]
+	f.refused("add", "Blank", "--space", "work", "--agent", `["env","FLAG=1","  "]`)
+	f.writeStore("roles/blank.md", "---\nagent: [\"env\", \"FLAG=1\", \"  \"]\n---\nBlank.\n")
+	wantIn(t, f.refused("add", "Blank role", "--space", "work", "--role", "blank"), "no program")
+	f.writeConfig("---\nworker: [\"env\", \"FLAG=1\", \"  \"]\n---\n")
+	f.refused("add", "Blank worker", "--space", "work")
+	if exists(f.taskPath("WORK-1")) || f.spaceHeader("work")["next"] != next {
+		t.Error("a blank program created a task or advanced next")
+	}
+}
+
+func TestSayReadsTheSnapshotFirst(t *testing.T) {
+	f := newFixture(t)
+	f.makeSpace("work")
+	id := f.addTask("Snapshot first")
+	f.ok("start", id)
+	f.worker(id)
+	f.ok("ask", id, "Which?")
+	f.writeConfig("---\nworker: [\"pi\"]\nreviewer: []\n---\n")
+	f.ok("say", id, "This")
+}

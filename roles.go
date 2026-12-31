@@ -209,7 +209,8 @@ func checkArgv(name string, argv []string) error {
 	if len(argv) == 0 {
 		return refuse("role %s: agent is an empty argv list", name)
 	}
-	if strings.TrimSpace(argv[0]) == "" {
+	// The program env would run, or argv's own.
+	if eff, err := unwrapEnv(argv); err == nil && strings.TrimSpace(eff[0]) == "" {
 		return refuse("role %s: agent has no program", name)
 	}
 	for _, word := range argv {

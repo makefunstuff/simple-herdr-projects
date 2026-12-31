@@ -668,12 +668,16 @@ const (
 
 func foregroundPID(reply map[string]any) int {
 	front, _ := reply["foreground"].(map[string]any)
+	// Only a positive whole number is a PID; anything else is unknown (0).
 	switch pid := front["pid"].(type) {
 	case float64:
-		return int(pid)
+		if pid > 0 && pid == float64(int(pid)) {
+			return int(pid)
+		}
 	case json.Number:
-		n, _ := pid.Int64()
-		return int(n)
+		if n, err := pid.Int64(); err == nil && n > 0 {
+			return int(n)
+		}
 	}
 	return 0
 }
@@ -920,7 +924,7 @@ func agentEntry(name string, argv []string) error {
 // names what it runs: the script (python's -m module, or the script after
 // deno or bun run) comes right after the interpreter. An option there could
 // make it read typed text as code, and shp does not learn each runtime's
-// options: they belong in the environment or a wrapper script.
+// options: they belong in the environment.
 func typeSafe(argv []string) error {
 	eff, err := unwrapEnv(argv)
 	if err != nil {
@@ -943,7 +947,7 @@ func typeSafe(argv []string) error {
 		rest = nil // deno runs a script only with run
 	}
 	if len(rest) == 0 || strings.HasPrefix(rest[0], "-") || exe == "bun" && !strings.ContainsAny(rest[0], "./") {
-		return refuse("shp types into %s only when its script comes first; move interpreter options into the environment (NODE_OPTIONS, PYTHON*) or a wrapper script", exe)
+		return refuse("shp types into %s only when its script comes first; move interpreter options into the environment (NODE_OPTIONS, PYTHON*)", exe)
 	}
 	return nil
 }
@@ -984,7 +988,7 @@ func (a agent) runsIn(reply map[string]any) bool {
 		a.argv, a.promptHash, a.resumedSession, a.legacyOpening, a.legacySession, a.pid
 	front, _ := reply["foreground"].(map[string]any)
 	program, _ := front["name"].(string)
-	if reply["state"] != "live" || front["pid"] == nil || front["pid"] == reply["pid"] || program == "" || len(argv) == 0 {
+	if reply["state"] != "live" || foregroundPID(reply) == 0 || front["pid"] == reply["pid"] || program == "" || len(argv) == 0 {
 		return false
 	}
 	if expectedPID > 0 && foregroundPID(reply) != expectedPID {
@@ -1067,7 +1071,7 @@ func (a agent) runsIn(reply map[string]any) bool {
 // wrapped accepts a launcher that exec'd the real agent, so the foreground
 // has another name: the terminal's own launch record must show the
 // configured argv followed by this prompt, and the foreground must still
-// carry that prompt or be the process already pinned.
+// carry that prompt, whatever its PID: a process can change its program.
 func (a agent) wrapped(reply map[string]any, program string, actual []string) bool {
 	if shellProgram(program) || scriptRuntime(program) || a.promptHash == "" || a.resumedSession != "" {
 		return false
@@ -1075,8 +1079,7 @@ func (a agent) wrapped(reply map[string]any, program string, actual []string) bo
 	record, _ := asStrings(reply["argv"])
 	for i := 0; i+len(a.argv) < len(record); i++ {
 		if slices.Equal(record[i:i+len(a.argv)], a.argv) && textHash(record[i+len(a.argv)]) == a.promptHash {
-			carries := len(actual) > 0 && textHash(actual[len(actual)-1]) == a.promptHash
-			return carries || a.pid > 0
+			return len(actual) > 0 && textHash(actual[len(actual)-1]) == a.promptHash
 		}
 	}
 	return false
@@ -1137,6 +1140,22 @@ func launchedPrompt(reply map[string]any, id string) string {
 	return prompt
 }
 
+// launchedArgv recovers an older worker's whole invocation, model flags and
+// all, when its task keeps only the program: the foreground must be what
+// the task's terminal launched, that program ending with the task's prompt.
+func launchedArgv(reply map[string]any, argv []string, prompt string) []string {
+	front, _ := reply["foreground"].(map[string]any)
+	actual, _ := asStrings(front["argv"])
+	record, _ := asStrings(reply["argv"])
+	eff, err := unwrapEnv(argv)
+	if prompt == "" || err != nil || len(actual) < 2 || actual[len(actual)-1] != prompt ||
+		filepath.Base(actual[0]) != filepath.Base(eff[0]) || len(record) < len(actual) ||
+		!slices.Equal(record[len(record)-len(actual):], actual) {
+		return nil
+	}
+	return actual[:len(actual)-1]
+}
+
 func sayCmd(raw []string) error {
 	a, err := parseArgs(raw, []string{"ask"}, nil)
 	if err != nil {
@@ -1190,15 +1209,7 @@ func sayCmd(raw []string) error {
 	if terminal == "" {
 		return refuse("%s has no live worker; edit its status to todo or queued and start it", id)
 	}
-	cfg, err := config()
-	if err != nil {
-		return err
-	}
-	_, spaceHead, _, err := loadSpace(t.space)
-	if err != nil {
-		return refuse("%s: its space %s will not read: %v", id, t.space, err)
-	}
-	argv, err := taskArgv(t, spaceHead, cfg)
+	argv, err := taskArgv(t)
 	if err != nil {
 		return err
 	}
@@ -1223,6 +1234,9 @@ func sayCmd(raw []string) error {
 	legacyPrompt := ""
 	if legacy {
 		legacyPrompt = launchedPrompt(reply, id)
+		if full := launchedArgv(reply, argv, legacyPrompt); full != nil {
+			argv = full // an adopted worker keeps only its program in the task
+		}
 	}
 	expectedPID, _ := t.head.number("agent_pid")
 	who := agent{argv: argv, folder: expand(t.head.text("worktree")), promptHash: t.head.text("prompt_sha"),

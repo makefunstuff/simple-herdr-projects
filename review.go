@@ -162,6 +162,9 @@ func runReview(id string, again, finalHandoff bool, reviewer roleDef, cfg header
 	if err := awaitReport(terminal, report, reviewing, delivered); err != nil {
 		return err
 	}
+	if err := reportStands(terminal, reviewing, delivered); err != nil {
+		return cleanupTerminal(terminal, err)
+	}
 	now, err := gitHead(worktree)
 	if err != nil {
 		return err
@@ -208,6 +211,30 @@ func awaitReport(terminal, report string, reviewer agent, delivered delivery) er
 		}
 		if time.Since(started) < 5*time.Second {
 			time.Sleep(5 * time.Second) // an idle reviewer ends a wait at once
+		}
+	}
+	return nil
+}
+
+// reportStands looks at the reviewer once its report is there: nothing may
+// say it never got its first message, neither a failed or malformed
+// acknowledgement (unless shp's own retry answered one) nor another program
+// in its place. A reviewer that finished or went back to its shell is done.
+func reportStands(terminal string, reviewer agent, delivered delivery) error {
+	reply, err := hcJSON("get", terminal)
+	if err != nil {
+		return err
+	}
+	unconfirmed := refuse("the reviewer in %s did not get its first message; no round recorded", terminal)
+	if reply["state"] == "live" && !bareShell(reply) {
+		if !delivered.holds(reviewer, reply) {
+			return unconfirmed
+		}
+		return nil
+	}
+	if ackVal, present := reply["first_message"]; present && !delivered.retried {
+		if sent, _, ok := readAck(ackVal); !ok || !sent {
+			return unconfirmed
 		}
 	}
 	return nil
