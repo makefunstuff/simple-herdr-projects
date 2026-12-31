@@ -215,7 +215,7 @@ func awaitReport(terminal, report string, baseline float64, delivery string) (st
 			}
 			limit := 3
 			if startupIdle {
-				limit = 12 // a slow start gets more time, then the review is refused
+				limit = 4 // a slow start gets more time, then the review is refused
 			}
 			if idleStreak >= limit {
 				return "", refuse("the reviewer in %s stayed %s without writing %s; no round recorded", terminal, state, report)
@@ -244,13 +244,13 @@ func awaitReport(terminal, report string, baseline float64, delivery string) (st
 					} else {
 						lastText, stable = validated, 0
 					}
-					if stable >= 2 {
+					if stable >= 4 {
 						if counts[0]+counts[1]+counts[2] == 0 || hasFindings(report, validated) {
 							return validated, nil
 						}
-						if stable >= 4 {
-							return "", refuse("the reviewer in %s left %s with counts but no findings; no round recorded", terminal, report)
-						}
+					}
+					if stable >= 6 && counts[0]+counts[1]+counts[2] > 0 {
+						return "", refuse("the reviewer in %s left %s with counts but no findings; no round recorded", terminal, report)
 					}
 				}
 			} else {
