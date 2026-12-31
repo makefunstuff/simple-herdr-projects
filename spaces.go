@@ -58,6 +58,9 @@ func spaces() ([]space, error) {
 // loadSpace reads one space and checks it names its repo and prefix. A folder
 // space has no base; commands that need git call needRepo.
 func loadSpace(name string) (string, header, string, error) {
+	if !spaceName.MatchString(name) {
+		return "", header{}, "", refuse("invalid space name %q", name)
+	}
 	path := spacePath(name)
 	if !isFile(path) {
 		return "", header{}, "", refuse("there is no space %s", name)

@@ -530,3 +530,186 @@ func TestStandaloneRoleResumeMatchesLaunchID(t *testing.T) {
 	wantIn(t, f.ok("resume"), "resumed session s-role in t9")
 	wantIn(t, f.sent("t9")[0], "claude --model build-model --resume s-role")
 }
+
+func TestWorkerPromptSubstitutesEveryValueOnce(t *testing.T) {
+	f := newFixture(t)
+	f.makeSpace("work")
+	f.writeStore("roles/planner.md", "Plan it.\n")
+	f.writeStore("roles/solo.md", "Solo it.\n")
+	f.writeStore("workflows/one.md", "---\nsteps: [\"planner\", \"worker\"]\nmode: single\n---\n")
+	ids := []string{
+		f.addTask("Plain prompt"),
+		f.addTask("Single prompt", "--workflow", "one"),
+		f.addTask("Solo prompt", "--role", "solo"),
+	}
+	for _, id := range ids {
+		f.ok("start", id)
+		header := f.header(id)
+		_, prompts := f.agentLaunches(id)
+		prompt := prompts[0]
+		task := f.taskPath(id)
+		task = strings.Replace(task, f.home, "~", 1)
+		worktree := strings.Replace(f.worktree(id), f.home, "~", 1)
+		for _, want := range []string{
+			"You are the worker for task " + id + " in space work. Launch: " + fmt.Sprint(header["launch_id"]) + ".",
+			"Work only in " + f.worktree(id) + " on branch " + fmt.Sprint(header["branch"]) + "; do not start other agents.",
+			"The task file is " + task + ": its header is the state, the Markdown below is the brief.",
+			"Report with: shp status " + id + " --progress <0-100> --step \"<what you are doing>\" --left <e.g. 20m>",
+			"If you need the person, run: shp ask " + id + " \"<your question>\" and wait for the answer here.",
+			"When your work is committed, run: shp review " + id + ".",
+			"Once a round leaves nothing to fix, run: shp ready " + id + " --summary",
+		} {
+			wantIn(t, prompt, want)
+		}
+		if strings.Contains(prompt, "%!") || strings.Contains(prompt, worktree+" on branch work") {
+			t.Errorf("%s prompt has shifted substitutions: %s", id, prompt)
+		}
+	}
+}
+
+func TestSpaceStartRejectsTraversalBeforeWrite(t *testing.T) {
+	f := newFixture(t)
+	f.makeSpace("work")
+	sentinel := filepath.Join(f.home, ".herdr", "spaces", "work.argv.json")
+	if err := os.MkdirAll(filepath.Dir(sentinel), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(sentinel, []byte("keep\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	wantIn(t, f.refused("space", "start", "x/../../spaces/work"), "invalid space name")
+	if data, err := os.ReadFile(sentinel); err != nil || string(data) != "keep\n" {
+		t.Fatalf("traversal altered %s: %q, %v", sentinel, data, err)
+	}
+	for _, call := range f.calls("app.log") {
+		if len(call) == 3 && call[1] == "tab.new" && strings.Contains(call[2], `"name":"Assistant"`) {
+			t.Errorf("invalid space name launched an Assistant: %v", call)
+		}
+	}
+}
+
+func TestOrphanRecordedWhenWorkerAlreadyAsked(t *testing.T) {
+	f := newFixture(t)
+	f.makeSpace("work")
+	id := f.addTask("Asks before labelling")
+	f.fact("app_slow", true)
+	f.fact("label_fails", true)
+	f.fact("ls.json", map[string]any{"terminals": []any{map[string]any{"address": "t9", "state": "live"}}})
+	starting := f.startBackground("start", id)
+	deadline := time.Now().Add(2 * time.Second)
+	for countLaunches(f.calls("app.log")) == 0 && time.Now().Before(deadline) {
+		time.Sleep(10 * time.Millisecond)
+	}
+	f.ok("ask", id, "Which check should I run?")
+	if got := f.waitBackground(starting); got.code != 1 || !strings.Contains(got.stderr, "still live") {
+		t.Fatalf("start: %+v", got)
+	}
+	header := f.header(id)
+	if header["status"] != "needs" || header["orphan"] != "t9" || len(header["asks"].([]any)) != 1 {
+		t.Fatalf("ask or orphan lost: %v", header)
+	}
+	f.setStatus(id, "todo")
+	wantIn(t, f.refused("start", id), "unfinished launch left terminal")
+	f.fact("ls.json", map[string]any{"terminals": []any{}})
+	f.unset("label_fails")
+	f.ok("start", id)
+}
+
+func TestSingleRestartKeepsFirstRoleAgent(t *testing.T) {
+	f := newFixture(t)
+	f.makeSpace("work")
+	f.writeConfig("---\nworker: [\"pi\"]\n---\n")
+	f.writeStore("roles/planner.md", "---\nagent: [\"plan-agent\"]\n---\nPlan it.\n")
+	f.writeStore("workflows/one.md", "---\nsteps: [\"planner\", \"worker\"]\nmode: single\n---\n")
+	id := f.addTask("Single restart", "--workflow", "one")
+	f.ok("start", id)
+	first := fmt.Sprint(f.header(id)["launch_id"])
+	f.ok("status", id, "--stage", "worker")
+	f.fact("ls.json", map[string]any{"terminals": []any{}})
+	f.setStatus(id, "todo")
+	f.ok("start", id)
+	header := f.header(id)
+	if header["stage"] != "worker" || header["launch_id"] == first {
+		t.Fatalf("restart state: %v", header)
+	}
+	var last []string
+	for _, call := range f.calls("app.log") {
+		if len(call) == 3 && call[1] == "space.new" {
+			var payload struct{ Argv []string }
+			_ = json.Unmarshal([]byte(call[2]), &payload)
+			last = payload.Argv
+		}
+	}
+	if fmt.Sprint(last) != "[plan-agent]" {
+		t.Errorf("single restart used %v, want the first role's agent", last)
+	}
+}
+
+func TestLegacyFilterKeepsCustomScopedLines(t *testing.T) {
+	custom := "Work only in docs/; do not start other agents.\nKeep changelog entries short.\n"
+	f := newFixture(t)
+	f.makeSpace("work")
+	f.writeStore("roles/worker.md", custom)
+	f.writeStore("workflows/one.md", "---\nsteps: [\"worker\"]\nmode: single\n---\n")
+	f.writeStore("workflows/two.md", "---\nsteps: [\"worker\"]\n---\n")
+	for _, extra := range [][]string{nil, {"--workflow", "one"}, {"--workflow", "two"}} {
+		id := f.addTask("Scoped", extra...)
+		f.ok("start", id)
+		_, prompts := f.agentLaunches(id)
+		wantIn(t, prompts[0], "Work only in docs/; do not start other agents.")
+		wantIn(t, prompts[0], "Keep changelog entries short.")
+	}
+}
+
+func TestSeparateStartAcceptsLateAcknowledgement(t *testing.T) {
+	f := newFixture(t)
+	f.makeSpace("work")
+	f.writeStore("workflows/one.md", "---\nsteps: [\"worker\"]\nmode: separate\n---\n")
+	id := f.addTask("Late ack", "--workflow", "one")
+	agent := map[string]any{"pid": 2, "name": "pi", "argv": []any{"pi"}}
+	f.fact("get.json", map[string]any{"state": "live", "pid": 1, "foreground": agent,
+		"first_message": map[string]any{"sent": false, "reason": "timeout"}})
+	f.fact("get_after_wait.json", map[string]any{"state": "live", "pid": 1, "foreground": agent,
+		"first_message": map[string]any{"sent": true}})
+	f.ok("start", id)
+	if got := f.header(id); got["stage"] != "worker" || got["status"] != "working" {
+		t.Fatalf("late acknowledgement not accepted: %v", got)
+	}
+	if sends := f.sent("t9"); len(sends) > 0 {
+		t.Errorf("prompt was sent again: %v", sends)
+	}
+}
+
+func TestHandoffAcceptsLateAcknowledgement(t *testing.T) {
+	f, id, _ := startPlanned(t)
+	// Start states use the launched argv; a transient timeout clears on wait.
+	agent := map[string]any{"pid": 2, "name": "pi", "argv": []any{"pi"}}
+	plan := filepath.Join(f.state, "plan.md")
+	if err := os.WriteFile(plan, []byte("the plan\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	f.fact("get.json", map[string]any{"state": "live", "pid": 1, "foreground": agent,
+		"first_message": map[string]any{"sent": false, "reason": "timeout"}})
+	f.fact("get_after_wait.json", map[string]any{"state": "live", "pid": 1, "foreground": agent,
+		"first_message": map[string]any{"sent": true}})
+	launch := fmt.Sprint(f.header(id)["launch_id"])
+	f.ok("handoff", id, "--stage", "planner", "--launch", launch, "--file", plan)
+	if got := f.header(id); got["stage"] != "worker" {
+		t.Fatalf("late successor acknowledgement was rejected: %v", got)
+	}
+	if sends := f.sent("t11"); len(sends) > 0 {
+		t.Errorf("handoff prompt was typed again: %v", sends)
+	}
+}
+
+func TestRoleDirectoryPreventsTaskCreation(t *testing.T) {
+	f := newFixture(t)
+	f.makeSpace("work")
+	if err := os.MkdirAll(filepath.Join(f.store, "roles", "solo.md"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	wantIn(t, f.refused("add", "Bad role", "--role", "solo"), "is a directory")
+	if exists(f.taskPath("WORK-1")) {
+		t.Error("invalid role still created a task")
+	}
+}

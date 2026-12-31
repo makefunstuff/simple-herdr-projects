@@ -147,7 +147,7 @@ func TestSingleAndSeparateWorkflows(t *testing.T) {
 	plannerLaunch := fmt.Sprint(f.header(id2)["launch_id"])
 	transition := []string{"handoff", id2, "--stage", "planner", "--launch", plannerLaunch, "--file", plan}
 	f.fact("successor_exits", true)
-	if got := f.refused(transition...); !strings.Contains(got, "first message") {
+	if got := f.refused(transition...); !strings.Contains(got, "exited right after launch") {
 		t.Errorf("exit during launch: %s", got)
 	}
 	if got := f.header(id2); got["stage"] != "planner" || got["launch_id"] != plannerLaunch {
@@ -331,7 +331,7 @@ func TestSeparateStartDoesNotTypeIntoShell(t *testing.T) {
 	}
 	f.fact("ls.json", map[string]any{"terminals": []any{}})
 	f.fact("get.json", map[string]any{"state": "live", "first_message": map[string]any{"sent": false, "reason": "agent exited"}})
-	if got := f.refused("start", id); !strings.Contains(got, "first message was not delivered") {
+	if got := f.refused("start", id); !strings.Contains(got, "first message was not sent") {
 		t.Fatalf("failed launch: %s", got)
 	}
 	if got := f.header(id); got["status"] != "todo" || got["stage"] != nil || len(f.sent("t9")) != 0 {

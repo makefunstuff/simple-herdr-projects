@@ -178,41 +178,7 @@ func makeWorktree(spaceHead header, t task) error {
 // deliver waits for native delivery to settle, checking that the agent shp
 // launched is running. It never types a task into a terminal.
 func deliver(terminal, id string, argv []string) error {
-	var first map[string]any
-	for check := range 4 {
-		reply, err := hcJSON("get", terminal)
-		if err != nil {
-			return err
-		}
-		if reply["state"] != "live" {
-			return refuse("%s: the agent exited right after launch", id)
-		}
-		ack, ok := reply["first_message"].(map[string]any)
-		if !ok {
-			return refuse("%s: no first-message acknowledgement from %s", id, terminal)
-		}
-		first = ack
-		if sent, _ := first["sent"].(bool); sent {
-			if !agentForeground(reply, argv) {
-				return refuse("%s: the first message went in but the agent is no longer running", id)
-			}
-			return nil
-		}
-		if check == 3 || foreground(reply) == "" {
-			break
-		}
-		if _, err := hc("read", terminal); err != nil {
-			return err
-		}
-		if _, err := hcJSON("wait", terminal, "--timeout", "1"); err != nil {
-			return err
-		}
-	}
-	why := ""
-	if reason, _ := first["reason"].(string); reason != "" {
-		why = " (" + reason + ")"
-	}
-	return refuse("%s: the agent's first message was not sent%s", id, why)
+	return awaitMessage(terminal, id, argv, 4)
 }
 
 // start makes the worktree and launches the worker; a queued start also takes a slot.
@@ -377,6 +343,9 @@ func taskRole(t task) (roleDef, error) {
 		if err != nil {
 			return roleDef{}, err
 		}
+		if wf.mode == "single" {
+			return loadRole(wf.steps[0], true)
+		}
 		return loadRole(stage, true)
 	}
 	return standaloneRole(t)
@@ -488,17 +457,24 @@ func prepareLaunch(t task) (workerLaunch, error) {
 		}
 		p.separate = wf.mode == "separate"
 		var parts []string
+		var firstRole roleDef
 		for _, name := range wf.steps {
 			r, err := loadRole(name, true)
 			if err != nil {
 				return p, err
 			}
-			if name == stage {
+			if name == wf.steps[0] {
+				firstRole = r
+			}
+			if p.separate && name == stage {
 				selected = r
 			}
 			if !p.separate {
 				parts = append(parts, "Step "+name+":\n"+ownInstructions(r, t, p.launchID))
 			}
+		}
+		if !p.separate {
+			selected = firstRole
 		}
 		if p.separate {
 			var previous string
@@ -598,7 +574,7 @@ func launch(spaceHead header, t task, plan workerLaunch) (string, string, error)
 		return workspace, terminal, err
 	}
 	if plan.separate {
-		if err := awaitStagePrompt(terminal, plan.argv); err != nil {
+		if err := awaitStagePrompt(terminal, t.id, plan.argv); err != nil {
 			return workspace, terminal, err
 		}
 	} else if err := deliver(terminal, t.id, plan.argv); err != nil {
@@ -634,9 +610,7 @@ func launch(spaceHead header, t task, plan workerLaunch) (string, string, error)
 // starts another writer while it may still be live.
 func markOrphan(id, terminal string) error {
 	_, err := update(id, func(cur *task) error {
-		if cur.head.text("status") == "working" {
-			cur.head.set("orphan", terminal)
-		}
+		cur.head.set("orphan", terminal)
 		return nil
 	})
 	return err

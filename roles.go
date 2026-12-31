@@ -3,12 +3,12 @@ package main
 import (
 	"errors"
 	"fmt"
+	"io/fs"
 	"os"
 	"path/filepath"
 	"regexp"
 	"slices"
 	"strings"
-	"time"
 )
 
 // Roles and workflows are plain files, read on every use and never rewritten:
@@ -60,11 +60,30 @@ type roleDef struct {
 
 // loadRole resolves a role by name. explicit means the person named it, so a
 // missing custom role is an error rather than a silent fallback.
+func roleFile(path string) (bool, error) {
+	info, err := os.Stat(path)
+	if errors.Is(err, fs.ErrNotExist) {
+		return false, nil
+	}
+	if err != nil {
+		return false, wrap(path, err)
+	}
+	if info.IsDir() {
+		return false, refuse("%s: is a directory, not a role guide", tilde(path))
+	}
+	return true, nil
+}
+
 func loadRole(name string, explicit bool) (roleDef, error) {
 	if err := validName("role", name); err != nil {
 		return roleDef{}, err
 	}
-	if path := rolePath(name); isFile(path) {
+	path := rolePath(name)
+	exists, err := roleFile(path)
+	if err != nil {
+		return roleDef{}, err
+	}
+	if exists {
 		text, err := readText(path)
 		if err != nil {
 			return roleDef{}, err
@@ -93,17 +112,23 @@ func loadRole(name string, explicit bool) (roleDef, error) {
 		return roleDef{}, perr
 	}
 	// hc metadata describes its own launcher, not shp's argv.
-	path := filepath.Join(homeDir(), ".config", "herdr-core", "templates", name+".md")
-	if text, err := readText(path); err == nil {
+	hcPath := filepath.Join(homeDir(), ".config", "herdr-core", "templates", name+".md")
+	exists, err = roleFile(hcPath)
+	if err != nil {
+		return roleDef{}, err
+	}
+	if exists {
+		text, err := readText(hcPath)
+		if err != nil {
+			return roleDef{}, err
+		}
 		body := stripFrontmatter(text)
 		if strings.TrimSpace(body) != "" && !(body == text && strings.HasPrefix(text, "---\n")) {
 			return roleDef{name: name, body: body}, nil
 		}
 		if explicit {
-			return roleDef{}, refuse("%s: empty guide or malformed frontmatter", tilde(path))
+			return roleDef{}, refuse("%s: empty guide or malformed frontmatter", tilde(hcPath))
 		}
-	} else if explicit && !errors.Is(err, os.ErrNotExist) {
-		return roleDef{}, err
 	}
 	if embedded := embeddedGuide(name); embedded != "" {
 		return roleDef{name: name, body: embedded}, nil
@@ -258,7 +283,7 @@ func workerContract(t task, launch string) string {
 			"When your work is committed, run: shp review %s. Fix what a round finds, commit and review again.\n"+
 			"Once a round leaves nothing to fix, run: shp ready %s --summary \"<what the person can now do>\".\n"+
 			"Review refuses past the rounds limit; then ask the person: only a person passes --again.\n",
-		t.id, t.space, expand(t.head.text("worktree")), t.head.text("branch"), tilde(t.path),
+		expand(t.head.text("worktree")), t.head.text("branch"), tilde(t.path),
 		t.id, t.id, t.id, t.id)
 }
 
@@ -279,10 +304,12 @@ func dropLines(body string, drop func(string) bool) string {
 // they would contradict a separate workflow's handoff.
 func ownInstructions(r roleDef, t task, launch string) string {
 	contract := strings.Split(workerContract(t, launch), "\n")
+	oldOpening := fmt.Sprintf("You are the worker for task %s in space %s.", t.id, t.space)
+	oldWork := fmt.Sprintf("Work only in %s on branch %s; do not start other agents.",
+		expand(t.head.text("worktree")), t.head.text("branch"))
 	var own []string
 	for _, line := range strings.Split(fillRole(r.body, t), "\n") {
-		old := strings.HasPrefix(line, "You are the worker for task ") ||
-			(strings.HasPrefix(line, "Work only in ") && strings.HasSuffix(line, "do not start other agents."))
+		old := line == oldOpening || line == oldWork
 		if line == "" || !slices.Contains(contract, line) && !old {
 			own = append(own, line)
 		}
@@ -545,7 +572,7 @@ func launchNext(t task, wf workflow, r roleDef, argv []string, previous string) 
 	if _, err := hc("label", terminal, "herdr.task="+t.id, "herdr.role="+step, "herdr.stage="+step, "herdr.launch="+launchID); err != nil {
 		return fail(err)
 	}
-	if err := awaitStagePrompt(terminal, argv); err != nil {
+	if err := awaitStagePrompt(terminal, id, argv); err != nil {
 		return fail(err)
 	}
 	if _, err := update(id, func(cur *task) error {
@@ -612,31 +639,8 @@ func openStepTab(t task, step string, argv []string, workspace, prompt string) (
 
 // Await acknowledgement from the launcher itself. A generic live terminal
 // could be a shell; never fall back to typing the handoff into it.
-func awaitStagePrompt(terminal string, argv []string) error {
-	for range 30 {
-		reply, err := hcJSON("get", terminal)
-		if err != nil {
-			return err
-		}
-		if reply["state"] != "live" {
-			break
-		}
-		first, ok := reply["first_message"].(map[string]any)
-		if !ok {
-			return refuse("%s: no first-message acknowledgement", terminal)
-		}
-		if first["sent"] == true {
-			if !agentForeground(reply, argv) {
-				return refuse("%s: first message went in but the agent is no longer running", terminal)
-			}
-			return nil
-		}
-		if reason, _ := first["reason"].(string); reason != "" {
-			return refuse("%s: first message was not delivered: %s", terminal, reason)
-		}
-		time.Sleep(time.Second)
-	}
-	return refuse("%s: successor did not receive its first message", terminal)
+func awaitStagePrompt(terminal, id string, argv []string) error {
+	return awaitMessage(terminal, id, argv, 30)
 }
 
 func stopStage(id, stage, launch string) error {

@@ -596,6 +596,51 @@ func askTime() string {
 
 // Require a positively identified foreground agent rather than treating any
 // live terminal (including editors and nested shells) as a message target.
+func awaitMessage(terminal, id string, argv []string, attempts int) error {
+	var first map[string]any
+	var reason string
+	for check := range attempts {
+		reply, err := hcJSON("get", terminal)
+		if err != nil {
+			return err
+		}
+		if reply["state"] != "live" {
+			return refuse("%s: the agent exited right after launch", id)
+		}
+		ack, ok := reply["first_message"].(map[string]any)
+		if !ok {
+			return refuse("%s: no first-message acknowledgement from %s", id, terminal)
+		}
+		first = ack
+		if sent, _ := first["sent"].(bool); sent {
+			if !agentForeground(reply, argv) {
+				return refuse("%s: the first message went in but the agent is no longer running", id)
+			}
+			return nil
+		}
+		if r, _ := ack["reason"].(string); r != "" {
+			reason = r
+		}
+		if check == attempts-1 || foreground(reply) == "" {
+			break
+		}
+		if _, err := hc("read", terminal); err != nil {
+			return err
+		}
+		if _, err := hcJSON("wait", terminal, "--timeout", "1"); err != nil {
+			return err
+		}
+	}
+	if first == nil {
+		return refuse("%s: no first-message acknowledgement from %s", id, terminal)
+	}
+	why := ""
+	if reason != "" {
+		why = " (" + reason + ")"
+	}
+	return refuse("%s: the agent's first message was not sent%s", id, why)
+}
+
 func agentForeground(reply map[string]any, argv []string) bool {
 	front, _ := reply["foreground"].(map[string]any)
 	program, _ := front["name"].(string)
