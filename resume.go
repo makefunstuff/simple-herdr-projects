@@ -241,6 +241,11 @@ func agentTabs() (tabs []agentTab, failed bool, err error) {
 			failed = true
 			continue
 		}
+		if err := launchConfirmed(t); err != nil {
+			fmt.Printf("%s: could not: %v\n", t.id, err)
+			failed = true
+			continue
+		}
 		argv, err := taskArgv(t, cfg)
 		if err != nil {
 			fmt.Printf("%s: could not: %v\n", t.id, err)
@@ -407,6 +412,9 @@ func resume(tab agentTab, session string) error {
 		owner, err := currentTerminal(tab.taskID)
 		if err != nil || owner != tab.terminal {
 			return refuse("typed the resume of %s, but task %s changed owner while resuming; %s was not told to rerun", session, tab.taskID, tab.terminal)
+		}
+		if err := launchConfirmed(current); err != nil {
+			return err
 		}
 		message = resumeMessage(current)
 		if err := verifyResumedForeground(tab, session); err != nil {

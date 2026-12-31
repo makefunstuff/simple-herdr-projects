@@ -215,12 +215,23 @@ func awaitReport(terminal, report string, argv []string, prompt string) error {
 // message was confirmed delivered.
 func reviewerExitedAfterDelivery(terminal string) bool {
 	reply, err := hcJSON("get", terminal)
-	if err != nil || reply["state"] == "live" {
+	if err != nil {
 		return false
 	}
 	ack, _ := reply["first_message"].(map[string]any)
-	sent, _ := ack["sent"].(bool)
-	return sent
+	if sent, _ := ack["sent"].(bool); !sent {
+		return false
+	}
+	if reply["state"] != "live" {
+		return true
+	}
+	// The reviewer may have exited back to its original shell tab.
+	if foreground(reply) == "" {
+		return true
+	}
+	front, _ := reply["foreground"].(map[string]any)
+	program, _ := front["name"].(string)
+	return program != "" && shellProgram(program)
 }
 
 // reviewerWait waits once on a reviewer, refusing one that has ended.

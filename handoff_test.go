@@ -1710,3 +1710,159 @@ func TestResumeRejectsConflictingForeground(t *testing.T) {
 		}
 	}
 }
+
+func TestBranchCollisionFailureLeavesQueuedThroughTick(t *testing.T) {
+	f := newFixture(t)
+	f.makeSpace("work")
+	id := f.addTask("Branch collision", "--status", "queued")
+	title := "Branch collision"
+	branch := "task/1-" + slug(title)
+	f.gitAt(f.repo, "branch", branch)
+	got := f.shp("", "tick")
+	if got.code != 1 || !strings.Contains(got.stderr, "already exists") {
+		t.Fatalf("tick branch collision: %+v", got)
+	}
+	if status := f.header(id)["status"]; status != "queued" {
+		t.Fatalf("failed launch before publishing left status %v", status)
+	}
+}
+
+func TestPendingLaunchBlocksSayAndResume(t *testing.T) {
+	f := newFixture(t)
+	f.writeConfig(claudeConfig)
+	f.makeSpace("work")
+	id := f.addTask("Pending orphan")
+	f.setStatus(id, "working")
+	f.fact("ls.json", map[string]any{"terminals": []any{
+		shell("t6", map[string]any{"herdr.role": "worker", "herdr.task": id}),
+	}})
+	path := f.taskPath(id)
+	data, _ := os.ReadFile(path)
+	text := strings.Replace(string(data), "status: working", "status: working\npending_launch: abcdef", 1)
+	os.WriteFile(path, []byte(text), 0o644)
+	worktree := f.worktree(id)
+	os.MkdirAll(worktree, 0o755)
+	f.transcript(worktree, "s-worker", "You are the worker for task "+id+" in space work.", time.Hour)
+	f.fact("get.json", map[string]any{"state": "live", "pid": 1, "foreground": map[string]any{"pid": 2, "name": "claude"},
+		"status": map[string]any{"app": "claude-code"}})
+	if got := f.shp("", "resume"); got.code != 1 || !strings.Contains(got.stdout, "not confirmed") {
+		t.Fatalf("resume pending: %+v", got)
+	}
+	if len(f.sent("t6")) != 0 {
+		t.Fatal("resume typed into a pending launch")
+	}
+	f.ok("ask", id, "Which check?")
+	wantIn(t, f.refused("say", id, "Use tests"), "not confirmed")
+	if f.header(id)["status"] != "needs" {
+		t.Fatal("pending launch ask closed")
+	}
+}
+
+func TestImplicitCustomWorkerNeedsReviewVerdict(t *testing.T) {
+	f := newFixture(t)
+	f.makeSpace("work")
+	f.writeStore("roles/worker.md", "Custom worker.\n")
+	id := f.addTask("Implicit custom")
+	f.ok("start", id)
+	if got := f.header(id); got["role"] != "worker" {
+		t.Fatalf("custom implicit worker role not recorded: %v", got)
+	}
+	if err := os.WriteFile(filepath.Join(f.state, "review.md"), []byte("---\nblocker: 0\nmajor: 0\nminor: 0\n---\nClean.\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	wantIn(t, f.refused("reviewed", id, "--report", filepath.Join(f.state, "review.md")), "manual report")
+	f.ok("status", id, "--step", "PAUSED: hold")
+	wantIn(t, f.refused("review", id), "paused")
+}
+
+func TestStageChangeRefusesUnconfirmedLaunch(t *testing.T) {
+	f := newFixture(t)
+	f.makeSpace("work")
+	f.writeStore("workflows/one.md", "---\nsteps: [\"planner\", \"worker\"]\nmode: single\n---\n")
+	f.writeStore("roles/planner.md", "Plan it.\n")
+	id := f.addTask("Stage pending", "--workflow", "one")
+	f.fact("label_fails", true)
+	f.fact("ls.json", map[string]any{"terminals": []any{map[string]any{"address": "t9", "state": "live"}}})
+	f.refused("start", id)
+	f.setStatus(id, "working")
+	wantIn(t, f.refused("status", id, "--stage", "worker"), "not confirmed")
+	wantField(t, f.header(id), "stage", "planner")
+}
+
+func TestLegacySuffixRejectsAnotherTaskPrompt(t *testing.T) {
+	f := newFixture(t)
+	f.makeSpace("work")
+	f.writeConfig("---\nworker: [\"pi\"]\n---\n")
+	id := f.addTask("Legacy other")
+	f.setStatus(id, "working")
+	f.worker(id)
+	f.ok("ask", id, "Which check?")
+	f.fact("get.json", map[string]any{"state": "live", "pid": 1,
+		"foreground": map[string]any{"pid": 2, "name": "pi", "argv": []any{"pi", "You are the worker for task OTHER-2 in space work."}}})
+	wantIn(t, f.refused("say", id, "Use tests"), "no confirmed agent")
+	if f.header(id)["status"] != "needs" || len(f.sent("t9")) != 0 {
+		t.Fatal("answer went to another task's session or closed the ask")
+	}
+}
+
+func TestWorkspaceFailureWithTerminalKilledKeepsWorkspaceMarker(t *testing.T) {
+	f := newFixture(t)
+	f.makeSpace("work")
+	id := f.addTask("Workspace marker", "--status", "queued")
+	f.fact("error_with_terminal", true)
+	f.fact("spaces.json", map[string]any{"spaces": []any{map[string]any{"id": "sp-test", "folder": f.repo}}})
+	f.fact("ls.json", map[string]any{"terminals": []any{map[string]any{"address": "t9", "state": "live"}}})
+	got := f.refused("start", id)
+	if !strings.Contains(got, "still open") {
+		t.Fatalf("workspace failure lost: %s", got)
+	}
+	header := f.header(id)
+	if header["status"] != "working" || header["orphan_workspace"] != "sp-test" || header["pending_launch"] == nil {
+		t.Fatalf("open workspace not retained: %v", header)
+	}
+}
+
+func TestValidLauncherOptionsAndIndependentConfig(t *testing.T) {
+	f := newFixture(t)
+	f.makeSpace("work")
+	f.writeConfig("---\ncoordinator: [\"env\", \"--unset=DEBUG\", \"pi\"]\nworker: [\"node\", \"--no-warnings\", \"agent.js\"]\n---\n")
+	f.writeStore("roles/worker.md", "---\nagent: [\"node\", \"--no-warnings\", \"agent.js\"]\n---\nBuild.\n")
+	id := f.addTask("Valid options")
+	f.ok("start", id)
+	f.worker(id)
+	f.ok("ask", id, "Which check?")
+	f.fact("get.json", map[string]any{"state": "live", "pid": 1,
+		"foreground": map[string]any{"pid": 2, "name": "node", "argv": []any{"node", "--no-warnings", "agent.js"}}})
+	f.ok("say", id, "Use tests")
+}
+
+func TestReviewerShellAfterReportStillRecords(t *testing.T) {
+	f := newFixture(t)
+	f.makeSpace("work")
+	id := f.addTask("Fast shell reviewer")
+	f.ok("start", id)
+	worktree := f.worktree(id)
+	os.WriteFile(filepath.Join(worktree, "x.txt"), []byte("x\n"), 0o644)
+	f.gitAt(worktree, "add", ".")
+	f.gitAt(worktree, "-c", "user.name=Test", "-c", "user.email=[EMAIL]", "commit", "-qm", "x")
+	os.WriteFile(filepath.Join(f.state, "review.md"), []byte("---\nblocker: 0\nmajor: 0\nminor: 0\n---\nClean.\n"), 0o644)
+	f.fact("reviewer_exited", true)
+	f.ok("review", id)
+	wantField(t, f.header(id), "review", float64(1))
+}
+
+func TestEmptyFrontmatterKeepsGuide(t *testing.T) {
+	f := newFixture(t)
+	f.makeSpace("work")
+	guide := filepath.Join(f.home, ".config", "herdr-core", "templates", "solo.md")
+	os.MkdirAll(filepath.Dir(guide), 0o755)
+	os.WriteFile(guide, []byte("---\n---\nEmpty frontmatter guide.\n"), 0o644)
+	f.writeStore("workflows/one.md", "---\nsteps: [\"solo\"]\nmode: single\n---\n")
+	id := f.addTask("Empty FM", "--workflow", "one")
+	f.ok("start", id)
+	_, prompts := f.agentLaunches(id)
+	wantIn(t, prompts[0], "Empty frontmatter guide.")
+	if strings.Contains(prompts[0], "---") {
+		t.Errorf("frontmatter leaked into prompt: %s", prompts[0])
+	}
+}

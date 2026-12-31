@@ -385,7 +385,7 @@ func taskArgv(t task, cfg header) ([]string, error) {
 			return nil, err
 		}
 		if ok {
-			return argv, checkArgv(t.id, argv)
+			return argv, nil
 		}
 	}
 	// Tasks launched before argv snapshots keep the agent they were launched
@@ -434,7 +434,7 @@ func workerStage(t task, wf workflow) (string, error) {
 type workerLaunch struct {
 	role, prompt, launchID string
 	argv, labels           []string
-	separate               bool
+	separate, custom       bool
 }
 
 func prepareLaunch(t task) (workerLaunch, error) {
@@ -453,6 +453,7 @@ func prepareLaunch(t task) (workerLaunch, error) {
 		if err != nil {
 			return p, err
 		}
+		p.custom = selected.custom
 		p.prompt = workerContract(t, p.launchID) + "\n" + ownInstructions(selected, t, p.launchID)
 	} else {
 		wf, err := workflowForTask(t)
@@ -539,7 +540,7 @@ func launch(spaceHead header, t task, plan workerLaunch) (string, string, error)
 		if saved := cur.head.text("stage"); saved != "" && !plan.separate {
 			stage = saved // one session does every step, and reports which
 		}
-		if cur.head.text("workflow") != "" || cur.head.text("role") != "" {
+		if cur.head.text("workflow") != "" || cur.head.text("role") != "" || plan.custom {
 			cur.head.set("role", stage)
 			cur.head.set("stage", stage)
 		}
@@ -674,6 +675,19 @@ func noUncertain(t task) error {
 
 // markOrphan names a terminal a failed launch could not stop, so no retry
 // starts another writer while it may still be live.
+func markOrphans(id, terminal, workspace string, workspaceOpen bool) error {
+	_, err := update(id, func(cur *task) error {
+		if terminal != "" {
+			cur.head.set("orphan", terminal)
+		}
+		if workspaceOpen && workspace != "" {
+			cur.head.set("orphan_workspace", workspace)
+		}
+		return nil
+	})
+	return err
+}
+
 func markOrphan(id, terminal string) error {
 	_, err := update(id, func(cur *task) error {
 		cur.head.set("orphan", terminal)
@@ -695,8 +709,8 @@ func noOrphan(t task) error {
 
 // launchConfirmed refuses work on a task whose launch was never confirmed.
 func launchConfirmed(t task) error {
-	if t.head.text("pending_launch") != "" || t.head.text("uncertain") != "" || t.head.text("orphan") != "" {
-		return refuse("%s: its launch is not confirmed; check Herdr for its workspace or tab, close it, then clear pending_launch, uncertain and orphan in %s and restart", t.id, tilde(t.path))
+	if t.head.text("pending_launch") != "" || t.head.text("uncertain") != "" || t.head.text("orphan") != "" || t.head.text("orphan_workspace") != "" {
+		return refuse("%s: its launch is not confirmed; check Herdr for its workspace or tab, close it, then clear pending_launch, uncertain, orphan and orphan_workspace in %s and restart", t.id, tilde(t.path))
 	}
 	return nil
 }
@@ -753,31 +767,31 @@ func confirmStopped(terminal string) error {
 // the space may already be gone.
 func release(before task, previous, workspace, terminal, launchID string) error {
 	var err error
+	var closeErr, termErr error
 	if workspace != "" {
-		_, err = herdrApp("space.close", map[string]any{"id": workspace, "confirmed": true})
-		if err == nil {
+		_, closeErr = herdrApp("space.close", map[string]any{"id": workspace, "confirmed": true})
+		if closeErr == nil {
 			if open, lsErr := spaceOpen(workspace); lsErr != nil {
-				err = lsErr
+				closeErr = lsErr
 			} else if open {
-				err = refuse("workspace %s is still open", workspace)
+				closeErr = refuse("workspace %s is still open", workspace)
 			}
 		}
 	}
 	// Checked by address: a failed launch may never have gained its labels.
 	if terminal != "" {
-		if workspace != "" && err == nil {
+		if closeErr == nil && workspace != "" {
 			if cErr := confirmStopped(terminal); cErr != nil {
-				err = stopTerminal(terminal)
+				termErr = stopTerminal(terminal)
 			}
 		} else {
-			err = stopTerminal(terminal)
+			termErr = stopTerminal(terminal)
 		}
 	}
-	if err != nil {
-		if terminal != "" {
-			if orphanErr := markOrphan(before.id, terminal); orphanErr != nil {
-				return errors.Join(err, orphanErr)
-			}
+	if closeErr != nil || termErr != nil {
+		err := errors.Join(closeErr, termErr)
+		if orphanErr := markOrphans(before.id, terminal, workspace, closeErr != nil); orphanErr != nil {
+			err = errors.Join(err, orphanErr)
 		}
 		return err
 	}
@@ -791,9 +805,17 @@ func release(before task, previous, workspace, terminal, launchID string) error 
 		return err
 	}
 	if t.head.text("launch_id") != launchID {
+		if t.head.text("status") == "working" && t.head.text("pending_launch") == "" &&
+			t.head.text("launch_id") == before.head.text("launch_id") {
+			t.head.set("status", previous)
+			if err := writeText(t.path, render(t.head, t.body)); err != nil {
+				return err
+			}
+			removeLaunchArgv(before.id, launchID)
+		}
 		return nil
 	}
-	for _, key := range []string{"workspace", "role", "stage", "launch_id", "orphan", "pending_launch", "prompt_sha", "resumed_session"} {
+	for _, key := range []string{"workspace", "role", "stage", "launch_id", "orphan", "orphan_workspace", "pending_launch", "prompt_sha", "resumed_session"} {
 		if before.head.has(key) {
 			t.head.set(key, before.head.val(key))
 			continue

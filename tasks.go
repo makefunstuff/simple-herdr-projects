@@ -520,6 +520,9 @@ func reportCmd(raw []string) error {
 // reportStage records the step a single-worker workflow is on. A separate
 // workflow changes stage only by a handoff.
 func reportStage(t *task, stage string) error {
+	if err := launchConfirmed(*t); err != nil {
+		return err
+	}
 	if t.head.text("workflow") == "" {
 		return refuse("%s has no workflow, so no stage to report", t.id)
 	}
@@ -715,6 +718,9 @@ func unwrapEnv(argv []string) ([]string, error) {
 				continue
 			case arg == "-S" || arg == "--split-string" || strings.HasPrefix(arg, "-S") || strings.HasPrefix(arg, "--split-string="):
 				return nil, refuse("env %s is not supported; pass the agent directly", arg)
+			case strings.HasPrefix(arg, "--unset=") || strings.HasPrefix(arg, "--chdir=") || (strings.HasPrefix(arg, "-u") && len(arg) > 2) || (strings.HasPrefix(arg, "-C") && len(arg) > 2):
+				rest = rest[1:]
+				continue
 			case arg == "-u" || arg == "--unset" || arg == "-C" || arg == "--chdir":
 				if len(rest) < 2 {
 					return nil, refuse("env option %s needs a value", arg)
@@ -768,8 +774,15 @@ func scriptEntry(exe string, eff []string) error {
 	if eff[1] == "-m" && strings.HasPrefix(exe, "python") && len(eff) >= 3 && !strings.HasPrefix(eff[2], "-") {
 		return nil
 	}
-	if strings.HasPrefix(eff[1], "-") {
-		return refuse("interpreter option %q is not supported; pass the script or module directly", eff[1])
+	at := 1
+	for at < len(eff) && strings.HasPrefix(eff[at], "-") {
+		if strings.HasPrefix(exe, "python") && (eff[at] == "-W" || eff[at] == "-X") {
+			return refuse("interpreter option %q is not supported; pass the script or module directly", eff[at])
+		}
+		at++
+	}
+	if at >= len(eff) {
+		return refuse("agent %s needs a script or module to run", exe)
 	}
 	return nil
 }
@@ -820,7 +833,7 @@ func agentForegroundFor(reply map[string]any, argv []string, promptHash, resumed
 		return true
 	case len(rest) == 1 && legacyOpening != "" && strings.HasPrefix(rest[0], legacyOpening):
 		return true
-	case legacyOpening != "" && !slices.Contains(rest, "--resume"):
+	case legacyOpening != "" && !slices.Contains(rest, "--resume") && !looksLikePrompt(rest):
 		return true
 	case len(rest) == 2 && rest[0] == "--resume" && rest[1] != "":
 		if resumedSession != "" {
@@ -835,6 +848,15 @@ func agentForegroundFor(reply map[string]any, argv []string, promptHash, resumed
 	default:
 		return false
 	}
+}
+
+func looksLikePrompt(args []string) bool {
+	for _, arg := range args {
+		if strings.HasPrefix(arg, "You are the ") || strings.HasPrefix(arg, "You are a ") {
+			return true
+		}
+	}
+	return false
 }
 
 func scriptRuntime(name string) bool {
@@ -887,6 +909,9 @@ func sayCmd(raw []string) error {
 	}
 	if status := t.head.text("status"); status != "working" && status != "needs" {
 		return refuse("%s is %s; a message goes to a working or waiting worker", id, status)
+	}
+	if err := launchConfirmed(t); err != nil {
+		return err
 	}
 	terminal, err := currentTerminal(id)
 	if err != nil {

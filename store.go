@@ -387,7 +387,7 @@ func config() (header, error) {
 		cfg.set(f.key, f.value)
 	}
 	for _, role := range []string{"coordinator", "worker", "reviewer"} {
-		if words, ok := asStrings(cfg.val(role)); !ok || checkArgv(role, words) != nil {
+		if !validArgvShape(cfg.val(role)) {
 			return cfg, refuse("%s: %s is an argv list", tilde(path), role)
 		}
 	}
@@ -510,6 +510,7 @@ var taskRules = []rule{
 	{"previous_stage", isStringOrNil, "a role name"},
 	{"previous_launch", isLaunchIDOrNil, "a hex launch id"},
 	{"orphan", isStringOrNil, "a terminal"},
+	{"orphan_workspace", isStringOrNil, "a workspace"},
 	{"uncertain", isStringOrNil, "a message"},
 	{"pending_launch", isStringOrNil, "an id"},
 	{"prompt_sha", isStringOrNil, "a hash"},

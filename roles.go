@@ -52,9 +52,10 @@ func embeddedGuide(name string) string {
 // role is a resolved role: its prompt body (frontmatter stripped) and the
 // agent argv its file asked for, or nil.
 type roleDef struct {
-	name  string
-	body  string
-	agent []string
+	name   string
+	body   string
+	agent  []string
+	custom bool
 }
 
 // loadRole resolves a role by name. explicit means the person named it, so a
@@ -102,12 +103,12 @@ func loadRole(name string, explicit bool) (roleDef, error) {
 			if err := checkArgv(name, agent); err != nil {
 				return roleDef{}, err
 			}
-			return roleDef{name: name, body: body, agent: agent}, nil
+			return roleDef{name: name, body: body, agent: agent, custom: true}, nil
 		} else if !strings.HasPrefix(strings.TrimSpace(text), "---") {
 			if strings.TrimSpace(text) == "" {
 				return roleDef{}, refuse("%s: role %s has no prompt", tilde(path), name)
 			}
-			return roleDef{name: name, body: text}, nil
+			return roleDef{name: name, body: text, custom: true}, nil
 		}
 		return roleDef{}, perr
 	}
@@ -125,7 +126,7 @@ func loadRole(name string, explicit bool) (roleDef, error) {
 		text = strings.ReplaceAll(text, "\r\n", "\n")
 		body := stripFrontmatter(text)
 		if strings.TrimSpace(body) != "" && !(body == text && strings.HasPrefix(text, "---\n")) {
-			return roleDef{name: name, body: body}, nil
+			return roleDef{name: name, body: body, custom: true}, nil
 		}
 		if explicit {
 			return roleDef{}, refuse("%s: empty guide or malformed frontmatter", tilde(hcPath))
@@ -142,11 +143,27 @@ func loadRole(name string, explicit bool) (roleDef, error) {
 
 func stripFrontmatter(text string) string {
 	if rest, ok := strings.CutPrefix(text, "---\n"); ok {
+		if after, empty := strings.CutPrefix(rest, "---\n"); empty {
+			return after
+		}
 		if end := strings.Index(rest, "\n---\n"); end >= 0 {
 			return rest[end+len("\n---\n"):]
 		}
 	}
 	return text
+}
+
+func validArgvShape(value any) bool {
+	words, ok := asStrings(value)
+	if !ok || len(words) == 0 {
+		return false
+	}
+	for _, word := range words {
+		if strings.TrimSpace(word) == "" || strings.ContainsAny(word, "\n\r\x00") {
+			return false
+		}
+	}
+	return true
 }
 
 // checkArgv validates a role's agent: a non-empty list of non-empty words.

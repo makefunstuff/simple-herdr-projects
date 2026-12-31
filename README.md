@@ -62,7 +62,7 @@ Use a role on its own with `shp add "Title" --role planner`. A role file:
 
 ```
 ---
-agent: ["pi", "--model", "plan"]
+agent: ["pi", "--model", "<model>"]
 ---
 Read the brief and the repo rules. Write a scoped plan with proof steps.
 Put the plan in the output requested by the task instructions.
@@ -112,7 +112,7 @@ and run `shp start <id>` to restart its saved stage with its saved input. The
 argv shp resolves from a role or config is kept in a private file, not the
 task header, so `show` and `list` never print it. An explicit `--agent` argv is
 part of the task header and is visible: never put credentials in `--agent`. `shp say` sends an answer only to a confirmed
-running agent; if the terminal is a bare shell, run `shp resume` first. After
+running agent; if the terminal is a bare shell, run `shp resume` for a Claude agent; for another agent, close that tab, set the task to `todo`, clear `pending_launch`, `uncertain`, `orphan` and `orphan_workspace`, and run `shp start <id>`. After
 the first independent verdict, use `shp review` for fixes rather than handing
 off again. If the first final review hits the round limit, only the person may
 repeat the final handoff command with `--again`.
