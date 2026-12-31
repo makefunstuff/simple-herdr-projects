@@ -108,8 +108,9 @@ the same output. If delivery was interrupted, check `shp show <id>` and close
 any failed successor tab. If the recorded owner is still running, repeat the
 handoff from that tab. If the recorded owner is gone, set the task to `todo`
 and run `shp start <id>` to restart its saved stage with its saved input. The
-launched agent's argv is kept privately (not in the task header), so showing a
-task never prints credentials. `shp say` sends an answer only to a confirmed
+argv shp resolves from a role or config is kept in a private file, not the
+task header, so `show` and `list` never print it. An explicit `--agent` argv is
+part of the task header and is visible: never put credentials in `--agent`. `shp say` sends an answer only to a confirmed
 running agent; if the terminal is a bare shell, run `shp resume` first. After
 the first independent verdict, use `shp review` for fixes rather than handing
 off again. If the first final review hits the round limit, only the person may

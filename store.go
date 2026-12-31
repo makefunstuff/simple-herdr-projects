@@ -146,6 +146,31 @@ func lockTaskFile(id, kind string, wait bool) (func(), error) {
 	return func() { file.Close() }, nil
 }
 
+// Private argv snapshots name files which never enter a task header, so show
+// and list cannot print credentials from config or role agents.
+func writeArgvFile(path string, argv []string) error {
+	data, err := json.Marshal(argv)
+	if err != nil {
+		return err
+	}
+	return writeText(path, string(data)+"\n")
+}
+
+func readArgvFile(path string) ([]string, bool, error) {
+	data, err := os.ReadFile(path)
+	if errors.Is(err, fs.ErrNotExist) {
+		return nil, false, nil
+	}
+	if err != nil {
+		return nil, false, wrap(path, err)
+	}
+	var argv []string
+	if err := json.Unmarshal(data, &argv); err != nil {
+		return nil, false, wrap(path, err)
+	}
+	return argv, true, nil
+}
+
 // header is a Markdown file's head: key/value fields in file order.
 type header struct{ fields []field }
 

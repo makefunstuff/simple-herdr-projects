@@ -107,6 +107,8 @@ func TestSingleAndSeparateWorkflows(t *testing.T) {
 	if err := os.WriteFile(filepath.Join(f.state, "review.md"), []byte("---\nblocker: 0\nmajor: 0\nminor: 0\n---\nClean.\n"), 0o644); err != nil {
 		t.Fatal(err)
 	}
+	wantIn(t, f.refused("review", id), "report \"builder\"")
+	f.ok("status", id, "--stage", "builder")
 	f.ok("review", id)
 	f.ok("status", id, "--step", "STOPPED: keep this open")
 	for _, cmd := range []string{"review", "ready"} {

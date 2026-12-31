@@ -202,8 +202,7 @@ worker: ["claude", "--model", "opus"]
 		if got.code != 1 {
 			t.Fatalf("resume exited %d, not 1: %s", got.code, got.stderr)
 		}
-		wantIn(t, got.stdout, "space work's Assistant: could not: its argv")
-		wantIn(t, got.stdout, "has no --model")
+		wantIn(t, got.stdout, "space work's Assistant: could not: its agent has no --model")
 		wantIn(t, got.stdout, lost+": could not: it is working but has no live worker terminal")
 		wantIn(t, got.stdout, unknown+": could not: no Claude session in")
 		if sent := append(f.sent("t5"), f.sent("t6")...); len(sent) > 0 {
@@ -231,4 +230,27 @@ worker: ["claude", "--model", "opus"]
 			t.Errorf("resumed a second tab on one session: %q", sent)
 		}
 	})
+}
+
+func TestResumeDoesNotPrintArgvSecrets(t *testing.T) {
+	f := newFixture(t)
+	f.writeConfig("---\nworker: [\"env\", \"TOKEN=placeholder\", \"claude\", \"--model\", \"example\"]\n---\n")
+	f.makeSpace("work")
+	id := f.addTask("Secret argv")
+	f.setStatus(id, "working")
+	worktree := f.worktree(id)
+	if err := os.MkdirAll(worktree, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	f.transcript(worktree, "s-worker", "You are the worker for task "+id+" in space work.", time.Hour)
+	f.fact("ls.json", map[string]any{"terminals": []any{
+		shell("t6", map[string]any{"herdr.role": "worker", "herdr.task": id}),
+	}})
+	got := f.shp("", "resume")
+	if got.code != 1 || !strings.Contains(got.stdout, "its agent") {
+		t.Fatalf("resume: %+v", got)
+	}
+	if strings.Contains(got.stdout, "placeholder") || strings.Contains(got.stdout, "TOKEN") {
+		t.Errorf("resume printed the agent's arguments: %s", got.stdout)
+	}
 }

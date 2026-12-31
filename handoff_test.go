@@ -8,6 +8,7 @@ import (
 	"slices"
 	"strings"
 	"testing"
+	"time"
 )
 
 // agentLaunches are the agent tabs opened for a task, in order, by tab name.
@@ -131,12 +132,19 @@ func TestLaunchArgvStaysPrivate(t *testing.T) {
 			t.Errorf("shp %v prints the launch argv: %s", args, out)
 		}
 	}
-	info, err := os.Stat(filepath.Join(f.store, "."+id+".argv.json"))
+	override := f.addTask("Explicit override", "--agent", `["claude","--token=placeholder"]`)
+	wantIn(t, f.ok("show", override), "placeholder") // documented: --agent is public
+	path := filepath.Join(f.store, "."+id+".launch-"+fmt.Sprint(f.header(id)["launch_id"])+".argv.json")
+	info, err := os.Stat(path)
 	if err != nil {
 		t.Fatal(err)
 	}
 	if mode := info.Mode().Perm(); mode != 0o600 {
 		t.Errorf("the launch argv is readable by others: %v", mode)
+	}
+	f.ok("done", id)
+	if _, err := os.Stat(path); !os.IsNotExist(err) {
+		t.Errorf("done kept the launch argv: %v", err)
 	}
 }
 
@@ -165,9 +173,13 @@ func TestStageReporting(t *testing.T) {
 	id := f.addTask("One session", "--workflow", "one")
 	f.ok("start", id)
 	wantField(t, f.header(id), "stage", "planner")
-	wantIn(t, f.refused("status", id, "--stage", "reviewer"), "not a step")
+	wantIn(t, f.refused("status", id, "--stage", "reviewer"), "can report planner or worker")
+	wantIn(t, f.refused("review", id), "report \"worker\"")
 	f.ok("status", id, "--stage", "worker")
 	wantField(t, f.header(id), "stage", "worker")
+	wantIn(t, f.refused("status", id, "--stage", "planner"), "report worker")
+	draft := f.addTask("Not started", "--workflow", "one")
+	wantIn(t, f.refused("status", draft, "--stage", "worker"), "only active work")
 	names, prompts := f.agentLaunches(id)
 	if !slices.Equal(names, []string{"Chat"}) {
 		t.Errorf("agents launched: %v", names)
@@ -207,4 +219,141 @@ func TestOldWorkerGuideKeepsOnlyItsAdditions(t *testing.T) {
 	if text, err := os.ReadFile(guide); err != nil || string(text) != old {
 		t.Errorf("the person's guide was changed: %q, %v", text, err)
 	}
+}
+
+func TestMismatchedAgentIsNotSentAQuestion(t *testing.T) {
+	f := newFixture(t)
+	f.makeSpace("work")
+	task := f.addTask("Plain worker")
+	f.ok("start", task)
+	f.worker(task)
+	f.ok("ask", task, "Which check?")
+	f.fact("get.json", map[string]any{"state": "live", "pid": 1,
+		"foreground": map[string]any{"pid": 2, "name": "claude"},
+		"status":     map[string]any{"app": "claude-code"}})
+	wantIn(t, f.refused("say", task, "Use tests"), "no confirmed agent")
+	if f.header(task)["status"] != "needs" || len(f.sent("t9")) != 0 {
+		t.Fatal("answer went to a different agent or closed the ask")
+	}
+
+	f2, separate, handoff := startPlanned(t)
+	before := f2.header(separate)
+	f2.fact("get.json", map[string]any{"state": "live", "pid": 1,
+		"foreground":    map[string]any{"pid": 2, "name": "claude"},
+		"status":        map[string]any{"app": "claude-code"},
+		"first_message": map[string]any{"sent": true}})
+	wantIn(t, f2.refused(handoff...), "agent is no longer running")
+	for _, key := range []string{"stage", "role", "launch_id"} {
+		wantField(t, f2.header(separate), key, before[key])
+	}
+}
+
+func TestAcceptedTaskLeavesNoArgvSnapshot(t *testing.T) {
+	f := newFixture(t)
+	f.makeSpace("work")
+	f.writeConfig("---\nworker: [\"env\", \"TOKEN=placeholder\", \"pi\"]\n---\n")
+	id := f.addTask("Accepted")
+	f.ok("start", id)
+	launch := fmt.Sprint(f.header(id)["launch_id"])
+	path := filepath.Join(f.store, "."+id+".launch-"+launch+".argv.json")
+	worktree := f.worktree(id)
+	if err := os.WriteFile(filepath.Join(worktree, "change.txt"), []byte("done\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	f.gitAt(worktree, "add", ".")
+	f.gitAt(worktree, "-c", "user.name=Test", "-c", "user.email=[EMAIL]", "commit", "-qm", "work")
+	if err := os.WriteFile(filepath.Join(f.state, "review.md"), []byte("---\nblocker: 0\nmajor: 0\nminor: 0\n---\nClean.\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	f.ok("review", id)
+	f.ok("ready", id, "--summary", "Accepted work")
+	f.ok("accept", id, "--yes")
+	if _, err := os.Stat(path); !os.IsNotExist(err) {
+		t.Errorf("accept left the launch argv behind: %v", err)
+	}
+}
+
+func TestLegacyShippedGuidesAreNotRepeated(t *testing.T) {
+	oldCoordinator := "You are the Assistant for the space {{space}}, working in {{folder}}.\n" +
+		"Read the space file {{file}}: its body is the space's brief.\n\n" +
+		"How the work runs:\n" +
+		"- Turn what the person asks for into tasks with: shp add \"<title>\" --space {{space}} --brief <file>\n" +
+		"- Only the person accepts a task. Never accept, mark done, merge or remove a worktree on your own.\n" +
+		"- Never write or edit code yourself; read files, git and tests to plan and check the work.\n" +
+		"Keep the changelog current.\n"
+	oldReviewer := "You review one task's work before it can merge. Read only: never edit files, commit or push.\n" +
+		"- Read the task, then the diff of its branch against its base, and run the project's checks.\n" +
+		"- Report each finding with a level: blocker (wrong, breaks something, or unsafe), major (should be fixed before merging), minor (a nit or a later improvement).\n" +
+		"- Be concrete: file, line, what is wrong and what to do instead. No praise, no summaries of the diff.\n" +
+		"Check the API docs too.\n"
+	f := newFixture(t)
+	f.makeSpace("work")
+	templates := filepath.Join(f.home, ".config", "herdr-core", "templates")
+	if err := writeText(filepath.Join(templates, "assistant.md"), oldCoordinator); err != nil {
+		t.Fatal(err)
+	}
+	if err := writeText(filepath.Join(templates, "reviewer.md"), oldReviewer); err != nil {
+		t.Fatal(err)
+	}
+	f.ok("space", "start", "work")
+	var assistant string
+	for _, call := range f.calls("app.log") {
+		if len(call) == 3 && call[1] == "tab.new" && strings.Contains(call[2], `"name":"Assistant"`) {
+			var payload struct{ Task string }
+			_ = json.Unmarshal([]byte(call[2]), &payload)
+			assistant = payload.Task
+		}
+	}
+	if n := strings.Count(assistant, "You are the Assistant for the space work"); n != 1 {
+		t.Errorf("the Assistant opening appears %d times: %s", n, assistant)
+	}
+	if n := strings.Count(assistant, "Read the space file"); n != 1 {
+		t.Errorf("the space file instruction appears %d times: %s", n, assistant)
+	}
+	if strings.Contains(assistant, "Never accept, mark done, merge or remove a worktree on your own.") {
+		t.Errorf("legacy acceptance rule kept: %s", assistant)
+	}
+	wantIn(t, assistant, "Keep the changelog current.")
+
+	reviewer := f.addTask("Reviewed")
+	f.ok("start", reviewer)
+	worktree := f.worktree(reviewer)
+	if err := os.WriteFile(filepath.Join(worktree, "x.txt"), []byte("x\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	f.gitAt(worktree, "add", ".")
+	f.gitAt(worktree, "-c", "user.name=Test", "-c", "user.email=[EMAIL]", "commit", "-qm", "x")
+	if err := os.WriteFile(filepath.Join(f.state, "review.md"), []byte("---\nblocker: 0\nmajor: 0\nminor: 0\n---\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	f.ok("review", reviewer)
+	_, prompts := f.agentLaunches(reviewer)
+	review := prompts[len(prompts)-1]
+	if strings.Contains(review, "You review one task's work before it can merge") {
+		t.Errorf("legacy reviewer ban kept: %s", review)
+	}
+	wantIn(t, review, "Read only: never edit files except the requested report")
+	wantIn(t, review, "Check the API docs too.")
+}
+
+func TestResumeUsesSavedAssistantArgv(t *testing.T) {
+	f := newFixture(t)
+	f.writeConfig(claudeConfig)
+	f.makeSpace("work")
+	f.writeStore("roles/assistant.md", "---\nagent: [\"claude\", \"--model\", \"role-model\"]\n---\nAssistant helper.\n")
+	f.ok("space", "start", "work")
+	spaceHead, _, err := parseFile(filepath.Join(f.store, "spaces", "work.md"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	workspace := spaceHead.text("herdr_space")
+	if err := os.Remove(filepath.Join(f.store, "roles", "assistant.md")); err != nil {
+		t.Fatal(err)
+	}
+	f.transcript(f.repo, "s-assistant", "You are the Assistant for the space work.", time.Hour)
+	f.fact("ls.json", map[string]any{"terminals": []any{
+		shell("t20", map[string]any{"herdr.role": "coordinator", "herdr.space": workspace}),
+	}})
+	wantIn(t, f.ok("resume"), "resumed session s-assistant in t20")
+	wantIn(t, f.sent("t20")[0], "claude --model role-model --resume s-assistant")
 }

@@ -117,7 +117,7 @@ func runReview(id string, again, finalHandoff bool, reviewer roleDef) error {
 	if err != nil {
 		return err
 	}
-	prompt := reviewPrompt(t, spaceHead, head, report, reviewer.body, finalHandoff)
+	prompt := reviewPrompt(t, spaceHead, head, report, reviewerInstructions(t, reviewer.body), finalHandoff)
 	reviewerArgv := roleAgent("reviewer", reviewer, nil, cfg)
 	payload := map[string]any{"name": "Review", "folder": worktree, "argv": reviewerArgv, "task": prompt}
 	if workspace := t.head.text("workspace"); workspace != "" {
@@ -154,6 +154,18 @@ func runReview(id string, again, finalHandoff bool, reviewer roleDef) error {
 	}
 	_ = os.Remove(report)
 	return nil
+}
+
+// The previous shipped reviewer guide is still a local override in some
+// homes; its boilerplate conflicts with the fixed rules above it.
+func reviewerInstructions(t task, body string) string {
+	old := map[string]bool{
+		"You review one task's work before it can merge. Read only: never edit files, commit or push.":                                                                    true,
+		"- Read the task, then the diff of its branch against its base, and run the project's checks.":                                                                    true,
+		"- Report each finding with a level: blocker (wrong, breaks something, or unsafe), major (should be fixed before merging), minor (a nit or a later improvement).": true,
+		"- Be concrete: file, line, what is wrong and what to do instead. No praise, no summaries of the diff.":                                                           true,
+	}
+	return dropLines(body, func(line string) bool { return old[line] })
 }
 
 // reviewRole treats a reviewer named in a workflow as an explicit selection.
@@ -217,10 +229,14 @@ func workflowGate(t task) error {
 	if err := notWaiting(t); err != nil {
 		return err
 	}
-	if wf.mode != "separate" {
+	last := lastWorkingStep(wf)
+	if wf.mode == "single" {
+		if t.head.text("stage") != last {
+			return refuse("%s is at step %q of workflow %s; report %q with shp status %s --stage %s before review", t.id, t.head.text("stage"), wf.name, last, t.id, last)
+		}
 		return nil
 	}
-	if t.head.text("stage") == lastWorkingStep(wf) && t.head.text("reviewed") == "1" {
+	if t.head.text("stage") == last && t.head.text("reviewed") == "1" {
 		return nil
 	}
 	return refuse("%s is at stage %q of workflow %s; finish the steps with shp handoff before review", t.id, t.head.text("stage"), wf.name)

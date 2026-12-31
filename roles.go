@@ -258,6 +258,18 @@ func workerContract(t task) string {
 		t.id, t.id, t.id, t.id)
 }
 
+// dropLines removes boilerplate lines from a guide; blank runs are kept short.
+func dropLines(body string, drop func(string) bool) string {
+	var kept []string
+	for _, line := range strings.Split(body, "\n") {
+		if drop(strings.TrimSpace(line)) {
+			continue
+		}
+		kept = append(kept, line)
+	}
+	return strings.TrimSpace(strings.Join(kept, "\n"))
+}
+
 // ownInstructions is a role's body without the lifecycle lines shp gives
 // itself. An override copied from an earlier shipped guide still has them, and
 // they would contradict a separate workflow's handoff.
@@ -498,18 +510,27 @@ func launchNext(t task, wf workflow, r roleDef, argv []string, previous string) 
 	if err != nil {
 		return err
 	}
+	if err := writeArgvFile(launchArgvPath(id, launchID), argv); err != nil {
+		return err
+	}
 	prompt := stepPrompt(t, r, previous, step == lastWorkingStep(wf), launchID, previousStage)
 	prevLaunchID := t.head.text("launch_id")
 	terminal, err := openStepTab(t, step, argv, workspace, prompt)
 	if err != nil {
+		removeLaunchArgv(id, launchID)
 		return err
 	}
 	// Until it takes over, the task names the new terminal, so no retry
 	// starts a second successor beside one that would not stop.
 	if err := setSuccessor(id, terminal); err != nil {
-		return errors.Join(err, stopTerminal(terminal))
+		removeLaunchArgv(id, launchID)
+		if stopErr := stopTerminal(terminal); stopErr != nil {
+			return errors.Join(err, stopErr)
+		}
+		return err
 	}
 	fail := func(err error) error {
+		removeLaunchArgv(id, launchID)
 		if stopErr := stopTerminal(terminal); stopErr != nil {
 			return errors.Join(err, stopErr)
 		}
@@ -533,10 +554,11 @@ func launchNext(t task, wf workflow, r roleDef, argv []string, previous string) 
 		cur.head.set("previous_launch", prevLaunchID)
 		cur.head.set("handoff_in", fmt.Sprintf("%s.handoff-%s.md", t.id, previousStage))
 		cur.head.set("step", "workflow "+wf.name+": "+step)
-		return saveLaunchArgv(id, argv)
+		return nil
 	}); err != nil {
 		return fail(err)
 	}
+	removeLaunchArgv(id, prevLaunchID)
 	return nil
 }
 

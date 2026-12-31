@@ -146,13 +146,21 @@ func agentTabs() (tabs []agentTab, failed bool, err error) {
 		if len(alive) == 0 {
 			continue
 		}
-		r, err := loadRole("assistant", false)
+		argv, ok, err := readArgvFile(assistantArgvPath(s.name))
 		if err != nil {
 			fmt.Printf("space %s's Assistant: could not: %v\n", s.name, err)
 			failed = true
 			continue
 		}
-		argv := roleAgent("assistant", r, s.head.words("coordinator"), cfg)
+		if !ok {
+			r, err := loadRole("assistant", false)
+			if err != nil {
+				fmt.Printf("space %s's Assistant: could not: %v\n", s.name, err)
+				failed = true
+				continue
+			}
+			argv = roleAgent("assistant", r, s.head.words("coordinator"), cfg)
+		}
 		for _, terminal := range alive {
 			tabs = append(tabs, agentTab{
 				who:      "space " + s.name + "'s Assistant",
@@ -316,10 +324,10 @@ func messageText(content json.RawMessage) string {
 // Claude to come up and tells it what happened.
 func resume(tab agentTab, session string) error {
 	if len(tab.argv) == 0 || filepath.Base(tab.argv[0]) != "claude" {
-		return refuse("its argv %q is not claude, which alone resumes a session", tab.argv)
+		return refuse("its agent is not claude, which alone resumes a session")
 	}
 	if !slices.ContainsFunc(tab.argv, func(arg string) bool { return arg == "--model" || strings.HasPrefix(arg, "--model=") }) {
-		return refuse("its argv %q has no --model", tab.argv) // it would run on the default model
+		return refuse("its agent has no --model") // it would run on the default model
 	}
 	// A half-typed line would prefix the command, so clear it first.
 	if _, err := hc("keys", tab.terminal, "ctrl+e", "ctrl+u"); err != nil {

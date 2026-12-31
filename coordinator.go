@@ -3,6 +3,7 @@ package main
 import (
 	"fmt"
 	"os"
+	"path/filepath"
 	"slices"
 )
 
@@ -42,13 +43,28 @@ func spaceStartCmd(raw []string) error {
 	return nil
 }
 
-// coordinatorPrompt is the first message a space's Assistant gets.
+// Assistant argv is kept like a worker's, so resume keeps the model the
+// Assistant was launched with after its role file changes.
+func assistantArgvPath(name string) string {
+	return filepath.Join(store(), ".assistant-"+name+".argv.json")
+}
+
+// coordinatorPrompt is the first message a space's Assistant gets. Lines a
+// previous shipped guide repeats from the fixed prompt are dropped.
 func coordinatorPrompt(name string, head header, path, body string) string {
 	folder := expand(head.text("folder"))
-	prompt := fmt.Sprintf("You are the Assistant for the space %s, working in %s.\n", name, tilde(folder)) +
+	fixed := fmt.Sprintf("You are the Assistant for the space %s, working in %s.\n", name, tilde(folder)) +
 		"Read the space file " + tilde(path) + ": its body is the space's brief.\n" +
-		"You never write or edit code, and you never decide acceptance: only the person accepts, marks done, merges or removes a worktree.\n\n" + body
-	return fillGuide(prompt, "{{space}}", name, "{{folder}}", tilde(folder), "{{file}}", tilde(path))
+		"You never write or edit code, and you never decide acceptance: only the person accepts, marks done, merges or removes a worktree."
+	filled := fillGuide(body, "{{space}}", name, "{{folder}}", tilde(folder), "{{file}}", tilde(path))
+	legacy := map[string]bool{
+		fmt.Sprintf("You are the Assistant for the space %s, working in %s.", name, tilde(folder)):           true,
+		"Read the space file " + tilde(path) + ": its body is the space's brief.":                            true,
+		"- Only the person accepts a task. Never accept, mark done, merge or remove a worktree on your own.": true,
+		"- Never write or edit code yourself; read files, git and tests to plan and check the work.":         true,
+	}
+	body = dropLines(filled, func(line string) bool { return legacy[line] })
+	return fixed + "\n\n" + body
 }
 
 // startCoordinator opens a space's Assistant in its Herdr space, in the
@@ -101,6 +117,9 @@ func startCoordinator(name string) error {
 		fmt.Printf("space %s: its Assistant is already live in %s\n", name, alive[0])
 		return nil
 	}
+	if err := writeArgvFile(assistantArgvPath(name), argv); err != nil {
+		return err
+	}
 	prompt := coordinatorPrompt(name, head, path, r.body)
 	reply, err := herdrApp("tab.new", map[string]any{
 		"name":   "Assistant",
@@ -117,17 +136,18 @@ func startCoordinator(name string) error {
 		return refuse("herdr-app made no Assistant terminal for space %s", name)
 	}
 	if _, err := hc("label", terminal, "herdr.role=coordinator"); err != nil {
-		return failedAssistant(terminal, err)
+		return failedAssistant(terminal, name, err)
 	}
 	if err := deliver(terminal, name); err != nil {
-		return failedAssistant(terminal, err)
+		return failedAssistant(terminal, name, err)
 	}
 
 	fmt.Printf("space %s: its Assistant is in %s\n", name, terminal)
 	return nil
 }
 
-func failedAssistant(terminal string, delivery error) error {
+func failedAssistant(terminal, name string, delivery error) error {
+	_ = os.Remove(assistantArgvPath(name))
 	if err := stopTerminal(terminal); err != nil {
 		return fmt.Errorf("%w; %v", delivery, err)
 	}

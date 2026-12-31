@@ -1,7 +1,6 @@
 package main
 
 import (
-	"encoding/json"
 	"errors"
 	"fmt"
 	"os"
@@ -276,7 +275,7 @@ func start(id string, queued bool) (task, error) {
 		err = refuse("%s: interrupted while starting", id)
 	}
 	if err != nil {
-		if undoErr := release(t, previous, workspace, terminal); undoErr != nil {
+		if undoErr := release(t, previous, workspace, terminal, plan.launchID); undoErr != nil {
 			fmt.Fprintf(os.Stderr, "shp: %s was not put back to %s: %v\n", id, previous, undoErr)
 		}
 		if interrupted {
@@ -369,33 +368,32 @@ func taskRole(t task) (roleDef, error) {
 	return standaloneRole(t)
 }
 
-// launchArgvPath keeps a launch's argv out of the task file, which show and
-// list print: an argv may carry credentials. writeText makes it private.
-func launchArgvPath(id string) string {
-	return filepath.Join(store(), "."+id+".argv.json")
+// launchArgvPath keys a launch's argv by its launch id, so a new launch
+// never replaces the snapshot the persisted task still selects.
+func launchArgvPath(id, launch string) string {
+	if launch == "" {
+		launch = "none"
+	}
+	return filepath.Join(store(), "."+id+".launch-"+launch+".argv.json")
 }
 
-func saveLaunchArgv(id string, argv []string) error {
-	data, err := json.Marshal(argv)
-	if err != nil {
-		return err
+func removeLaunchArgv(id, launch string) {
+	if launch != "" {
+		_ = os.Remove(launchArgvPath(id, launch))
 	}
-	return writeText(launchArgvPath(id), string(data)+"\n")
 }
 
 // taskArgv uses the launch snapshot for live routing and resume. Role edits
 // apply on the next launch, not to an agent which is already running.
 func taskArgv(t task, cfg header) ([]string, error) {
-	text, err := readText(launchArgvPath(t.id))
-	if err == nil {
-		var argv []string
-		if err := json.Unmarshal([]byte(text), &argv); err != nil {
-			return nil, wrap(launchArgvPath(t.id), err)
+	if launch := t.head.text("launch_id"); launch != "" {
+		argv, ok, err := readArgvFile(launchArgvPath(t.id, launch))
+		if err != nil {
+			return nil, err
 		}
-		return argv, checkArgv(t.id, argv)
-	}
-	if !errors.Is(err, os.ErrNotExist) {
-		return nil, err
+		if ok {
+			return argv, checkArgv(t.id, argv)
+		}
 	}
 	r, err := taskRole(t)
 	if err != nil {
@@ -445,6 +443,10 @@ func prepareLaunch(t task) (workerLaunch, error) {
 	if err != nil {
 		return p, err
 	}
+	p.launchID, err = newAskID()
+	if err != nil {
+		return p, err
+	}
 	var selected roleDef
 	if t.head.text("workflow") == "" {
 		selected, err = standaloneRole(t)
@@ -476,10 +478,6 @@ func prepareLaunch(t task) (workerLaunch, error) {
 			}
 		}
 		if p.separate {
-			p.launchID, err = newAskID()
-			if err != nil {
-				return p, err
-			}
 			var previous string
 			if index := slices.Index(wf.steps, stage); index > 0 {
 				want := fmt.Sprintf("%s.handoff-%s.md", t.id, wf.steps[index-1])
@@ -515,6 +513,9 @@ func launch(spaceHead header, t task, plan workerLaunch) (string, string, error)
 	if err := makeWorktree(spaceHead, t); err != nil {
 		return "", "", err
 	}
+	if err := writeArgvFile(launchArgvPath(t.id, plan.launchID), plan.argv); err != nil {
+		return "", "", err
+	}
 	if previous := t.head.text("previous_stage"); plan.separate && previous != "" {
 		if err := stopStage(t.id, previous, t.head.text("previous_launch")); err != nil {
 			return "", "", err
@@ -523,21 +524,19 @@ func launch(spaceHead header, t task, plan workerLaunch) (string, string, error)
 	if t.head.text("workspace") != "" {
 		killTerminals(t.id)
 	}
-	if t.head.text("workflow") != "" || t.head.text("role") != "" {
-		if _, err := update(t.id, func(cur *task) error {
-			stage := plan.role
-			if saved := cur.head.text("stage"); saved != "" && !plan.separate {
-				stage = saved // one session does every step, and reports which
-			}
+	if _, err := update(t.id, func(cur *task) error {
+		stage := plan.role
+		if saved := cur.head.text("stage"); saved != "" && !plan.separate {
+			stage = saved // one session does every step, and reports which
+		}
+		if cur.head.text("workflow") != "" || cur.head.text("role") != "" {
 			cur.head.set("role", stage)
 			cur.head.set("stage", stage)
-			if plan.separate {
-				cur.head.set("launch_id", plan.launchID)
-			}
-			return nil
-		}); err != nil {
-			return "", "", err
 		}
+		cur.head.set("launch_id", plan.launchID)
+		return nil
+	}); err != nil {
+		return "", "", err
 	}
 	reply, err := herdrApp("space.new", map[string]any{
 		"name":   t.id + " · " + t.head.text("title"),
@@ -570,7 +569,7 @@ func launch(spaceHead header, t task, plan workerLaunch) (string, string, error)
 			recorded = workspace
 		}
 		cur.head.set("workspace", recorded)
-		return saveLaunchArgv(t.id, plan.argv)
+		return nil
 	}); err != nil {
 		return workspace, terminal, err
 	}
@@ -601,6 +600,9 @@ func launch(spaceHead header, t task, plan workerLaunch) (string, string, error)
 	if workspace != "" {
 		openTaskTabs(t, workspace)
 	}
+	if old := t.head.text("launch_id"); old != "" && old != plan.launchID {
+		removeLaunchArgv(t.id, old)
+	}
 	return workspace, terminal, nil
 }
 
@@ -627,7 +629,8 @@ func confirmStopped(terminal string) error {
 // release undoes a failed launch: it closes the space and puts the task back,
 // unless the worker got far enough to ask something. Closing is best effort:
 // the space may already be gone.
-func release(before task, previous, workspace, terminal string) error {
+func release(before task, previous, workspace, terminal, launchID string) error {
+	removeLaunchArgv(before.id, launchID)
 	var err error
 	if workspace != "" {
 		_, err = herdrApp("space.close", map[string]any{"id": workspace, "confirmed": true})

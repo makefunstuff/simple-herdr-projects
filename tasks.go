@@ -514,8 +514,27 @@ func reportStage(t *task, stage string) error {
 	if wf.mode != "single" {
 		return refuse("%s changes stage with shp handoff", t.id)
 	}
-	if !slices.Contains(wf.steps, stage) {
-		return refuse("%s is not a step of %s: %s", stage, wf.name, strings.Join(wf.steps, ", "))
+	if t.head.text("status") != "working" {
+		return refuse("%s is %s; only active work reports its step", t.id, t.head.text("status"))
+	}
+	if err := notWaiting(*t); err != nil {
+		return err
+	}
+	current := t.head.text("stage")
+	at := slices.Index(wf.steps, current)
+	if at < 0 {
+		return refuse("%s has not started workflow %s", t.id, wf.name)
+	}
+	next := ""
+	if at+1 < len(wf.steps) {
+		next = wf.steps[at+1]
+	}
+	if stage != current && (next == "" || stage != next) {
+		allowed := current
+		if next != "" {
+			allowed = current + " or " + next
+		}
+		return refuse("%s is at %q; it can report %s, one step at a time", t.id, current, allowed)
 	}
 	t.head.set("role", stage)
 	t.head.set("stage", stage)
@@ -611,8 +630,8 @@ func agentForeground(reply map[string]any, argv []string) bool {
 	if app == "claude-code" {
 		app = "claude"
 	}
-	// hc recognised the agent itself: a wrapper's, or one a runtime runs.
-	return app != "" && (app == program || scriptRuntime(program) && app == name)
+	// A recognised app counts only when it is the agent shp launched.
+	return app != "" && app == name
 }
 
 func scriptRuntime(name string) bool {
