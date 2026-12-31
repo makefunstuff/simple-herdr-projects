@@ -125,6 +125,12 @@ func fakeHC(state string, args []string) int {
 			}
 		}
 		printJSON(map[string]any{"terminals": terminals})
+	case "label":
+		if exists(filepath.Join(state, "label_fails")) {
+			fmt.Fprintln(os.Stderr, "no such terminal")
+			return 1
+		}
+		fmt.Println("{}")
 	case "kill":
 		if exists(filepath.Join(state, "kill_fails")) {
 			fmt.Fprintln(os.Stderr, "terminal could not be stopped")
@@ -157,6 +163,10 @@ func fakeHC(state string, args []string) int {
 // has one, running Claude once a claude command was sent to it.
 func fakeTerminal(state, address string) map[string]any {
 	reply := map[string]any{"state": "live", "first_message": map[string]any{"sent": true}}
+	if argv, _ := fact(state, "argv-"+address).([]any); len(argv) > 0 {
+		reply["pid"] = 1
+		reply["foreground"] = map[string]any{"pid": 2, "name": argv[0], "argv": argv}
+	}
 	listed, _ := fact(state, "ls.json").(map[string]any)
 	all, _ := listed["terminals"].([]any)
 	for _, item := range all {
@@ -213,8 +223,10 @@ func fakeApp(state string, args []string) int {
 		fmt.Println(`{"error": "no such space"}`)
 		return 1
 	case args[1] == "tab.new":
+		fakeLaunch(state, "t11", args[2])
 		fmt.Println(`{"space": "sp-test", "tab": "tb-step", "terminal": "t11"}`)
 	case args[1] == "space.new" && strings.Contains(args[2], `"argv"`):
+		fakeLaunch(state, "t9", args[2])
 		if exists(filepath.Join(state, "app_slow")) {
 			time.Sleep(2 * time.Second)
 		}
@@ -232,6 +244,18 @@ func fakeApp(state string, args []string) int {
 		fmt.Println("{}")
 	}
 	return 0
+}
+
+// fakeLaunch notes the argv an agent's tab runs, for hc get to report.
+func fakeLaunch(state, address, payload string) {
+	var tab struct {
+		Argv []string
+		Task string
+	}
+	if json.Unmarshal([]byte(payload), &tab) == nil && tab.Task != "" {
+		data, _ := json.Marshal(tab.Argv)
+		_ = os.WriteFile(filepath.Join(state, "argv-"+address), data, 0o644)
+	}
 }
 
 // fakeClose notes a space closed while its folder was still there.

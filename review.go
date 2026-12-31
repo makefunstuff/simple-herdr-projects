@@ -68,7 +68,7 @@ func runReview(id string, again, finalHandoff bool, reviewer roleDef) error {
 		return err
 	}
 	if finalHandoff {
-		if err := activeWorkflow(t); err != nil {
+		if err := notWaiting(t); err != nil {
 			return err
 		}
 	} else if err := workflowGate(t); err != nil {
@@ -201,17 +201,20 @@ func reviewerWait(terminal, report string) error {
 	return err
 }
 
-// Workflow tasks cannot advance while paused. In separate mode the last
+// Role and workflow tasks cannot advance while paused. In separate mode the last
 // working stage must also have recorded an independent final-handoff verdict.
 func workflowGate(t task) error {
 	if t.head.text("workflow") == "" {
-		return nil
+		if t.head.text("role") == "" {
+			return nil
+		}
+		return notWaiting(t)
 	}
 	wf, err := workflowForTask(t)
 	if err != nil {
 		return err
 	}
-	if err := activeWorkflow(t); err != nil {
+	if err := notWaiting(t); err != nil {
 		return err
 	}
 	if wf.mode != "separate" {
@@ -223,7 +226,7 @@ func workflowGate(t task) error {
 	return refuse("%s is at stage %q of workflow %s; finish the steps with shp handoff before review", t.id, t.head.text("stage"), wf.name)
 }
 
-func activeWorkflow(t task) error {
+func notWaiting(t task) error {
 	if paused(t.head.text("step")) || len(t.head.list("asks")) > 0 {
 		return refuse("%s is paused or waiting for an answer", t.id)
 	}
@@ -312,8 +315,8 @@ func recordRound(t task, round int, head, report string, finalHandoff bool) erro
 		if err := reviewable(*cur); err != nil {
 			return err
 		}
-		if cur.head.text("workflow") != "" {
-			if err := activeWorkflow(*cur); err != nil {
+		if cur.head.text("workflow") != "" || cur.head.text("role") != "" {
+			if err := notWaiting(*cur); err != nil {
 				return err
 			}
 		}

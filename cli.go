@@ -297,16 +297,18 @@ func helpText(argv []string) string {
 		return resumeHelp
 	case "handoff":
 		return handoffHelp
+	case "retire":
+		return retireHelp
 	}
 	return mainHelp
 }
 
-const mainHelp = `usage: shp [-h] {config,space,add,list,show,start,tick,status,ask,say,review,reviewed,ready,accept,reopen,done,import,resume,handoff} ...
+const mainHelp = `usage: shp [-h] {config,space,add,list,show,start,tick,status,ask,say,review,reviewed,ready,accept,reopen,done,import,resume,handoff,retire} ...
 
 Spaces and tasks for coding agents on Herdr.
 
 positional arguments:
-  {config,space,add,list,show,start,tick,status,ask,say,review,reviewed,ready,accept,reopen,done,import,resume,handoff}
+  {config,space,add,list,show,start,tick,status,ask,say,review,reviewed,ready,accept,reopen,done,import,resume,handoff,retire}
     config              print the config file
     space               spaces are git repos
     add                 add a task
@@ -326,6 +328,7 @@ positional arguments:
     import              copy Shepherdr 3.1's spaces, tasks and roles
     resume              bring back the Claude sessions a reboot ended
     handoff             hand a separate-workflow step's output to the next agent
+    retire              a new step's agent ends the step before it
 
 options:
   -h, --help            show this help message and exit
@@ -431,7 +434,8 @@ options:
   -h, --help  show this help message and exit
 `
 
-const statusHelp = `usage: shp status [-h] [--progress PROGRESS] [--step STEP] [--left LEFT] id
+const statusHelp = `usage: shp status [-h] [--progress PROGRESS] [--step STEP] [--left LEFT]
+                  [--stage STAGE] id
 
 positional arguments:
   id
@@ -441,6 +445,7 @@ options:
   --progress PROGRESS
   --step STEP
   --left LEFT
+  --stage STAGE        the step a single-worker workflow is on
 `
 
 const askHelp = `usage: shp ask [-h] id text
@@ -549,6 +554,20 @@ options:
   --launch LAUNCH the launch id from the step's prompt
   --again    a person's authorization for the final review past the limit
   --file FILE the step's output
+`
+
+const retireHelp = `usage: shp retire [-h] id stage launch
+
+Ends the previous step's agent. A new step's agent runs it first, with the
+values in its prompt, and starts work only if it succeeds.
+
+positional arguments:
+  id
+  stage       the previous step
+  launch      the current launch id
+
+options:
+  -h, --help  show this help message and exit
 `
 
 const resumeHelp = `usage: shp resume [-h]

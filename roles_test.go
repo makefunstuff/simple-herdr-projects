@@ -1,10 +1,10 @@
 package main
 
 import (
-	"encoding/json"
 	"fmt"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"testing"
 )
@@ -165,23 +165,22 @@ func TestSingleAndSeparateWorkflows(t *testing.T) {
 	if got := f.refused("handoff", id2, "--stage", "builder", "--launch", plannerLaunch, "--file", plan); !strings.Contains(got, "stale handoff") {
 		t.Errorf("old launch ID accepted: %s", got)
 	}
-	var delivered string
-	for _, call := range f.calls("app.log") {
-		if len(call) == 3 && call[1] == "tab.new" {
-			var payload struct {
-				Name, Task string
-				Argv       []string
-			}
-			if err := json.Unmarshal([]byte(call[2]), &payload); err != nil {
-				t.Fatal(err)
-			}
-			if payload.Name == "Builder" {
-				delivered = payload.Task
-				if fmt.Sprint(payload.Argv) != "[pi]" {
-					t.Errorf("builder argv: %v", payload.Argv)
-				}
-			}
-		}
+	names, prompts := f.agentLaunches(id2)
+	// The first Builder is the attempt whose fake terminal exited before
+	// acknowledging its prompt; the second is the successful retry.
+	if !slices.Equal(names, []string{"Chat", "Builder", "Builder"}) {
+		t.Fatalf("launches before review: %v", names)
+	}
+	if prompts[1] == prompts[2] || !strings.Contains(prompts[2], "Launch: "+builderLaunch) {
+		t.Errorf("retry is not a fresh launch: %q", prompts[2])
+	}
+	delivered := prompts[2]
+	var builderArgv []string
+	if got := fact(f.state, "argv-t11"); got != nil {
+		builderArgv, _ = asStrings(got)
+	}
+	if fmt.Sprint(builderArgv) != "[pi]" {
+		t.Errorf("builder argv: %v", builderArgv)
 	}
 	for _, want := range []string{"You are the builder for task " + id2, "the plan", "SECOND-STEP-BUILD " + id2,
 		"shp retire " + id2 + " planner " + builderLaunch, "--stage builder --launch " + builderLaunch} {
@@ -261,6 +260,14 @@ func TestSingleAndSeparateWorkflows(t *testing.T) {
 	f.ok(append(final, "--again")...)
 	if got := f.header(id2); got["review"] != float64(1) {
 		t.Errorf("final handoff did not run review: %v", got)
+	}
+	names, prompts = f.agentLaunches(id2)
+	if !slices.Equal(names, []string{"Chat", "Builder", "Builder", "Review"}) {
+		t.Fatalf("launches after review: %v", names)
+	}
+	wantIn(t, prompts[3], id2+".handoff-builder.md")
+	if !strings.HasSuffix(prompts[3], "Then stop.") {
+		t.Errorf("reviewer instructions do not end with stop: %s", prompts[3])
 	}
 	if got := f.refused("handoff", id2, "--stage", "builder", "--launch", builderLaunch, "--file", build); !strings.Contains(got, "already completed") {
 		t.Errorf("repeated final handoff: %s", got)

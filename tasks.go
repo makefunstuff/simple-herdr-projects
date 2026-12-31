@@ -446,7 +446,7 @@ func showCmd(raw []string) error {
 }
 
 func reportCmd(raw []string) error {
-	a, err := parseArgs(raw, []string{"progress", "step", "left"}, nil)
+	a, err := parseArgs(raw, []string{"progress", "step", "left", "stage"}, nil)
 	if err != nil {
 		return err
 	}
@@ -456,8 +456,9 @@ func reportCmd(raw []string) error {
 	progressText, hasProgress := a.value("progress")
 	step, hasStep := a.value("step")
 	left, hasLeft := a.value("left")
-	if !hasProgress && !hasStep && !hasLeft {
-		return refuse("nothing to set: use --progress, --step or --left")
+	stage, hasStage := a.value("stage")
+	if !hasProgress && !hasStep && !hasLeft && !hasStage {
+		return refuse("nothing to set: use --progress, --step, --left or --stage")
 	}
 	progress := 0
 	if hasProgress {
@@ -479,6 +480,11 @@ func reportCmd(raw []string) error {
 	if err != nil {
 		return err
 	}
+	if hasStage {
+		if err := reportStage(&t, stage); err != nil {
+			return err
+		}
+	}
 	if hasProgress {
 		t.head.set("progress", json.Number(strconv.Itoa(progress)))
 	}
@@ -492,6 +498,27 @@ func reportCmd(raw []string) error {
 		return err
 	}
 	fmt.Println(taskLine(t.head))
+	return nil
+}
+
+// reportStage records the step a single-worker workflow is on. A separate
+// workflow changes stage only by a handoff.
+func reportStage(t *task, stage string) error {
+	if t.head.text("workflow") == "" {
+		return refuse("%s has no workflow, so no stage to report", t.id)
+	}
+	wf, err := workflowForTask(*t)
+	if err != nil {
+		return err
+	}
+	if wf.mode != "single" {
+		return refuse("%s changes stage with shp handoff", t.id)
+	}
+	if !slices.Contains(wf.steps, stage) {
+		return refuse("%s is not a step of %s: %s", stage, wf.name, strings.Join(wf.steps, ", "))
+	}
+	t.head.set("role", stage)
+	t.head.set("stage", stage)
 	return nil
 }
 
@@ -569,7 +596,8 @@ func agentForeground(reply map[string]any, argv []string) bool {
 	}
 	if scriptRuntime(name) {
 		actual, ok := asStrings(front["argv"])
-		return ok && len(argv) > 1 && len(actual) > 1 && program == name && slices.Equal(actual[1:], argv[1:])
+		// Herdr adds the first message after the configured arguments.
+		return ok && len(argv) > 1 && len(actual) >= len(argv) && program == name && slices.Equal(actual[1:len(argv)], argv[1:])
 	}
 	switch program {
 	case "bash", "sh", "dash", "zsh", "fish", "ksh", "env":
@@ -579,8 +607,12 @@ func agentForeground(reply map[string]any, argv []string) bool {
 		return true
 	}
 	status, _ := reply["status"].(map[string]any)
-	return scriptRuntime(program) &&
-		(status["app"] == name || name == "claude" && status["app"] == "claude-code")
+	app, _ := status["app"].(string)
+	if app == "claude-code" {
+		app = "claude"
+	}
+	// hc recognised the agent itself: a wrapper's, or one a runtime runs.
+	return app != "" && (app == program || scriptRuntime(program) && app == name)
 }
 
 func scriptRuntime(name string) bool {

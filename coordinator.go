@@ -128,15 +128,8 @@ func startCoordinator(name string) error {
 }
 
 func failedAssistant(terminal string, delivery error) error {
-	if _, err := hc("kill", terminal); err != nil {
-		return fmt.Errorf("%w; close failed Assistant terminal %s: %v", delivery, terminal, err)
-	}
-	alive, err := liveTerminals()
-	if err != nil {
-		return fmt.Errorf("%w; cannot confirm terminal %s stopped: %v", delivery, terminal, err)
-	}
-	if slices.Contains(alive, terminal) {
-		return fmt.Errorf("%w; close failed Assistant terminal %s before retrying", delivery, terminal)
+	if err := stopTerminal(terminal); err != nil {
+		return fmt.Errorf("%w; %v", delivery, err)
 	}
 	return delivery
 }

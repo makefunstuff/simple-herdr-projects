@@ -380,6 +380,7 @@ func doneCmd(raw []string) error {
 		return err
 	}
 	killTerminals(id)
+	_ = os.Remove(launchArgvPath(id))
 	// Printed first: closing the space may end the shell this runs in.
 	fmt.Printf("%s: done; its branch and worktree are kept\n", id)
 	closeSpace(id, t.head.text("workspace"))

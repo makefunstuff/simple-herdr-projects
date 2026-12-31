@@ -1,6 +1,7 @@
 package main
 
 import (
+	"encoding/json"
 	"errors"
 	"fmt"
 	"os"
@@ -232,6 +233,9 @@ func start(id string, queued bool) (task, error) {
 	if err != nil {
 		return task{}, err
 	}
+	if err := noSuccessor(t); err != nil {
+		return task{}, err
+	}
 	if plan.separate {
 		live, err := liveTerminals("herdr.task="+id, "herdr.stage="+plan.role)
 		if err != nil {
@@ -365,11 +369,33 @@ func taskRole(t task) (roleDef, error) {
 	return standaloneRole(t)
 }
 
+// launchArgvPath keeps a launch's argv out of the task file, which show and
+// list print: an argv may carry credentials. writeText makes it private.
+func launchArgvPath(id string) string {
+	return filepath.Join(store(), "."+id+".argv.json")
+}
+
+func saveLaunchArgv(id string, argv []string) error {
+	data, err := json.Marshal(argv)
+	if err != nil {
+		return err
+	}
+	return writeText(launchArgvPath(id), string(data)+"\n")
+}
+
 // taskArgv uses the launch snapshot for live routing and resume. Role edits
 // apply on the next launch, not to an agent which is already running.
 func taskArgv(t task, cfg header) ([]string, error) {
-	if argv := t.head.words("launch_argv"); len(argv) > 0 {
+	text, err := readText(launchArgvPath(t.id))
+	if err == nil {
+		var argv []string
+		if err := json.Unmarshal([]byte(text), &argv); err != nil {
+			return nil, wrap(launchArgvPath(t.id), err)
+		}
 		return argv, checkArgv(t.id, argv)
+	}
+	if !errors.Is(err, os.ErrNotExist) {
+		return nil, err
 	}
 	r, err := taskRole(t)
 	if err != nil {
@@ -425,7 +451,7 @@ func prepareLaunch(t task) (workerLaunch, error) {
 		if err != nil {
 			return p, err
 		}
-		p.prompt = workerContract(t) + "\n" + fillRole(selected.body, t)
+		p.prompt = workerContract(t) + "\n" + ownInstructions(selected, t)
 	} else {
 		wf, err := workflowForTask(t)
 		if err != nil {
@@ -446,7 +472,7 @@ func prepareLaunch(t task) (workerLaunch, error) {
 				selected = r
 			}
 			if !p.separate {
-				parts = append(parts, fillRole(r.body, t))
+				parts = append(parts, "Step "+name+":\n"+ownInstructions(r, t))
 			}
 		}
 		if p.separate {
@@ -468,7 +494,11 @@ func prepareLaunch(t task) (workerLaunch, error) {
 			p.prompt = stepPrompt(t, selected, previous, stage == lastWorkingStep(wf), p.launchID, "")
 			p.labels = []string{"herdr.role=" + stage, "herdr.stage=" + stage, "herdr.launch=" + p.launchID}
 		} else {
-			p.prompt = workerContract(t) + "\nFollow these steps in order:\n" + strings.Join(parts, "\n---\n")
+			p.prompt = workerContract(t) + "\nFollow these steps in order. As you begin each one, run: shp status " + t.id + " --stage <step>\n"
+			if saved := t.head.text("stage"); saved != "" {
+				p.prompt += "An earlier session had reached " + saved + "; check its work and continue from there.\n"
+			}
+			p.prompt += "\n" + strings.Join(parts, "\n---\n")
 		}
 	}
 	if paused(t.head.text("step")) || len(t.head.list("asks")) > 0 {
@@ -495,8 +525,12 @@ func launch(spaceHead header, t task, plan workerLaunch) (string, string, error)
 	}
 	if t.head.text("workflow") != "" || t.head.text("role") != "" {
 		if _, err := update(t.id, func(cur *task) error {
-			cur.head.set("role", plan.role)
-			cur.head.set("stage", plan.role)
+			stage := plan.role
+			if saved := cur.head.text("stage"); saved != "" && !plan.separate {
+				stage = saved // one session does every step, and reports which
+			}
+			cur.head.set("role", stage)
+			cur.head.set("stage", stage)
 			if plan.separate {
 				cur.head.set("launch_id", plan.launchID)
 			}
@@ -535,14 +569,13 @@ func launch(spaceHead header, t task, plan workerLaunch) (string, string, error)
 		if workspace != "" {
 			recorded = workspace
 		}
-		cur.head.set("launch_argv", plan.argv)
 		cur.head.set("workspace", recorded)
-		return nil
+		return saveLaunchArgv(t.id, plan.argv)
 	}); err != nil {
 		return workspace, terminal, err
 	}
 	if plan.separate {
-		if err := awaitStagePrompt(terminal); err != nil {
+		if err := awaitStagePrompt(terminal, plan.argv); err != nil {
 			return workspace, terminal, err
 		}
 	} else if err := deliver(terminal, t.id); err != nil {
@@ -571,6 +604,26 @@ func launch(spaceHead header, t task, plan workerLaunch) (string, string, error)
 	return workspace, terminal, nil
 }
 
+// stopTerminal kills a terminal and confirms it is gone, so nothing else is
+// started beside an agent that may still be writing.
+func stopTerminal(terminal string) error {
+	if _, err := hc("kill", terminal); err != nil {
+		return refuse("cannot stop %s: %v; close it before retrying", terminal, err)
+	}
+	return confirmStopped(terminal)
+}
+
+func confirmStopped(terminal string) error {
+	live, err := liveTerminals()
+	if err != nil {
+		return refuse("cannot confirm %s stopped: %v", terminal, err)
+	}
+	if slices.Contains(live, terminal) {
+		return refuse("%s is still live; close it before retrying", terminal)
+	}
+	return nil
+}
+
 // release undoes a failed launch: it closes the space and puts the task back,
 // unless the worker got far enough to ask something. Closing is best effort:
 // the space may already be gone.
@@ -579,21 +632,15 @@ func release(before task, previous, workspace, terminal string) error {
 	if workspace != "" {
 		_, err = herdrApp("space.close", map[string]any{"id": workspace, "confirmed": true})
 	}
+	// Checked by address: a failed launch may never have gained its labels.
 	if terminal != "" {
-		// Check by returned address: a failed launch may never have gained labels.
-		if workspace == "" || err != nil {
-			if _, err := hc("kill", terminal); err != nil {
-				return refuse("%s: cannot stop %s: %v; close it before retrying", before.id, terminal, err)
-			}
+		if workspace != "" && err == nil {
+			err = confirmStopped(terminal)
+		} else {
+			err = stopTerminal(terminal)
 		}
-		live, err := liveTerminals()
-		if err != nil {
-			return refuse("%s: cannot confirm %s stopped: %v", before.id, terminal, err)
-		}
-		if slices.Contains(live, terminal) {
-			return refuse("%s: failed launch still has terminal %s; close it before retrying", before.id, terminal)
-		}
-	} else if err != nil {
+	}
+	if err != nil {
 		return err
 	}
 	unlock, err := lock()
@@ -608,7 +655,7 @@ func release(before task, previous, workspace, terminal string) error {
 	if t.head.text("status") != "working" {
 		return nil
 	}
-	for _, key := range []string{"workspace", "role", "stage", "launch_id", "launch_argv"} {
+	for _, key := range []string{"workspace", "role", "stage", "launch_id"} {
 		if before.head.has(key) {
 			t.head.set(key, before.head.val(key))
 			continue

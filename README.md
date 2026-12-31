@@ -88,26 +88,40 @@ mode: single
 ```
 
 Select it with `shp add "Title" --workflow plan-build-one`. Neither workflow
-selector can be combined with `--role`.
-`mode: single` gives one worker every step's instructions in order;
-`mode: separate` launches a distinct agent per step, and each step hands off
-with `shp handoff <id> --stage <current-stage> --launch <launch-id> --file <output>`, which launches the next step (or the
-usual independent review when none is left). `shp show <id>` and `--json`
-show `role`, `workflow`, `stage` and the current `launch_id`. Use the
+selector can be combined with `--role`. A workflow is copied into the task
+when it is added, so editing the file later does not change running tasks.
+
+`mode: single` gives one worker every step's instructions in order and launches
+no other agent; the worker reports its current step with
+`shp status <id> --stage <step>`. `mode: separate` launches a distinct agent
+per step, using each role's `agent` or the config defaults, and each step hands off with
+`shp handoff <id> --stage <current-stage> --launch <launch-id> --file <output>`.
+That launches the next step as a fresh agent, and the final handoff runs the
+normal independent review. The new agent must first run the `shp retire`
+command in its prompt before editing; that ends the previous agent and keeps
+the task paused or asking if a question is open. `shp show <id>` and `--json`
+show `role`, `workflow`, `stage` and the current `launch_id`. Use the exact
 handoff command from the active prompt; a replacement session has a new ID.
-A successor checks retirement of the predecessor before beginning work. If
-a handoff fails before transfer, fix the reported cause and repeat it with
-the same output. If delivery was interrupted, check `shp show <id>` and
-close any failed successor tab. If the recorded owner is still running,
-repeat the handoff from that tab. If the recorded owner is gone, set the
-task to `todo` and run `shp start <id>` to restart its saved stage. A failed review can be retried; after the
-first verdict, use `shp review` for fixes rather than handing off again.
-If the first final review hits the round limit, only the person may repeat
-the final handoff command with `--again`.
+
+If a handoff fails before transfer, fix the reported cause and repeat it with
+the same output. If delivery was interrupted, check `shp show <id>` and close
+any failed successor tab. If the recorded owner is still running, repeat the
+handoff from that tab. If the recorded owner is gone, set the task to `todo`
+and run `shp start <id>` to restart its saved stage with its saved input. The
+launched agent's argv is kept privately (not in the task header), so showing a
+task never prints credentials. `shp say` sends an answer only to a confirmed
+running agent; if the terminal is a bare shell, run `shp resume` first. After
+the first independent verdict, use `shp review` for fixes rather than handing
+off again. If the first final review hits the round limit, only the person may
+repeat the final handoff command with `--again`.
 
 To identify the guide, check `~/.herdr/simple/roles/<name>.md` first, then
 `~/.config/herdr-core/templates/<name>.md`. If neither is present, a built-in
 uses the embedded guide. Move overrides aside to try a shipped guide without
 losing any edits. Single mode uses the first step's agent unless overridden
 with `--agent`; separate mode takes argv from each role or the worker config
-and rejects `--agent`.
+and rejects `--agent`. A running agent is resumed or answered with the argv it
+was launched with, even if its role file changes later; edits apply on the next
+launch. Old shipped worker guides can stay in `~/.config/herdr-core/templates`;
+their lifecycle lines are skipped in newer prompts, while your own additions
+are kept.

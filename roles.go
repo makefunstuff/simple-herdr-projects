@@ -6,6 +6,7 @@ import (
 	"os"
 	"path/filepath"
 	"regexp"
+	"slices"
 	"strings"
 	"time"
 )
@@ -245,7 +246,8 @@ func fillRole(body string, t task) string {
 func workerContract(t task) string {
 	return fmt.Sprintf(
 		"You are the worker for task %s in space %s.\n"+
-			"Work only in %s on branch %s; do not start other agents. Only the person accepts, merges, marks done or removes the worktree.\n"+
+			"Work only in %s on branch %s; do not start other agents.\n"+
+			"Only the person accepts, merges, marks done or removes the worktree.\n"+
 			"The task file is %s: its header is the state, the Markdown below is the brief.\n"+
 			"Report with: shp status %s --progress <0-100> --step \"<what you are doing>\" --left <e.g. 20m>\n"+
 			"If you need the person, run: shp ask %s \"<your question>\" and wait for the answer here.\n"+
@@ -254,6 +256,20 @@ func workerContract(t task) string {
 			"Review refuses past the rounds limit; then ask the person: only a person passes --again.\n",
 		t.id, t.space, expand(t.head.text("worktree")), t.head.text("branch"), tilde(t.path),
 		t.id, t.id, t.id, t.id)
+}
+
+// ownInstructions is a role's body without the lifecycle lines shp gives
+// itself. An override copied from an earlier shipped guide still has them, and
+// they would contradict a separate workflow's handoff.
+func ownInstructions(r roleDef, t task) string {
+	contract := strings.Split(workerContract(t), "\n")
+	var own []string
+	for _, line := range strings.Split(fillRole(r.body, t), "\n") {
+		if line == "" || !slices.Contains(contract, line) {
+			own = append(own, line)
+		}
+	}
+	return strings.Join(own, "\n")
 }
 
 func stageOpening(t task, stage, launch string) string {
@@ -283,8 +299,8 @@ func stepPrompt(t task, r roleDef, previous string, final bool, launchID string,
 	} else {
 		head += "After a successful handoff, stop: do not edit files again.\n"
 	}
-	head += "The stage lifecycle above takes precedence over any older workflow instructions below.\n"
-	body := fillRole(r.body, t)
+	head += "These stage instructions take precedence over anything below.\n"
+	body := ownInstructions(r, t)
 	if previous != "" {
 		body = "Previous step's handoff:\n" + previous + "\n\n" + body
 	}
@@ -405,12 +421,8 @@ func handoffCmd(raw []string) error {
 		if err := checkArgv(next.name, argv); err != nil {
 			return err
 		}
-		live, err := liveTerminals("herdr.task="+t.id, "herdr.stage="+wf.steps[index+1])
-		if err != nil {
+		if err := noSuccessor(t); err != nil {
 			return err
-		}
-		if len(live) > 0 {
-			return refuse("%s: successor already exists in %s; close it before retrying the handoff", t.id, strings.Join(live, ", "))
 		}
 	}
 	if next.name == "" {
@@ -492,18 +504,22 @@ func launchNext(t task, wf workflow, r roleDef, argv []string, previous string) 
 	if err != nil {
 		return err
 	}
+	// Until it takes over, the task names the new terminal, so no retry
+	// starts a second successor beside one that would not stop.
+	if err := setSuccessor(id, terminal); err != nil {
+		return errors.Join(err, stopTerminal(terminal))
+	}
 	fail := func(err error) error {
-		kill([]string{terminal})
-		return err
+		if stopErr := stopTerminal(terminal); stopErr != nil {
+			return errors.Join(err, stopErr)
+		}
+		return errors.Join(err, setSuccessor(id, ""))
 	}
 	if _, err := hc("label", terminal, "herdr.task="+t.id, "herdr.role="+step, "herdr.stage="+step, "herdr.launch="+launchID); err != nil {
 		return fail(err)
 	}
-	if err := awaitStagePrompt(terminal); err != nil {
-		if stopErr := stopStage(id, step, launchID); stopErr != nil {
-			return fmt.Errorf("%w; could not retire failed successor: %v", err, stopErr)
-		}
-		return err
+	if err := awaitStagePrompt(terminal, argv); err != nil {
+		return fail(err)
 	}
 	if _, err := update(id, func(cur *task) error {
 		if err := checkHandoffState(t, *cur); err != nil {
@@ -512,14 +528,38 @@ func launchNext(t task, wf workflow, r roleDef, argv []string, previous string) 
 		cur.head.set("stage", step)
 		cur.head.set("role", step)
 		cur.head.set("launch_id", launchID)
-		cur.head.set("launch_argv", argv)
+		cur.head.set("successor", nil)
 		cur.head.set("previous_stage", previousStage)
 		cur.head.set("previous_launch", prevLaunchID)
 		cur.head.set("handoff_in", fmt.Sprintf("%s.handoff-%s.md", t.id, previousStage))
 		cur.head.set("step", "workflow "+wf.name+": "+step)
-		return nil
+		return saveLaunchArgv(id, argv)
 	}); err != nil {
 		return fail(err)
+	}
+	return nil
+}
+
+func setSuccessor(id, terminal string) error {
+	_, err := update(id, func(cur *task) error {
+		if terminal == "" {
+			cur.head.set("successor", nil)
+		} else {
+			cur.head.set("successor", terminal)
+		}
+		return nil
+	})
+	return err
+}
+
+// noSuccessor refuses while a successor that never took over is still live.
+func noSuccessor(t task) error {
+	terminal := t.head.text("successor")
+	if terminal == "" {
+		return nil
+	}
+	if err := confirmStopped(terminal); err != nil {
+		return refuse("%s: an unfinished handoff left its successor: %v", t.id, err)
 	}
 	return nil
 }
@@ -544,7 +584,7 @@ func openStepTab(t task, step string, argv []string, workspace, prompt string) (
 
 // Await acknowledgement from the launcher itself. A generic live terminal
 // could be a shell; never fall back to typing the handoff into it.
-func awaitStagePrompt(terminal string) error {
+func awaitStagePrompt(terminal string, argv []string) error {
 	for range 30 {
 		reply, err := hcJSON("get", terminal)
 		if err != nil {
@@ -555,7 +595,7 @@ func awaitStagePrompt(terminal string) error {
 		}
 		first, _ := reply["first_message"].(map[string]any)
 		if first["sent"] == true {
-			if foreground(reply) == "" {
+			if !agentForeground(reply, argv) {
 				return refuse("%s: first message went in but the agent is no longer running", terminal)
 			}
 			return nil
@@ -610,7 +650,7 @@ func retireCmd(raw []string) error {
 	if status := t.head.text("status"); status != "working" {
 		return refuse("%s is %s; wait before starting work", id, status)
 	}
-	if err := activeWorkflow(t); err != nil {
+	if err := notWaiting(t); err != nil {
 		return err
 	}
 	if err := stopStage(id, stage, t.head.text("previous_launch")); err != nil {
