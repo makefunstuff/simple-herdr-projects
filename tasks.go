@@ -684,7 +684,31 @@ func foregroundPID(reply map[string]any) int {
 // reviewer's report stand in for the acknowledgement.
 type quietExit struct{ error }
 
-func awaitMessage(terminal, id string, who agent, text string, attempts int, launchReply map[string]any) (int, error) {
+// delivery is how a first message reached its agent: the agent's PID, and
+// whether shp typed it after hc reported it unsent.
+type delivery struct {
+	pid     int
+	retried bool
+}
+
+// holds reports whether a later read still shows the delivered agent: the
+// same process, and no new report of a failed first message (one shp's own
+// retry answered stays in hc's record).
+func (d delivery) holds(who agent, reply map[string]any) bool {
+	who.pid = d.pid
+	if !who.runsIn(reply) {
+		return false
+	}
+	ackVal, present := reply["first_message"]
+	if !present || d.retried {
+		return true
+	}
+	ack, _ := ackVal.(map[string]any)
+	sent, _ := ack["sent"].(bool)
+	return sent
+}
+
+func awaitMessage(terminal, id string, who agent, text string, attempts int, launchReply map[string]any) (delivery, error) {
 	who.promptHash = textHash(text)
 	var lastReason string
 	var last map[string]any
@@ -694,7 +718,7 @@ func awaitMessage(terminal, id string, who agent, text string, attempts int, lau
 	for check := range attempts {
 		reply, err := hcJSON("get", terminal)
 		if err != nil {
-			return 0, err
+			return delivery{}, err
 		}
 		ackVal, present := reply["first_message"]
 		if present {
@@ -707,7 +731,7 @@ func awaitMessage(terminal, id string, who agent, text string, attempts int, lau
 			ack, ok := ackVal.(map[string]any)
 			value, isBool := ack["sent"].(bool)
 			if !ok || !isBool {
-				return 0, refuse("%s: malformed first-message acknowledgement from %s", id, terminal)
+				return delivery{}, refuse("%s: malformed first-message acknowledgement from %s", id, terminal)
 			}
 			sent, failed = value, !value
 			if r, _ := ack["reason"].(string); r != "" {
@@ -716,60 +740,67 @@ func awaitMessage(terminal, id string, who agent, text string, attempts int, lau
 		}
 		if reply["state"] != "live" {
 			if failed {
-				return 0, refuse("%s: the agent exited after its first message was not sent", id)
+				return delivery{}, refuse("%s: the agent exited after its first message was not sent", id)
 			}
-			return 0, quietExit{refuse("%s: the agent exited right after launch", id)}
+			return delivery{}, quietExit{refuse("%s: the agent exited right after launch", id)}
 		}
 		last = reply
 		switch {
 		case sent:
-			if !who.runsIn(reply) {
-				return 0, refuse("%s: the first message went in but the agent is no longer running", id)
+			if bareShell(reply) {
+				// Back at its own shell: a quick agent that got its message and left.
+				return delivery{}, quietExit{refuse("%s: the first message went in but the agent is no longer running", id)}
 			}
-			return foregroundPID(reply), nil
+			if !who.runsIn(reply) {
+				return delivery{}, refuse("%s: the first message went in but the agent is no longer running", id)
+			}
+			return delivery{pid: foregroundPID(reply)}, nil
 		case !present && !failed && who.runsIn(reply) && launchCarries(reply, launchReply, text):
 			// hc keeps first_message only when delivery failed. With none, the
 			// launch itself must show the prompt reached the agent: herdr-app
 			// passes it in the terminal's argv.
-			return foregroundPID(reply), nil
+			return delivery{pid: foregroundPID(reply)}, nil
 		}
 		if check == attempts-1 {
 			break
 		}
 		if failed {
 			if _, err := hc("read", terminal); err != nil {
-				return 0, err
+				return delivery{}, err
 			}
 		}
 		if _, err := hcJSON("wait", terminal, "--timeout", "1"); err != nil {
-			return 0, err
+			return delivery{}, err
 		}
 	}
 	if !failed {
-		return 0, quietExit{refuse("%s: no evidence the agent in %s received its first message", id, terminal)}
+		return delivery{}, quietExit{refuse("%s: no evidence the agent in %s received its first message", id, terminal)}
 	}
 	if last != nil && who.runsIn(last) && text != "" {
+		if err := typeSafe(who.argv); err != nil {
+			return delivery{}, refuse("%s: its first message was not sent, and %v", id, err)
+		}
 		if status, _ := last["status"].(map[string]any); status["state"] == "blocked" {
-			return 0, refuse("%s: the agent in %s waits on a dialog; its first message was not sent", id, terminal)
+			return delivery{}, refuse("%s: the agent in %s waits on a dialog; its first message was not sent", id, terminal)
 		}
 		retryPID := foregroundPID(last)
 		if retryPID <= 0 {
-			return 0, refuse("%s: the agent's PID is unknown; not retrying delivery", id)
+			return delivery{}, refuse("%s: the agent's PID is unknown; not retrying delivery", id)
 		}
 		if stdout, stderr, err := run("hc", "send", "--", terminal, text); err != nil {
-			return 0, refuse("%s: the agent's first message was not sent: %s", id, reason(stderr, stdout))
+			return delivery{}, refuse("%s: the agent's first message was not sent: %s", id, reason(stderr, stdout))
 		}
 		who.pid = retryPID
 		if reply, err := hcJSON("get", terminal); err == nil && who.runsIn(reply) {
-			return retryPID, nil
+			return delivery{pid: retryPID, retried: true}, nil
 		}
-		return 0, refuse("%s: the agent took the first message but is no longer running", id)
+		return delivery{}, refuse("%s: the agent took the first message but is no longer running", id)
 	}
 	why := ""
 	if lastReason != "" {
 		why = " (" + lastReason + ")"
 	}
-	return 0, refuse("%s: the agent's first message was not sent%s", id, why)
+	return delivery{}, refuse("%s: the agent's first message was not sent%s", id, why)
 }
 
 func shellProgram(name string) bool {
@@ -832,8 +863,10 @@ func unwrapEnv(argv []string) ([]string, error) {
 	return nil, refuse("env has no command")
 }
 
-// agentEntry checks the effective executable is an agent, not a shell or a
-// bare interpreter with no script or module.
+// agentEntry checks the effective executable is an agent, not a shell or an
+// interpreter told to read its program from stdin. herdr-app passes the
+// first message as an argument, so nothing is typed at launch; typing
+// later is typeSafe's to allow.
 func agentEntry(name string, argv []string) error {
 	eff, err := unwrapEnv(argv)
 	if err != nil {
@@ -844,148 +877,46 @@ func agentEntry(name string, argv []string) error {
 		return refuse("role %s: agent %q is an interactive shell, not an agent", name, exe)
 	}
 	if scriptRuntime(exe) {
-		if err := scriptEntry(exe, eff); err != nil {
-			return refuse("role %s: %v", name, err)
+		for _, word := range eff[1:] {
+			if word == "-" {
+				return refuse("role %s: agent %s reads its program from stdin", name, exe)
+			}
+			if !strings.HasPrefix(word, "-") {
+				break
+			}
 		}
 	}
 	return nil
 }
 
-// Each runtime's options, by how they affect where the entry point is.
-// Short options are single letters; a cluster such as -uX is read letter by
-// letter, as the runtimes' own option parsers do.
-// Anything else is refused unless its value is attached (--name=value): an
-// unknown option might take the next word, the script, as its value.
-type runtimeOptions struct {
-	flags       []string // take no value
-	operand     []string // the value is the next word, or the rest of a cluster
-	inline      []string // run code from the command line: no script
-	interactive []string // keep or open a prompt shp could type into
-	module      string   // runs a module named by its operand (python -m)
-}
-
-var runtimes = map[string]runtimeOptions{
-	"python": {flags: []string{"b", "B", "d", "E", "I", "O", "P", "q", "R", "s", "S", "u", "v", "x"},
-		operand: []string{"X", "W", "--check-hash-based-pycs"}, inline: []string{"c"}, interactive: []string{"i"}, module: "m"},
-	"node": {flags: []string{"--no-warnings", "--no-deprecation", "--enable-source-maps", "--trace-warnings", "--trace-uncaught", "--experimental-strip-types"},
-		operand: []string{"r", "C", "--require", "--import", "--loader", "--experimental-loader", "--conditions", "--input-type", "--env-file"},
-		inline:  []string{"e", "p", "--eval", "--print"}, interactive: []string{"i", "--interactive"}},
-	"ruby": {flags: []string{"d", "v", "w", "W", "U"}, operand: []string{"I", "r", "E", "C"}, inline: []string{"e"}},
-	"perl": {flags: []string{"t", "T", "w", "W", "X"}, operand: []string{"I", "M", "m"}, inline: []string{"e", "E"}},
-	"php":  {flags: []string{"n", "q", "H"}, operand: []string{"c", "d"}, inline: []string{"r"}, interactive: []string{"a"}},
-	"lua":  {flags: []string{"E", "W"}, operand: []string{"l"}, inline: []string{"e"}, interactive: []string{"i"}},
-	"deno": {flags: []string{"A", "q", "--quiet", "--no-check", "--no-prompt", "--watch", "--reload", "--allow-all", "--allow-read", "--allow-write",
-		"--allow-net", "--allow-env", "--allow-run", "--allow-sys", "--allow-ffi", "--unstable"},
-		operand: []string{"c", "--config", "--import-map", "--lock", "--cert", "--location", "--seed", "--env-file"}},
-	"bun": {flags: []string{"--watch", "--hot", "--smol", "--bun", "--silent", "--no-install"},
-		operand: []string{"r", "--preload", "--cwd", "--env-file", "c", "--config"}, inline: []string{"e", "p", "--eval", "--print"}},
-}
-
-// subcommands are the words a runtime needs before its script: deno must
-// be told to run one, bun may be.
-var subcommands = map[string]struct {
-	word     string
-	required bool
-}{
-	"deno": {"run", true},
-	"bun":  {"run", false},
-}
-
-func runtimeFamily(exe string) string {
+// typeSafe allows typing into an interpreter only when its argv plainly
+// names what it runs: the script (python's -m module, or the script after
+// deno or bun run) comes right after the interpreter. An option there could
+// make it read typed text as code, and shp does not learn each runtime's
+// options: they belong in the environment or a wrapper script.
+func typeSafe(argv []string) error {
+	eff, err := unwrapEnv(argv)
+	if err != nil {
+		return err
+	}
+	exe := filepath.Base(eff[0])
+	if !scriptRuntime(exe) {
+		return nil
+	}
+	rest := eff[1:]
 	switch {
-	case pythonName.MatchString(exe):
-		return "python"
-	case exe == "nodejs":
-		return "node"
-	}
-	return exe
-}
-
-// scriptEntry requires an interpreter to name what it runs: the first word
-// after its options, once their operands are consumed, must be a script file
-// (by its extension) or python's -m module. Reading the program from stdin,
-// inline code or an interactive mode would leave a prompt where shp could
-// type, and an option it cannot read leaves the entry point unknown.
-func scriptEntry(exe string, eff []string) error {
-	family := runtimeFamily(exe)
-	opts, known := runtimes[family]
-	if !known {
-		return refuse("agent %s: shp does not know this runtime's options", exe)
-	}
-	unknown := refuse("agent %s: cannot tell its script from its options; pass the script file or module directly", exe)
-	start := 1
-	if sub, ok := subcommands[family]; ok {
-		switch {
-		case len(eff) > 1 && eff[1] == sub.word:
-			start = 2
-		case sub.required:
-			return refuse("agent %s needs %s %s <script>", exe, exe, sub.word)
+	case pythonName.MatchString(exe) && len(rest) > 1 && rest[0] == "-m":
+		rest = rest[1:]
+	case (exe == "deno" || exe == "bun") && len(rest) > 0 && rest[0] == "run":
+		rest = rest[1:]
+		for exe == "deno" && len(rest) > 0 && denoPermission.MatchString(rest[0]) {
+			rest = rest[1:] // permissions take no separate value
 		}
+	case exe == "deno":
+		rest = nil // deno runs a script only with run
 	}
-	for i := start; i < len(eff); i++ {
-		arg := eff[i]
-		switch {
-		case arg == "-":
-			return refuse("agent %s reads its program from stdin, not a script file or module", exe)
-		case arg == "--":
-			if i+1 < len(eff) {
-				return scriptWord(exe, family, eff[i+1])
-			}
-			return unknown
-		case strings.HasPrefix(arg, "--"):
-			name, _, attached := strings.Cut(arg, "=")
-			switch {
-			case slices.Contains(opts.inline, name):
-				return refuse("agent %s runs inline code, not a script file or module", exe)
-			case slices.Contains(opts.interactive, name):
-				return refuse("agent %s runs interactively", exe)
-			case attached || slices.Contains(opts.flags, name):
-			case slices.Contains(opts.operand, name):
-				i++ // its operand
-			default:
-				return unknown
-			}
-		case strings.HasPrefix(arg, "-"):
-			letters := arg[1:]
-			for j, r := range letters {
-				letter := string(r)
-				last := j == len(letters)-1
-				switch {
-				case slices.Contains(opts.inline, letter):
-					return refuse("agent %s runs inline code, not a script file or module", exe)
-				case slices.Contains(opts.interactive, letter):
-					return refuse("agent %s runs interactively", exe)
-				case letter == opts.module && opts.module != "":
-					if !last {
-						return nil // -mname
-					}
-					if i+1 < len(eff) && !strings.HasPrefix(eff[i+1], "-") {
-						return nil
-					}
-					return unknown
-				case slices.Contains(opts.operand, letter):
-					if last {
-						i++ // the next word is its operand
-					}
-				case slices.Contains(opts.flags, letter):
-					continue
-				default:
-					return unknown
-				}
-				break // the rest of the cluster was this option's operand
-			}
-		default:
-			return scriptWord(exe, family, arg)
-		}
-	}
-	return refuse("agent %s needs a script file or module to run, not an interactive prompt", exe)
-}
-
-// scriptWord checks the first word after a runtime's options, the script it
-// runs: any path, but a bare word to bun is one of its own subcommands.
-func scriptWord(exe, family, word string) error {
-	if family == "bun" && !strings.ContainsAny(word, "./") {
-		return refuse("agent %s: %q is a bun subcommand, not a script", exe, word)
+	if len(rest) == 0 || strings.HasPrefix(rest[0], "-") || exe == "bun" && !strings.ContainsAny(rest[0], "./") {
+		return refuse("shp types into %s only when its script comes first (%s); move interpreter options into the environment (NODE_OPTIONS, PYTHON*) or a wrapper script", exe, shellLine(argv))
 	}
 	return nil
 }
@@ -1039,11 +970,6 @@ func (a agent) runsIn(reply map[string]any) bool {
 	name := filepath.Base(eff[0])
 	if shellProgram(name) {
 		return false
-	}
-	if scriptRuntime(name) {
-		if err := scriptEntry(name, eff); err != nil {
-			return false
-		}
 	}
 	actual, ok := asStrings(front["argv"])
 	// An executable script with an interpreter shebang runs under the
@@ -1147,6 +1073,8 @@ func scriptRuntime(name string) bool {
 }
 
 // pythonName is python, python3 or python3.12, not a tool named python-x.
+var denoPermission = regexp.MustCompile(`^(-A|--allow-all|--allow-[a-z]+(=.*)?)$`)
+
 var pythonName = regexp.MustCompile(`^python(\d+(\.\d+)*)?$`)
 
 // launchedPrompt is the first message an older shp gave a task's terminal,
@@ -1238,6 +1166,9 @@ func sayCmd(raw []string) error {
 				legacySession = session
 			}
 		}
+	}
+	if err := typeSafe(argv); err != nil {
+		return refuse("%s: %v; answer in its terminal", id, err)
 	}
 	// Everything is resolved: this read, just before typing, decides.
 	reply, err := hcJSON("get", terminal)

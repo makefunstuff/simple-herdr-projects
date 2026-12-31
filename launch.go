@@ -455,7 +455,7 @@ func workerStage(t task, wf workflow) (string, error) {
 type workerLaunch struct {
 	role, prompt, launchID string
 	argv, labels           []string
-	separate, custom       bool
+	separate               bool
 }
 
 func prepareLaunch(t task, spaceHead header) (workerLaunch, error) {
@@ -474,7 +474,6 @@ func prepareLaunch(t task, spaceHead header) (workerLaunch, error) {
 		if err != nil {
 			return p, err
 		}
-		p.custom = selected.custom
 		p.prompt = workerContract(t, p.launchID) + "\n" + ownInstructions(selected, t, p.launchID)
 	} else {
 		wf, err := workflowForTask(t)
@@ -561,7 +560,7 @@ func launch(spaceHead header, t task, plan workerLaunch) (string, string, error)
 		if saved := cur.head.text("stage"); saved != "" && !plan.separate {
 			stage = saved // one session does every step, and reports which
 		}
-		if cur.head.text("workflow") != "" || cur.head.text("role") != "" || plan.custom {
+		if cur.head.text("workflow") != "" || cur.head.text("role") != "" {
 			cur.head.set("role", stage)
 			cur.head.set("stage", stage)
 		}
@@ -622,21 +621,20 @@ func launch(spaceHead header, t task, plan workerLaunch) (string, string, error)
 		return workspace, terminal, err
 	}
 	worker := agent{argv: plan.argv, folder: expand(t.head.text("worktree"))}
-	var ackPID int
+	attempts := deliveryAttempts
 	if plan.separate {
-		ackPID, err = awaitMessage(terminal, t.id, worker, plan.prompt, successorAttempts, reply)
-		if err != nil {
-			return workspace, terminal, err
-		}
-	} else if ackPID, err = awaitMessage(terminal, t.id, worker, plan.prompt, deliveryAttempts, reply); err != nil {
+		attempts = successorAttempts
+	}
+	delivered, err := awaitMessage(terminal, t.id, worker, plan.prompt, attempts, reply)
+	if err != nil {
 		return workspace, terminal, err
 	}
 	reply, err = hcJSON("get", terminal)
 	if err != nil {
 		return workspace, terminal, err
 	}
-	worker.promptHash, worker.pid = textHash(plan.prompt), ackPID
-	if !worker.runsIn(reply) {
+	worker.promptHash = textHash(plan.prompt)
+	if !delivered.holds(worker, reply) {
 		return workspace, terminal, refuse("%s: the worker is not running the acknowledged agent", t.id)
 	}
 	if len(t.head.list("asks")) > 0 {
@@ -652,8 +650,8 @@ func launch(spaceHead header, t task, plan workerLaunch) (string, string, error)
 	if _, err := update(t.id, func(cur *task) error {
 		cur.head.set("pending_launch", nil)
 		cur.head.set("uncertain", nil)
-		if ackPID > 0 {
-			cur.head.set("agent_pid", json.Number(strconv.Itoa(ackPID)))
+		if delivered.pid > 0 {
+			cur.head.set("agent_pid", json.Number(strconv.Itoa(delivered.pid)))
 		}
 		return nil
 	}); err != nil {

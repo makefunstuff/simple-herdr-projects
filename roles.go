@@ -55,10 +55,9 @@ func embeddedGuide(name string) string {
 // role is a resolved role: its prompt body (frontmatter stripped) and the
 // agent argv its file asked for, or nil.
 type roleDef struct {
-	name   string
-	body   string
-	agent  []string
-	custom bool
+	name  string
+	body  string
+	agent []string
 }
 
 // loadRole resolves a role by name. explicit means the person named it, so a
@@ -107,12 +106,12 @@ func loadRole(name string, explicit bool) (roleDef, error) {
 			if err := checkArgv(name, agent); err != nil {
 				return roleDef{}, err
 			}
-			return roleDef{name: name, body: body, agent: agent, custom: true}, nil
+			return roleDef{name: name, body: body, agent: agent}, nil
 		} else if !strings.HasPrefix(strings.TrimSpace(text), "---") {
 			if strings.TrimSpace(text) == "" {
 				return roleDef{}, refuse("%s: role %s has no prompt", tilde(path), name)
 			}
-			return roleDef{name: name, body: text, custom: true}, nil
+			return roleDef{name: name, body: text}, nil
 		}
 		return roleDef{}, perr
 	}
@@ -130,7 +129,7 @@ func loadRole(name string, explicit bool) (roleDef, error) {
 		text = strings.ReplaceAll(text, "\r\n", "\n")
 		body := stripFrontmatter(text)
 		if strings.TrimSpace(body) != "" && !(body == text && strings.HasPrefix(text, "---\n")) {
-			return roleDef{name: name, body: body, custom: true}, nil
+			return roleDef{name: name, body: body}, nil
 		}
 		if explicit {
 			return roleDef{}, refuse("%s: empty guide or malformed frontmatter", tilde(hcPath))
@@ -698,7 +697,7 @@ func launchNext(t task, wf workflow, r roleDef, argv []string, previous string) 
 		return fail(err)
 	}
 	successor := agent{argv: argv, folder: expand(t.head.text("worktree"))}
-	ackPID, err := awaitMessage(terminal, id, successor, prompt, successorAttempts, tabReply)
+	delivered, err := awaitMessage(terminal, id, successor, prompt, successorAttempts, tabReply)
 	if err != nil {
 		return fail(err)
 	}
@@ -706,11 +705,11 @@ func launchNext(t task, wf workflow, r roleDef, argv []string, previous string) 
 	if err != nil {
 		return fail(err)
 	}
-	successor.promptHash, successor.pid = textHash(prompt), ackPID
-	if !successor.runsIn(live) {
+	successor.promptHash = textHash(prompt)
+	if !delivered.holds(successor, live) {
 		return fail(refuse("%s: the successor is not running the acknowledged agent", id))
 	}
-	pid := ackPID
+	pid := delivered.pid
 	if err := writeArgvFile(launchArgvPath(id, launchID), argv); err != nil {
 		return fail(err)
 	}

@@ -132,7 +132,11 @@ not the task header, so `show` and `list` never print it. An explicit
 `--agent` argv is part of the task header and is visible: never put
 credentials in `--agent`. `shp say` sends an answer only to a confirmed
 running agent; if the terminal is a bare shell, run `shp resume` for a Claude
-agent, or for another agent restart the task as above. After
+agent, or for another agent restart the task as above. It types into an
+interpreter (`node`, `python3`, ...) only when the script comes right after
+it, as in `["node", "agent.js"]`: options there could make it read typed text
+as code, so put them in the environment (`["env", "NODE_OPTIONS=...", "node",
+"agent.js"]`) or a wrapper script. After
 the first independent verdict, use `shp review` for fixes rather than handing
 off again. If the first final review hits the round limit, only the person may
 repeat the final handoff command with `--again`.

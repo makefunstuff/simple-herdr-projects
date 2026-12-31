@@ -58,6 +58,19 @@ func (f *fixture) setHeader(id string, fields map[string]any) {
 	}
 }
 
+// setLaunchArgv replaces the private argv a task's current launch ran.
+func (f *fixture) setLaunchArgv(id string, argv []any) {
+	f.t.Helper()
+	data, err := json.Marshal(argv)
+	if err != nil {
+		f.t.Fatal(err)
+	}
+	path := filepath.Join(f.store, "."+id+".launch-"+fmt.Sprint(f.header(id)["launch_id"])+".argv.json")
+	if err := os.WriteFile(path, data, 0o600); err != nil {
+		f.t.Fatal(err)
+	}
+}
+
 func (f *fixture) unset(name string) {
 	f.t.Helper()
 	if err := os.Remove(filepath.Join(f.state, name)); err != nil {
@@ -1006,29 +1019,14 @@ func TestReviewerOverrideUsesArgvAndPlaceholders(t *testing.T) {
 func TestShellAndInterpreterAgentsAreRejected(t *testing.T) {
 	f := newFixture(t)
 	f.makeSpace("work")
-	for _, agent := range []string{`["nu"]`, `["python3","-q"]`} {
+	for _, agent := range []string{`["nu"]`, `["python3","-","agent.py"]`, `["python3","--","-"]`, `["env","--","FLAG=1","sh"]`} {
 		got := f.refused("add", "Bad agent", "--space", "work", "--agent", agent)
-		if !strings.Contains(got, "shell") && !strings.Contains(got, "script file or module") {
+		if !strings.Contains(got, "shell") && !strings.Contains(got, "stdin") && !strings.Contains(got, "not supported") {
 			t.Errorf("--agent %s: %s", agent, got)
 		}
 	}
 	if exists(f.taskPath("WORK-1")) {
-		t.Fatal("rejected agent still created a task")
-	}
-	// An existing file must not let say paste into an interactive shell.
-	f.writeTask("WORK-1", "---\nid: WORK-1\ntitle: Shell task\nstatus: working\nbranch: task/1-shell\nworktree: ~/.herdr/worktrees/work/task-1-shell\nagent: [\"nu\"]\n---\n")
-	f.worker("WORK-1")
-	f.ok("ask", "WORK-1", "Which check?")
-	f.fact("get.json", map[string]any{"state": "live", "pid": 1,
-		"foreground": map[string]any{"pid": 2, "name": "nu", "argv": []any{"nu"}}})
-	wantIn(t, f.refused("say", "WORK-1", "Use tests"), "interactive shell")
-	if len(f.sent("t9")) != 0 || f.header("WORK-1")["status"] != "needs" {
-		t.Fatal("shell received an answer or closed the ask")
-	}
-	f.setStatus("WORK-1", "todo")
-	wantIn(t, f.refused("start", "WORK-1"), "interactive shell")
-	if countLaunches(f.calls("app.log")) != 0 {
-		t.Errorf("shell agent launched: %v", f.calls("app.log"))
+		t.Error("a refused agent created a task")
 	}
 }
 
@@ -1410,27 +1408,6 @@ func TestTickReportsOrphanCleanupFailure(t *testing.T) {
 	}
 }
 
-func TestEnvTerminatorAndInterpreterOptionRejected(t *testing.T) {
-	f := newFixture(t)
-	f.makeSpace("work")
-	for _, agent := range []string{
-		`["env","--","FLAG=1","sh"]`,
-		`["python3","-W","ignore"]`,
-		`["python3","-q"]`,
-	} {
-		got := f.refused("add", "Bad wrapper", "--space", "work", "--agent", agent)
-		if !strings.Contains(got, "shell") && !strings.Contains(got, "not supported") && !strings.Contains(got, "script") {
-			t.Errorf("--agent %s: %s", agent, got)
-		}
-	}
-	if exists(f.taskPath("WORK-1")) {
-		t.Error("bad wrapper created a task")
-	}
-	okAgent := `["env","--","FLAG=1","pi"]`
-	id := f.addTask("Good env", "--agent", okAgent)
-	f.ok("start", id)
-}
-
 func TestLargeHandoffPassesPathNotContent(t *testing.T) {
 	f, id, handoff := startPlanned(t)
 	big := filepath.Join(f.state, "big-plan.md")
@@ -1788,21 +1765,27 @@ func TestPendingLaunchBlocksSayAndResume(t *testing.T) {
 	}
 }
 
-func TestImplicitCustomWorkerNeedsReviewVerdict(t *testing.T) {
+func TestCustomWorkerGuideKeepsManualRecovery(t *testing.T) {
 	f := newFixture(t)
 	f.makeSpace("work")
 	f.writeStore("roles/worker.md", "Custom worker.\n")
 	id := f.addTask("Implicit custom")
 	f.ok("start", id)
-	if got := f.header(id); got["role"] != "worker" {
-		t.Fatalf("custom implicit worker role not recorded: %v", got)
+	if got := f.header(id); got["role"] != nil || got["stage"] != nil {
+		t.Fatalf("a worker guide made an ordinary task a role task: %v", got)
 	}
-	if err := os.WriteFile(filepath.Join(f.state, "review.md"), []byte("---\nblocker: 0\nmajor: 0\nminor: 0\n---\nClean.\n"), 0o644); err != nil {
+	worktree := f.worktree(id)
+	if err := os.WriteFile(filepath.Join(worktree, "x.txt"), []byte("x\n"), 0o644); err != nil {
 		t.Fatal(err)
 	}
-	wantIn(t, f.refused("reviewed", id, "--report", filepath.Join(f.state, "review.md")), "manual report")
-	f.ok("status", id, "--step", "PAUSED: hold")
-	wantIn(t, f.refused("review", id), "paused")
+	f.gitAt(worktree, "add", ".")
+	f.gitAt(worktree, "-c", "user.name=Test", "-c", "user.email=[EMAIL]", "commit", "-qm", "x")
+	report := filepath.Join(f.state, "manual.md")
+	if err := os.WriteFile(report, []byte("---\nblocker: 0\nmajor: 0\nminor: 0\n---\nClean.\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	f.ok("reviewed", id, "--report", report)
+	wantField(t, f.header(id), "review", float64(1))
 }
 
 func TestStageChangeRefusesUnconfirmedLaunch(t *testing.T) {
@@ -1852,17 +1835,24 @@ func TestWorkspaceFailureWithTerminalKilledKeepsWorkspaceMarker(t *testing.T) {
 	}
 }
 
-func TestValidLauncherOptionsAndIndependentConfig(t *testing.T) {
+func TestInterpreterOptionsLaunchButAreNotTypedInto(t *testing.T) {
 	f := newFixture(t)
 	f.makeSpace("work")
-	f.writeConfig("---\ncoordinator: [\"env\", \"--unset=DEBUG\", \"pi\"]\nworker: [\"node\", \"--no-warnings\", \"agent.js\"]\n---\n")
-	f.writeStore("roles/worker.md", "---\nagent: [\"node\", \"--no-warnings\", \"agent.js\"]\n---\nBuild.\n")
-	id := f.addTask("Valid options")
+	argv := []any{"node", "--trace-deprecation", "agent.js"}
+	f.writeConfig("---\ncoordinator: [\"env\", \"--unset=DEBUG\", \"pi\"]\nworker: [\"node\", \"--trace-deprecation\", \"agent.js\"]\n---\n")
+	id := f.addTask("Unlisted flag")
 	f.ok("start", id)
 	f.worker(id)
 	f.ok("ask", id, "Which check?")
 	f.fact("get.json", map[string]any{"state": "live", "pid": 1,
-		"foreground": map[string]any{"pid": 2, "name": "node", "argv": []any{"node", "--no-warnings", "agent.js"}}})
+		"foreground": map[string]any{"pid": 2, "name": "node", "argv": argv}})
+	wantIn(t, f.refused("say", id, "Use tests"), "script comes first")
+	if len(f.sent("t9")) != 0 || f.header(id)["status"] != "needs" {
+		t.Error("an answer was typed into an interpreter shp cannot read")
+	}
+	f.setLaunchArgv(id, []any{"env", "NODE_OPTIONS=--trace-deprecation", "node", "agent.js"})
+	f.fact("get.json", map[string]any{"state": "live", "pid": 1,
+		"foreground": map[string]any{"pid": 2, "name": "node", "argv": []any{"node", "agent.js"}}})
 	f.ok("say", id, "Use tests")
 }
 
@@ -1879,6 +1869,11 @@ func TestReviewerShellAfterReportStillRecords(t *testing.T) {
 	f.fact("reviewer_shell", true)
 	f.ok("review", id)
 	wantField(t, f.header(id), "review", float64(1))
+	// The same with hc confirming delivery before the reviewer left.
+	f.gitAt(worktree, "-c", "user.name=Test", "-c", "user.email=[EMAIL]", "commit", "--allow-empty", "-qm", "y")
+	f.fact("reviewer_acked", true)
+	f.ok("review", id)
+	wantField(t, f.header(id), "review", float64(2))
 }
 
 func TestEmptyFrontmatterKeepsGuide(t *testing.T) {
@@ -2177,22 +2172,32 @@ func TestLauncherOptionsAreLeftToTheInterpreter(t *testing.T) {
 		`["node","--max-old-space-size=4096","agent.js"]`,
 		`["python3","-X","utf8","agent.py"]`,
 		`["python3","-u","-m","agent"]`,
+		`["node","--require","fs"]`,
 	} {
 		f.ok("add", "Valid "+agent, "--space", "work", "--agent", agent)
 	}
-	for _, agent := range []string{`["env","-0","pi"]`, `["node","--require","fs"]`} {
-		f.refused("add", "Invalid "+agent, "--space", "work", "--agent", agent)
-	}
+	f.refused("add", "Invalid", "--space", "work", "--agent", `["env","-0","pi"]`)
 }
 
-func TestInterpreterOptionOperandIsNotTheScript(t *testing.T) {
-	f := newFixture(t)
-	f.makeSpace("work")
-	wantIn(t, f.refused("add", "Operand", "--space", "work", "--agent", `["python3","-X","agent.py"]`), "script file or module")
-	f.writeTask("WORK-1", "---\nid: WORK-1\ntitle: Operand\nstatus: todo\nbranch: task/1-operand\nworktree: ~/.herdr/worktrees/work/task-1-operand\nagent: [\"python3\", \"-X\", \"agent.py\"]\n---\n")
-	wantIn(t, f.refused("start", "WORK-1"), "script file or module")
-	if countLaunches(f.calls("app.log")) != 0 {
-		t.Error("an interpreter whose script was an option operand launched")
+func TestTypingNeedsTheScriptFirst(t *testing.T) {
+	for _, argv := range [][]any{
+		{"python3", "-X", "agent.py"}, {"python3", "-uX", "agent.py"}, {"python3", "-i", "agent.py"},
+		{"lua", "-i", "agent.lua"}, {"node", "--report-filename", "agent.js"}, {"node", "--env-file-if-exists", "agent.js"},
+		{"python3.12", "-i", "agent.py"}, {"deno", "agent.ts"}, {"bun", "repl"}, {"python3"},
+	} {
+		f := newFixture(t)
+		f.makeSpace("work")
+		id := f.addTask("Waiting", "--agent", `["python3","agent.py"]`)
+		f.ok("start", id)
+		f.worker(id)
+		f.ok("ask", id, "Which check?")
+		f.setLaunchArgv(id, argv)
+		f.fact("get.json", map[string]any{"state": "live", "pid": 1,
+			"foreground": map[string]any{"pid": 2, "name": argv[0], "argv": argv}})
+		wantIn(t, f.refused("say", id, "print(1)"), "script comes first")
+		if len(f.sent("t9")) != 0 || f.header(id)["status"] != "needs" {
+			t.Errorf("%v: text was typed or the ask closed", argv)
+		}
 	}
 }
 
@@ -2283,40 +2288,6 @@ func TestImplementerSkillKnowsSeparateStageOwners(t *testing.T) {
 	for _, want := range []string{"herdr.stage=<stage>", "herdr.launch=<launch_id>", "shp handoff", "--launch <launch_id>"} {
 		wantIn(t, text, want)
 	}
-}
-
-func TestInterpreterStdinAndClusteredOperandsAreRefused(t *testing.T) {
-	f := newFixture(t)
-	f.makeSpace("work")
-	for _, argv := range []string{`["python3","-","agent.py"]`, `["python3","-uX","agent.py"]`, `["python3","-i","agent.py"]`, `["node","-pe","1","agent.js"]`} {
-		f.refused("add", "Stdin", "--space", "work", "--agent", argv)
-	}
-	for _, argv := range []string{`["python3","-u","agent.py"]`, `["python3","-Xdev","agent.py"]`, `["python3","-m","agent"]`, `["node","--require","x","agent.js"]`} {
-		f.ok("add", "Script "+argv, "--space", "work", "--agent", argv)
-	}
-	f.writeTask("WORK-9", "---\nid: WORK-9\ntitle: Stdin\nstatus: todo\nbranch: task/9-stdin\nworktree: ~/.herdr/worktrees/work/task-9-stdin\nagent: [\"python3\", \"-\", \"agent.py\"]\n---\n")
-	wantIn(t, f.refused("start", "WORK-9"), "stdin")
-	if countLaunches(f.calls("app.log")) != 0 {
-		t.Error("an interpreter reading stdin launched")
-	}
-	// A waiting task whose saved agent turns out to read typed input.
-	for _, argv := range [][]any{{"python3", "-uX", "agent.py"}, {"lua", "-i", "agent.lua"}} {
-		id := f.addTask("Waiting", "--agent", `["python3","-u","agent.py"]`)
-		f.setStatus(id, "working")
-		f.worker(id)
-		f.ok("ask", id, "Which check?")
-		f.setHeader(id, map[string]any{"agent": argv})
-		f.fact("get.json", map[string]any{"state": "live", "pid": 1,
-			"foreground": map[string]any{"pid": 2, "name": argv[0], "argv": argv}})
-		got := f.refused("say", id, "print(1)")
-		if !strings.Contains(got, "script file or module") && !strings.Contains(got, "interactively") {
-			t.Errorf("%v: %s", argv, got)
-		}
-		if len(f.sent("t9")) != 0 || f.header(id)["status"] != "needs" {
-			t.Errorf("%v: text was sent to an interpreter reading typed input", argv)
-		}
-	}
-	f.refused("add", "Lua", "--space", "work", "--agent", `["lua","-i","agent.lua"]`)
 }
 
 func TestSayWaitsForResumedDialog(t *testing.T) {
@@ -2416,11 +2387,6 @@ func TestDenoAndBunRunScripts(t *testing.T) {
 			"foreground": map[string]any{"pid": 2, "name": argv[0], "argv": argv}})
 		f.ok("say", id, "Use tests")
 	}
-	f := newFixture(t)
-	f.makeSpace("work")
-	for _, argv := range []string{`["deno"]`, `["deno","agent.ts"]`, `["deno","repl"]`, `["bun","-e","1"]`, `["bun","repl"]`} {
-		f.refused("add", "Runtime", "--space", "work", "--agent", argv)
-	}
 }
 
 func TestRetryWaitsForDialog(t *testing.T) {
@@ -2474,34 +2440,6 @@ func TestIncompleteTerminalListingRefuses(t *testing.T) {
 	wantIn(t, f.refused("retire", id, "planner", launch), "without a state")
 	f.fact("ls.json", map[string]any{"terminals": []any{}})
 	f.ok("retire", id, "planner", launch)
-}
-
-func TestUnknownLongOptionHidesTheScript(t *testing.T) {
-	for _, argv := range [][]any{{"node", "--report-filename", "agent.js"}, {"node", "--env-file-if-exists", "agent.js"}} {
-		f := newFixture(t)
-		f.makeSpace("work")
-		data, _ := json.Marshal(argv)
-		wantIn(t, f.refused("add", "Hidden", "--space", "work", "--agent", string(data)), "cannot tell its script")
-		f.writeTask("WORK-1", "---\nid: WORK-1\ntitle: Hidden\nstatus: todo\nbranch: task/1-hidden\nworktree: ~/.herdr/worktrees/work/task-1-hidden\nagent: "+string(data)+"\n---\n")
-		wantIn(t, f.refused("start", "WORK-1"), "cannot tell its script")
-		if countLaunches(f.calls("app.log")) != 0 {
-			t.Errorf("%v launched", argv)
-		}
-		id := f.addTask("Waiting", "--agent", `["node","agent.js"]`)
-		f.setStatus(id, "working")
-		f.worker(id)
-		f.ok("ask", id, "Which check?")
-		f.setHeader(id, map[string]any{"agent": argv})
-		f.fact("get.json", map[string]any{"state": "live", "pid": 1,
-			"foreground": map[string]any{"pid": 2, "name": "node", "argv": argv}})
-		wantIn(t, f.refused("say", id, "console.log(1)"), "cannot tell its script")
-		if len(f.sent("t9")) != 0 || f.header(id)["status"] != "needs" {
-			t.Errorf("%v: text was sent or the ask closed", argv)
-		}
-	}
-	f := newFixture(t)
-	f.makeSpace("work")
-	f.ok("add", "Attached", "--space", "work", "--agent", `["node","--report-filename=r.json","agent.js"]`)
 }
 
 func TestFastReviewerAfterFailedAckIsNotRecorded(t *testing.T) {
@@ -2659,9 +2597,13 @@ func TestUnlabelledAssistantBlocksASecondStart(t *testing.T) {
 func TestPythonPrefixedToolIsNotAnInterpreter(t *testing.T) {
 	f := newFixture(t)
 	f.makeSpace("work")
-	f.ok("add", "Tool", "--space", "work", "--agent", `["python-agent","--model","example"]`)
-	f.refused("add", "Versioned", "--space", "work", "--agent", `["python3.12","-i","agent.py"]`)
-	f.ok("add", "Versioned script", "--space", "work", "--agent", `["python3.12","agent.py"]`)
+	id := f.addTask("Tool", "--agent", `["python-agent","--model","example"]`)
+	f.ok("start", id)
+	f.worker(id)
+	f.ok("ask", id, "Which?")
+	f.fact("get.json", map[string]any{"state": "live", "pid": 1,
+		"foreground": map[string]any{"pid": 2, "name": "python-agent", "argv": []any{"python-agent", "--model", "example"}}})
+	f.ok("say", id, "This")
 }
 
 func TestLaunchAckDoesNotOutliveATerminalFailure(t *testing.T) {
@@ -2744,7 +2686,6 @@ func TestExtensionlessScriptAgent(t *testing.T) {
 	f.fact("get.json", map[string]any{"state": "live", "pid": 1,
 		"foreground": map[string]any{"pid": 2, "name": "python3", "argv": argv}})
 	f.ok("say", id, "Use tests")
-	f.refused("add", "Bun subcommand", "--space", "work", "--agent", `["bun","repl"]`)
 }
 
 func TestReviewPromptQuotesChecks(t *testing.T) {
@@ -2805,4 +2746,31 @@ func TestThreeStagesRetireOnlyTheirPredecessor(t *testing.T) {
 	if !hasCall(f.calls("hc.log"), "send", "--", "t12", "This") {
 		t.Error("the answer did not reach the last stage")
 	}
+}
+
+func TestLateFailureReportBlocksTheTransfer(t *testing.T) {
+	agent := map[string]any{"state": "live", "pid": 1, "foreground": map[string]any{"pid": 2, "name": "pi"}}
+	failed := map[string]any{"state": "live", "pid": 1, "foreground": map[string]any{"pid": 2, "name": "pi"},
+		"first_message": map[string]any{"sent": false}}
+	t.Run("handoff", func(t *testing.T) {
+		f, id, handoff := startPlanned(t)
+		before := f.header(id)
+		f.fact("launch_acked", true)
+		f.fact("get_sequence.json", []any{agent, failed})
+		f.refused(handoff...)
+		for _, key := range []string{"stage", "launch_id"} {
+			wantField(t, f.header(id), key, before[key])
+		}
+	})
+	t.Run("start", func(t *testing.T) {
+		f := newFixture(t)
+		f.makeSpace("work")
+		id := f.addTask("Late failure")
+		f.fact("launch_acked", true)
+		f.fact("get_sequence.json", []any{agent, failed})
+		f.refused("start", id)
+		if got := f.header(id); got["status"] == "working" && got["pending_launch"] == nil {
+			t.Fatalf("a failed delivery became the owner: %v", got)
+		}
+	})
 }

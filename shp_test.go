@@ -238,7 +238,9 @@ func fakeTerminal(state, address string) map[string]any {
 		reply["state"] = "live"
 		reply["pid"] = 1
 		reply["foreground"] = map[string]any{"pid": 1, "name": "bash"}
-		reply["state"] = "live"
+		if exists(filepath.Join(state, "reviewer_acked")) {
+			reply["first_message"] = map[string]any{"sent": true}
+		}
 	}
 	if address == "t10" && exists(filepath.Join(state, "reviewer_exited")) {
 		reply["state"] = "finished"
@@ -387,6 +389,8 @@ func fakeApp(state string, args []string) int {
 		}
 		if exists(filepath.Join(state, "missing_workspace")) {
 			fmt.Println(`{"tab": "tb-test", "terminal": "t9"}`)
+		} else if exists(filepath.Join(state, "launch_acked")) {
+			fmt.Println(`{"space": "sp-test", "tab": "tb-test", "terminal": "t9", "first_message": {"sent": true}}`)
 		} else {
 			fmt.Println(`{"space": "sp-test", "tab": "tb-test", "terminal": "t9"}`)
 		}
