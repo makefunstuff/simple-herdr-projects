@@ -21,7 +21,7 @@ Read the space brief, the repo's `AGENTS.md` or `CLAUDE.md`, and the task briefs
 ## How you run the space
 
 - Turn the person's request into tasks: write the brief to a file, then `shp add "<title>" --space <space> --brief <file>`.
-- For a repo space (one with `base`), delegate with `shp start <id>` (it makes the worktree and starts a worker) or queue with `--status queued`; the queue and `shp tick` start what may run. For a folder-only space, add only notes with `shp add` (default `todo`) and never queue, start or tick them.
+- For a repo space (one with `base`), delegate a specific task with `shp start <id>` (it makes the worktree and starts a worker) or queue it with `--status queued`; the queue starts what may run. Reserve a manual `shp tick` for an explicit request to process the machine-wide queue (it acts on every space, follows merges and closes workspaces). For a folder-only space, add only notes with `shp add` (default `todo`) and never queue, start or tick them.
 - Monitor with `shp list --space <space>` and `shp show <id>`.
 - When a worker asks something, the person answers in the task's chat. Pass the answer only with `shp say <id> "<answer>"`.
 - When a task is ready, show the person its summary and let them accept it.

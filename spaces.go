@@ -67,15 +67,23 @@ func loadSpace(name string) (string, header, string, error) {
 	if err != nil {
 		return "", header{}, "", err
 	}
-	if err := checkFields(path, head, spaceRules); err != nil {
+	if err := checkSpace(path, head); err != nil {
 		return "", header{}, "", err
+	}
+	return path, head, body, nil
+}
+
+// checkSpace checks a space header's fields and that it names a folder and prefix.
+func checkSpace(path string, head header) error {
+	if err := checkFields(path, head, spaceRules); err != nil {
+		return err
 	}
 	for _, key := range []string{"folder", "prefix"} {
 		if head.text(key) == "" {
-			return "", header{}, "", refuse("%s has no %s", tilde(path), key)
+			return refuse("%s has no %s", tilde(path), key)
 		}
 	}
-	return path, head, body, nil
+	return nil
 }
 
 // needRepo refuses a space that is not a git repo: it has no base branch.
@@ -288,7 +296,35 @@ func spaceConfigure(raw []string) error {
 		}
 		defer unlock()
 	}
-	path, head, body, err := loadSpace(name)
+	load := func() (string, header, string, error) {
+		if !update {
+			return loadSpace(name)
+		}
+		path := spacePath(name)
+		if !isFile(path) {
+			return "", header{}, "", refuse("there is no space %s", name)
+		}
+		head, body, err := parseFile(path)
+		if err != nil {
+			return "", header{}, "", err
+		}
+		for _, role := range roles {
+			words, given := set[role]
+			if !given {
+				continue
+			}
+			if words == nil {
+				removeField(&head, role)
+				continue
+			}
+			head.set(role, words)
+		}
+		if err := checkSpace(path, head); err != nil {
+			return "", header{}, "", err
+		}
+		return path, head, body, nil
+	}
+	path, head, body, err := load()
 	if err != nil {
 		return err
 	}
@@ -301,23 +337,10 @@ func spaceConfigure(raw []string) error {
 	if err != nil {
 		return err
 	}
-	if !update {
-		printSpaceRoles(name, head, cfg)
-		return nil
-	}
-	for _, role := range roles {
-		words, given := set[role]
-		if !given {
-			continue
+	if update {
+		if err := writeText(path, render(head, body)); err != nil {
+			return err
 		}
-		if words == nil {
-			removeField(&head, role)
-			continue
-		}
-		head.set(role, words)
-	}
-	if err := writeText(path, render(head, body)); err != nil {
-		return err
 	}
 	printSpaceRoles(name, head, cfg)
 	return nil

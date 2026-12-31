@@ -20,7 +20,8 @@ Read the task file, the space brief, the repo's `AGENTS.md` or `CLAUDE.md`, and 
 ## Verify the checkout before reviewing
 
 - In the task `worktree`, check that `git rev-parse --abbrev-ref HEAD` equals the task header's `branch` and that `git status --porcelain` is empty. If not, stop and report that the checkout is not the assigned branch or has uncommitted changes; do not review it.
-- Pin the commit you are reviewing. If the request names a commit (or the reviewer prompt supplies one), resolve it (`git rev-parse --verify <commit>^{commit}`) and compare it with `HEAD`; if it differs from `HEAD`, stop and say the worktree is at `HEAD`, not the requested commit, before running anything. Use the current `HEAD` as the default only when no commit was supplied. The task header's `reviewed_commit` describes a previous round, not a target.
+- Arguments are the task ID, an optional report path as the second positional argument, and an optional named commit `--commit <sha>`. If a second argument could be either a commit or a path, ask the person before reviewing or writing.
+- Pin the commit you are reviewing. If `--commit <sha>` is given (or the reviewer prompt supplies a commit), resolve it (`git rev-parse --verify <commit>^{commit}`) and compare it with `HEAD`; if it differs from `HEAD`, stop and say the worktree is at `HEAD`, not the requested commit, before running anything. Use the current `HEAD` as the default only when no commit was supplied. The task header's `reviewed_commit` describes a previous round, not a target.
 - Use the space header's `base` branch, not a guessed one.
 - Run checks only in that clean checkout at the pinned commit. After the checks, run `git rev-parse HEAD` again; if it changed, stop and report that the work moved during review rather than mixing commits.
 
@@ -48,8 +49,9 @@ Read the task file, the space brief, the repo's `AGENTS.md` or `CLAUDE.md`, and 
 
 ## Examples
 
-- `/reviewer-mode WORK-3` or `/reviewer-mode WORK-3 <commit>`: read task WORK-3, verify its branch and clean worktree, check any named commit equals `HEAD` (else stop), review `git diff <space base>...<pinned>` in its worktree, run its checks, and report blocker/major/minor findings (and write the report file only if asked).
+- `/reviewer-mode WORK-3` or `/reviewer-mode WORK-3 --commit <sha>`: read task WORK-3, verify its branch and clean worktree, check the named commit equals `HEAD` (else stop), review `git diff <space base>...<pinned>` in its worktree, run its checks, and report blocker/major/minor findings.
+- `/reviewer-mode WORK-3 /tmp/report.md` writes the requested report there; the second positional argument is always the report path, never a commit.
 - `/reviewer-mode` inside the task worktree: resolve WORK-3 from its worktree header and review it.
-- `/reviewer-mode WORK-3 /tmp/report.md`: write the requested report to that path with the `blocker`/`major`/`minor` header.
+- `/reviewer-mode WORK-3 /tmp/report.md`: write the requested report to that path with the `blocker`/`major`/`minor` header (never treat that second argument as a commit).
 - `/reviewer-mode` with no task in the repo root: ask which task to review.
 - `/reviewer-mode` on work you wrote: refuse as self-review and ask for an independent reviewer.

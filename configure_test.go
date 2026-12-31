@@ -178,6 +178,34 @@ func TestSpaceConfigure(t *testing.T) {
 		}
 	})
 
+	t.Run("configure can repair a malformed override but refuses unrelated bad fields", func(t *testing.T) {
+		f := newFixture(t)
+		f.makeSpace("work")
+		path := filepath.Join(f.store, "spaces", "work.md")
+		text := string(mustRead(t, path))
+		write := func(field string) {
+			if err := os.WriteFile(path, []byte(strings.Replace(text, "herdr_space:", field+"\nherdr_space:", 1)), 0o644); err != nil {
+				t.Fatal(err)
+			}
+		}
+		write(`worker: []`)
+		if got := f.refused("space", "configure", "work"); !strings.Contains(got, "worker is an argv list") {
+			t.Errorf("read-only validation became lenient: %q", got)
+		}
+		f.ok("space", "configure", "work", "--clear-worker", "--expect-folder", f.repo)
+		if _, ok := f.spaceHeader("work")["worker"]; ok {
+			t.Errorf("malformed worker was not cleared")
+		}
+		write(`worker: []
+checks: "not a list"`)
+		before := string(mustRead(t, path))
+		got := f.refused("space", "configure", "work", "--worker", `["claude"]`)
+		wantIn(t, got, "checks is argv lists")
+		if after := string(mustRead(t, path)); after != before {
+			t.Errorf("configure wrote despite an unrelated malformed field:\n%s", after)
+		}
+	})
+
 	t.Run("malformed stored overrides fail before launch, resume or review", func(t *testing.T) {
 		f := newFixture(t)
 		f.writeConfig("---\nworker: [\"pi\"]\nreviewer: [\"pi\"]\ncoordinator: [\"pi\"]\n---\n")
