@@ -571,9 +571,9 @@ func launchPrompt(t task, taskArgv []string, launchID string) (string, []string,
 			}
 			previous = string(data)
 		}
-		return stepPrompt(t, saved, previous, saved == lastWorkingStep(wf), launchID), []string{"herdr.role=" + saved, "herdr.stage=" + saved}, nil
+		return stepPrompt(t, saved, previous, saved == lastWorkingStep(wf), launchID, ""), []string{"herdr.role=" + saved, "herdr.stage=" + saved}, nil
 	}
-	return stepPrompt(t, first, "", first == lastWorkingStep(wf), launchID), []string{"herdr.role=" + first, "herdr.stage=" + first}, nil
+	return stepPrompt(t, first, "", first == lastWorkingStep(wf), launchID, ""), []string{"herdr.role=" + first, "herdr.stage=" + first}, nil
 }
 
 // release undoes a failed launch: it closes the space and puts the task back,

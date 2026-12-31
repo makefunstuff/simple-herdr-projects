@@ -249,12 +249,15 @@ func workerContract(t task) string {
 }
 
 // stepPrompt is the first message for one step of a separate workflow.
-func stepPrompt(t task, step string, previous string, final bool, launchID string) string {
+func stepPrompt(t task, step string, previous string, final bool, launchID string, prevStage string) string {
 	r, err := loadRole(step, true)
 	if err != nil {
 		return ""
 	}
 	var head string
+	if prevStage != "" {
+		head = fmt.Sprintf("First, retire your predecessor: shp retire %s %s\n", t.id, prevStage)
+	}
 	if step == "worker" {
 		head = fmt.Sprintf("You are the worker for task %s in space %s.\n"+
 			"Work only in %s on branch %s; do not start other agents.\n"+
@@ -547,7 +550,7 @@ func launchNext(id string, wf workflow, index int, token string) error {
 	if err != nil {
 		return err
 	}
-	prompt := stepPrompt(t, step, previous, step == lastWorkingStep(wf), launchID)
+	prompt := stepPrompt(t, step, previous, step == lastWorkingStep(wf), launchID, wf.steps[index-1])
 	prevLaunchID := t.head.text("launch_id")
 	terminal, err := openStepTab(t, step, argv, workspace)
 	if err != nil {
@@ -598,15 +601,9 @@ func launchNext(id string, wf workflow, index int, token string) error {
 		})
 		return err
 	}
-	// Retire the outgoing owner before the successor gets its prompt.
-	prev, err := liveTerminals("herdr.task="+t.id, "herdr.stage="+wf.steps[index-1])
-	if err != nil {
-		return rollback(err)
-	}
-	kill(prev)
-	if still, err := liveTerminals("herdr.task="+t.id, "herdr.stage="+wf.steps[index-1]); err != nil || len(still) > 0 {
-		return rollback(refuse("%s: the previous %s agent did not relinquish control", t.id, wf.steps[index-1]))
-	}
+	// The successor retires the outgoing owner on its first instruction:
+	// shp handoff itself runs inside the outgoing tab, so it cannot kill
+	// that tab before delivering the prompt.
 	if _, _, err := run("hc", "send", "--", terminal, prompt); err != nil {
 		return rollback(refuse("%s: the %s prompt did not go in: %s", t.id, step, reason(err.Error(), "")))
 	}
@@ -663,4 +660,27 @@ func reconcilePending(id string) {
 			return nil
 		})
 	}
+}
+
+// retireCmd ends a previous stage's terminals once the successor owns the
+// task. The successor runs it first, from its own prompt.
+func retireCmd(raw []string) error {
+	if len(raw) != 2 {
+		return usage("retire takes a task id and a stage")
+	}
+	id, stage := raw[0], raw[1]
+	t, err := loadTask(id)
+	if err != nil {
+		return err
+	}
+	if stage == t.head.text("stage") {
+		return refuse("%s is still the current stage; nothing to retire", stage)
+	}
+	alive, err := liveTerminals("herdr.task="+id, "herdr.stage="+stage)
+	if err != nil {
+		return err
+	}
+	kill(alive)
+	fmt.Printf("%s: retired %d %s terminal(s)\n", id, len(alive), stage)
+	return nil
 }
