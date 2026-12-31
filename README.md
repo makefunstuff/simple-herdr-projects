@@ -122,7 +122,7 @@ To identify the guide, check `~/.herdr/simple/roles/<name>.md` first, then
 uses the embedded guide. Move overrides aside to try a shipped guide without
 losing any edits. Single mode uses the first step's agent unless overridden
 with `--agent`; separate mode takes argv from each role or the worker config
-and rejects `--agent`. A running agent is resumed or answered with the argv it
+and rejects `--agent`. An Assistant takes its space's `coordinator` override first, then `roles/assistant.md`, then `config.md`'s coordinator. A running agent is resumed or answered with the argv it
 was launched with, even if its role file changes later; edits apply on the next
 launch. Old shipped worker guides can stay in `~/.config/herdr-core/templates`;
 their lifecycle lines are skipped in newer prompts, while your own additions

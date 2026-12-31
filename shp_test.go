@@ -186,7 +186,11 @@ func fakeTerminal(state, address string) map[string]any {
 	}
 	slowClaude := exists(filepath.Join(state, "claude_slow")) && !exists(filepath.Join(state, "claude-ready"))
 	if exists(filepath.Join(state, "claude-in-"+address)) && !slowClaude {
-		reply["foreground"] = map[string]any{"pid": 2, "name": "claude"}
+		if exists(filepath.Join(state, "claude_conflict")) {
+			reply["foreground"] = map[string]any{"pid": 2, "name": "nu"}
+		} else {
+			reply["foreground"] = map[string]any{"pid": 2, "name": "claude"}
+		}
 		reply["status"] = map[string]any{"app": "claude-code"}
 	}
 	if address == "t11" && exists(filepath.Join(state, "successor_exits")) {

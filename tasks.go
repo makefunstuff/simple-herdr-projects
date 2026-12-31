@@ -612,6 +612,13 @@ func askTime() string {
 
 // Require a positively identified foreground agent rather than treating any
 // live terminal (including editors and nested shells) as a message target.
+const (
+	// deliveryAttempts bounds waiting for a first-message acknowledgement.
+	deliveryAttempts = 4
+	// successorAttempts gives a new workflow stage longer to start.
+	successorAttempts = 30
+)
+
 func awaitMessage(terminal, id string, argv []string, text string, attempts int) error {
 	var first map[string]any
 	var lastReason string
@@ -725,6 +732,9 @@ func unwrapEnv(argv []string) ([]string, error) {
 			rest = rest[1:]
 			continue
 		}
+		if filepath.Base(rest[0]) == "env" {
+			return unwrapEnv(rest)
+		}
 		return rest, nil
 	}
 	return nil, refuse("env has no command")
@@ -769,10 +779,6 @@ func textHash(text string) string {
 	return hex.EncodeToString(sum[:])
 }
 
-func agentForeground(reply map[string]any, argv []string) bool {
-	return agentForegroundFor(reply, argv, "", "", "", "")
-}
-
 // agentForegroundFor accepts a foreground matching argv's executable and
 // prefix, followed only by the known prompt or a resumed session.
 func agentForegroundFor(reply map[string]any, argv []string, promptHash, resumedSession, legacyOpening, legacySession string) bool {
@@ -813,6 +819,8 @@ func agentForegroundFor(reply map[string]any, argv []string, promptHash, resumed
 	case len(rest) == 1 && promptHash != "" && textHash(rest[0]) == promptHash:
 		return true
 	case len(rest) == 1 && legacyOpening != "" && strings.HasPrefix(rest[0], legacyOpening):
+		return true
+	case legacyOpening != "" && !slices.Contains(rest, "--resume"):
 		return true
 	case len(rest) == 2 && rest[0] == "--resume" && rest[1] != "":
 		if resumedSession != "" {

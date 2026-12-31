@@ -416,6 +416,9 @@ func handoffCmd(raw []string) error {
 	if paused(t.head.text("step")) || len(t.head.list("asks")) > 0 {
 		return refuse("%s is paused or waiting for an answer; resolve that before handing off", t.id)
 	}
+	if err := launchConfirmed(t); err != nil {
+		return err
+	}
 	if wantStage == "reviewer" {
 		return refuse("%s: reviewer is not a handoff step; the implementer hands off, then shp reviews", t.id)
 	}
@@ -558,9 +561,6 @@ func launchNext(t task, wf workflow, r roleDef, argv []string, previous string) 
 	if err != nil {
 		return err
 	}
-	if err := writeArgvFile(launchArgvPath(id, launchID), argv); err != nil {
-		return err
-	}
 	prompt := stepPrompt(t, r, previous, step == lastWorkingStep(wf), launchID, previousStage)
 	prevLaunchID := t.head.text("launch_id")
 	// Record the pending successor before asking Herdr for its tab, so a
@@ -608,7 +608,10 @@ func launchNext(t task, wf workflow, r roleDef, argv []string, previous string) 
 	if _, err := hc("label", terminal, "herdr.task="+t.id, "herdr.role="+step, "herdr.stage="+step, "herdr.launch="+launchID); err != nil {
 		return fail(err)
 	}
-	if err := awaitStagePrompt(terminal, id, argv, prompt); err != nil {
+	if err := awaitMessage(terminal, id, argv, prompt, successorAttempts); err != nil {
+		return fail(err)
+	}
+	if err := writeArgvFile(launchArgvPath(id, launchID), argv); err != nil {
 		return fail(err)
 	}
 	if _, err := update(id, func(cur *task) error {
@@ -690,12 +693,6 @@ func openStepTab(t task, step string, argv []string, workspace, prompt string) (
 		return "", refuse("herdr-app made no terminal for %s's %s step", t.id, step)
 	}
 	return terminal, nil
-}
-
-// Await acknowledgement from the launcher itself. A generic live terminal
-// could be a shell; never fall back to typing the handoff into it.
-func awaitStagePrompt(terminal, id string, argv []string, text string) error {
-	return awaitMessage(terminal, id, argv, text, 30)
 }
 
 func stopStage(id, stage, launch string) error {

@@ -190,12 +190,6 @@ func makeWorktree(spaceHead header, t task) error {
 	return err
 }
 
-// deliver waits for native delivery to settle, checking that the agent shp
-// launched is running. It never types a task into a terminal.
-func deliver(terminal, id string, argv []string, text string) error {
-	return awaitMessage(terminal, id, argv, text, 4)
-}
-
 // start makes the worktree and launches the worker; a queued start also takes a slot.
 func start(id string, queued bool) (task, error) {
 	operation, err := taskOperation(id)
@@ -598,7 +592,6 @@ func launch(spaceHead header, t task, plan workerLaunch) (string, string, error)
 		}
 		cur.head.set("workspace", recorded)
 		cur.head.set("orphan", nil)
-		cur.head.set("pending_launch", nil)
 		cur.head.set("prompt_sha", textHash(plan.prompt))
 		cur.head.set("resumed_session", nil)
 		return nil
@@ -606,10 +599,10 @@ func launch(spaceHead header, t task, plan workerLaunch) (string, string, error)
 		return workspace, terminal, err
 	}
 	if plan.separate {
-		if err := awaitStagePrompt(terminal, t.id, plan.argv, plan.prompt); err != nil {
+		if err := awaitMessage(terminal, t.id, plan.argv, plan.prompt, successorAttempts); err != nil {
 			return workspace, terminal, err
 		}
-	} else if err := deliver(terminal, t.id, plan.argv, plan.prompt); err != nil {
+	} else if err := awaitMessage(terminal, t.id, plan.argv, plan.prompt, deliveryAttempts); err != nil {
 		return workspace, terminal, err
 	}
 	reply, err = hcJSON("get", terminal)
@@ -628,6 +621,13 @@ func launch(spaceHead header, t task, plan workerLaunch) (string, string, error)
 		}); err != nil {
 			return workspace, terminal, err
 		}
+	}
+	if _, err := update(t.id, func(cur *task) error {
+		cur.head.set("pending_launch", nil)
+		cur.head.set("uncertain", nil)
+		return nil
+	}); err != nil {
+		return workspace, terminal, err
 	}
 	if workspace != "" {
 		openTaskTabs(t, workspace)
@@ -689,6 +689,14 @@ func noOrphan(t task) error {
 	}
 	if err := confirmStopped(terminal); err != nil {
 		return refuse("%s: an unfinished launch left terminal %s: %v", t.id, terminal, err)
+	}
+	return nil
+}
+
+// launchConfirmed refuses work on a task whose launch was never confirmed.
+func launchConfirmed(t task) error {
+	if t.head.text("pending_launch") != "" || t.head.text("uncertain") != "" || t.head.text("orphan") != "" {
+		return refuse("%s: its launch is not confirmed; check Herdr for its workspace or tab, close it, then clear pending_launch, uncertain and orphan in %s and restart", t.id, tilde(t.path))
 	}
 	return nil
 }
@@ -782,7 +790,7 @@ func release(before task, previous, workspace, terminal, launchID string) error 
 	if err != nil {
 		return err
 	}
-	if t.head.text("status") != "working" {
+	if t.head.text("launch_id") != launchID {
 		return nil
 	}
 	for _, key := range []string{"workspace", "role", "stage", "launch_id", "orphan", "pending_launch", "prompt_sha", "resumed_session"} {
@@ -797,7 +805,9 @@ func release(before task, previous, workspace, terminal, launchID string) error 
 			}
 		}
 	}
-	t.head.set("status", previous)
+	if t.head.text("status") == "working" {
+		t.head.set("status", previous)
+	}
 	if err := writeText(t.path, render(t.head, t.body)); err != nil {
 		return err
 	}
@@ -866,8 +876,12 @@ func tickCmd(raw []string) error {
 			}
 			// Another tick may hold this task's launch; report errors only
 			// for work still waiting or left in an unknown state.
+			if strings.Contains(err.Error(), "operation in progress") {
+				continue
+			}
 			if current, readErr := loadTask(t.id); readErr == nil &&
-				(current.head.text("status") == "queued" || current.head.text("uncertain") != "" || current.head.text("orphan") != "") {
+				(current.head.text("status") == "queued" || current.head.text("uncertain") != "" ||
+					current.head.text("orphan") != "" || current.head.text("pending_launch") != "") {
 				fmt.Fprintf(os.Stderr, "shp: %v\n", err)
 				problems = append(problems, err)
 			}

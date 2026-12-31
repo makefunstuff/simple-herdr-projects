@@ -1619,3 +1619,94 @@ func TestFailureMarkersDoNotLeakLauncherDiagnostics(t *testing.T) {
 		t.Fatalf("unsafe uncertain marker: %v", header)
 	}
 }
+
+func TestFailedLaunchBlocksHandoffAndReview(t *testing.T) {
+	f := newFixture(t)
+	f.makeSpace("work")
+	f.writeStore("workflows/one.md", "---\nsteps: [\"worker\"]\n---\n")
+	id := f.addTask("Unconfirmed", "--workflow", "one")
+	f.fact("label_fails", true)
+	f.fact("ls.json", map[string]any{"terminals": []any{map[string]any{"address": "t9", "state": "live"}}})
+	f.refused("start", id)
+	plan := filepath.Join(f.state, "plan.md")
+	os.WriteFile(plan, []byte("p\n"), 0o644)
+	launch := fmt.Sprint(f.header(id)["launch_id"])
+	wantIn(t, f.refused("handoff", id, "--stage", "worker", "--launch", launch, "--file", plan), "not confirmed")
+	wantIn(t, f.refused("review", id), "not confirmed")
+	wantIn(t, f.refused("ready", id), "not confirmed")
+}
+
+func TestConflictingReviewerDeliveryRejectsReport(t *testing.T) {
+	f := newFixture(t)
+	f.makeSpace("work")
+	id := f.addTask("Reviewer conflict")
+	f.ok("start", id)
+	worktree := f.worktree(id)
+	os.WriteFile(filepath.Join(worktree, "x.txt"), []byte("x\n"), 0o644)
+	f.gitAt(worktree, "add", ".")
+	f.gitAt(worktree, "-c", "user.name=Test", "-c", "user.email=[EMAIL]", "commit", "-qm", "x")
+	os.WriteFile(filepath.Join(f.state, "review.md"), []byte("---\nblocker: 0\nmajor: 0\nminor: 0\n---\nClean.\n"), 0o644)
+	f.fact("get.json", map[string]any{"state": "live", "pid": 1,
+		"foreground":    map[string]any{"pid": 2, "name": "bash"},
+		"first_message": map[string]any{"sent": false}})
+	got := f.refused("review", id)
+	if !strings.Contains(got, "first message") {
+		t.Fatalf("contradictory reviewer delivery: %s", got)
+	}
+	if f.header(id)["review"] != nil {
+		t.Fatalf("contradictory delivery recorded a round: %v", f.header(id))
+	}
+}
+
+func TestTickReportsWorkspaceOnlyPartialFailure(t *testing.T) {
+	f := newFixture(t)
+	f.makeSpace("work")
+	id := f.addTask("Tick partial workspace", "--status", "queued")
+	f.fact("workspace_only_error", true)
+	f.fact("spaces.json", map[string]any{"spaces": []any{map[string]any{"id": "sp-test", "folder": f.repo}}})
+	got := f.shp("", "tick")
+	if got.code != 1 || (!strings.Contains(got.stderr, "still open") && !strings.Contains(got.stderr, "partial workspace")) {
+		t.Fatalf("tick partial workspace: %+v", got)
+	}
+	if header := f.header(id); header["status"] != "working" || header["pending_launch"] == nil {
+		t.Fatalf("partial workspace state: %v", header)
+	}
+}
+
+func TestNestedEnvRejectedBeforeTask(t *testing.T) {
+	f := newFixture(t)
+	f.makeSpace("work")
+	got := f.refused("add", "Nested env", "--space", "work", "--agent", `["env","env","sh","-c","echo example"]`)
+	if !strings.Contains(got, "shell") {
+		t.Errorf("nested env: %s", got)
+	}
+	if exists(f.taskPath("WORK-1")) {
+		t.Error("nested env created a task")
+	}
+}
+
+func TestResumeRejectsConflictingForeground(t *testing.T) {
+	f := newFixture(t)
+	f.writeConfig(claudeConfig)
+	f.makeSpace("work")
+	id := f.addTask("Resume conflict")
+	f.setStatus(id, "working")
+	worktree := f.worktree(id)
+	if err := os.MkdirAll(worktree, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	f.transcript(worktree, "s-worker", "You are the worker for task "+id+" in space work.", time.Hour)
+	f.fact("ls.json", map[string]any{"terminals": []any{
+		shell("t6", map[string]any{"herdr.role": "worker", "herdr.task": id}),
+	}})
+	f.fact("claude_conflict", true)
+	got := f.shp("", "resume")
+	if got.code != 1 || !strings.Contains(got.stdout, "not running the resumed session") {
+		t.Fatalf("resume conflict: %+v", got)
+	}
+	for _, sent := range f.sent("t6") {
+		if strings.Contains(sent, "The machine restarted") {
+			t.Errorf("restart message went to a conflicting foreground: %q", sent)
+		}
+	}
+}

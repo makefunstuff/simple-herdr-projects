@@ -136,11 +136,14 @@ func runReview(id string, again, finalHandoff bool, reviewer roleDef, cfg header
 	if _, err := hc("label", terminal, "herdr.task="+id, "herdr.role=reviewer"); err != nil {
 		return cleanupTerminal(terminal, err)
 	}
-	if err := deliver(terminal, id, reviewerArgv, prompt); err != nil && !isFile(report) {
-		if strings.Contains(err.Error(), "exited right after launch") {
+	if err := awaitMessage(terminal, id, reviewerArgv, prompt, deliveryAttempts); err != nil {
+		if isFile(report) && reviewerExitedAfterDelivery(terminal) {
+			// A fast reviewer wrote its report and exited; that delivery is confirmed.
+		} else if strings.Contains(err.Error(), "exited right after launch") && !isFile(report) {
 			return refuse("the reviewer in %s ended without writing %s; no round recorded", terminal, report)
+		} else {
+			return cleanupTerminal(terminal, err)
 		}
-		return cleanupTerminal(terminal, err)
 	}
 	kill(previous)
 	fmt.Printf("%s: round %d is with the reviewer in %s\n", id, round, terminal)
@@ -208,6 +211,18 @@ func awaitReport(terminal, report string, argv []string, prompt string) error {
 	return nil
 }
 
+// reviewerExitedAfterDelivery accepts a finished reviewer only when its first
+// message was confirmed delivered.
+func reviewerExitedAfterDelivery(terminal string) bool {
+	reply, err := hcJSON("get", terminal)
+	if err != nil || reply["state"] == "live" {
+		return false
+	}
+	ack, _ := reply["first_message"].(map[string]any)
+	sent, _ := ack["sent"].(bool)
+	return sent
+}
+
 // reviewerWait waits once on a reviewer, refusing one that has ended.
 func reviewerWait(terminal, report string, argv []string, promptHash string) error {
 	reply, err := hcJSON("get", terminal)
@@ -227,6 +242,9 @@ func reviewerWait(terminal, report string, argv []string, promptHash string) err
 // Role and workflow tasks cannot advance while paused. In separate mode the last
 // working stage must also have recorded an independent final-handoff verdict.
 func workflowGate(t task) error {
+	if err := launchConfirmed(t); err != nil {
+		return err
+	}
 	if t.head.text("workflow") == "" {
 		if t.head.text("role") == "" {
 			return nil
@@ -312,7 +330,7 @@ func reviewable(t task) error {
 	if status := t.head.text("status"); status != "working" {
 		return refuse("%s is %s; only working tasks are reviewed", t.id, status)
 	}
-	return nil
+	return launchConfirmed(t)
 }
 
 // recordRound copies a report beside its task and records the round's counts

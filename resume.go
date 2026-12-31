@@ -409,6 +409,9 @@ func resume(tab agentTab, session string) error {
 			return refuse("typed the resume of %s, but task %s changed owner while resuming; %s was not told to rerun", session, tab.taskID, tab.terminal)
 		}
 		message = resumeMessage(current)
+		if err := verifyResumedForeground(tab, session); err != nil {
+			return err
+		}
 		if _, err := update(tab.taskID, func(cur *task) error {
 			cur.head.set("resumed_session", session)
 			return nil
@@ -416,8 +419,25 @@ func resume(tab agentTab, session string) error {
 			return refuse("it is back on %s, but its session could not be recorded: %v", session, err)
 		}
 	}
+	if tab.taskID == "" {
+		if err := verifyResumedForeground(tab, session); err != nil {
+			return err
+		}
+	}
 	if _, err := hc("send", "--", tab.terminal, message); err != nil {
 		return refuse("it is back on %s, but was not told of the restart: %v", session, err)
+	}
+	return nil
+}
+
+func verifyResumedForeground(tab agentTab, session string) error {
+	reply, err := hcJSON("get", tab.terminal)
+	if err != nil {
+		return err
+	}
+	expected := append(slices.Clone(tab.argv), "--resume", session)
+	if reply["state"] != "live" || !agentForegroundFor(reply, expected, "", session, "", "") {
+		return refuse("typed the resume of %s, but %s is not running the resumed session; it was not told of the restart", session, tab.terminal)
 	}
 	return nil
 }
