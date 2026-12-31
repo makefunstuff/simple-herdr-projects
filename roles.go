@@ -1,6 +1,8 @@
 package main
 
 import (
+	"crypto/sha256"
+	"encoding/hex"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -351,11 +353,17 @@ func handoffCmd(raw []string) error {
 			return err
 		}
 		t.head.set("handoff", filepath.Base(kept))
+		sum := sha256.Sum256(data)
+		t.head.set("last_handoff_sha", hex.EncodeToString(sum[:]))
 		t.head.set("handoff_claim", stage)
 		if err := writeText(t.path, render(t.head, t.body)); err != nil {
 			return err
 		}
 	} else {
+		sum := sha256.Sum256(data)
+		if t.head.text("last_handoff_sha") == hex.EncodeToString(sum[:]) && t.head.text("handoff_claim") == "" {
+			return refuse("%s already handed off %s with this output; fix and hand off new output, or run shp review %s", t.id, stage, t.id)
+		}
 		// A recorded handoff whose next step failed to start: retry the
 		// advance without overwriting the output.
 		fmt.Printf("%s: retrying the handoff of %s\n", t.id, stage)

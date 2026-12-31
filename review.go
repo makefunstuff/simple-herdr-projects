@@ -183,7 +183,11 @@ func workflowGate(t task) error {
 	if wf.mode != "separate" {
 		return nil
 	}
-	if t.head.text("stage") == wf.steps[len(wf.steps)-1] && t.head.text("reviewed") == "1" {
+	lastWorking := wf.steps[len(wf.steps)-1]
+	if lastWorking == "reviewer" && len(wf.steps) > 1 {
+		lastWorking = wf.steps[len(wf.steps)-2]
+	}
+	if t.head.text("stage") == lastWorking && t.head.text("reviewed") == "1" {
 		return nil
 	}
 	return refuse("%s is at stage %q of workflow %s; finish the steps with shp handoff before review", t.id, t.head.text("stage"), wf.name)
