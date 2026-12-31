@@ -641,7 +641,7 @@ func launchNext(t task, wf workflow, r roleDef, argv []string, previous string) 
 		removeLaunchArgv(id, launchID)
 		return err
 	}
-	terminal, err := openStepTab(t, step, argv, workspace, prompt)
+	terminal, tabReply, err := openStepTab(t, step, argv, workspace, prompt)
 	if err != nil {
 		var reported herdrError
 		if terminal != "" {
@@ -680,17 +680,18 @@ func launchNext(t task, wf workflow, r roleDef, argv []string, previous string) 
 	if _, err := hc("label", terminal, "herdr.task="+t.id, "herdr.role="+step, "herdr.stage="+step, "herdr.launch="+launchID); err != nil {
 		return fail(err)
 	}
-	if err := awaitMessage(terminal, id, argv, prompt, successorAttempts); err != nil {
+	ackPID, err := awaitMessage(terminal, id, argv, prompt, successorAttempts, tabReply)
+	if err != nil {
 		return fail(err)
 	}
 	live, err := hcJSON("get", terminal)
 	if err != nil {
 		return fail(err)
 	}
-	if live["state"] != "live" || !agentForegroundFor(live, argv, textHash(prompt), "", "", "", 0) {
+	if live["state"] != "live" || !agentForegroundFor(live, argv, textHash(prompt), "", "", "", ackPID) {
 		return fail(refuse("%s: the successor is not running the acknowledged agent", id))
 	}
-	pid := foregroundPID(live)
+	pid := ackPID
 	if err := writeArgvFile(launchArgvPath(id, launchID), argv); err != nil {
 		return fail(err)
 	}
@@ -760,7 +761,7 @@ func noSuccessor(t task) error {
 	return nil
 }
 
-func openStepTab(t task, step string, argv []string, workspace, prompt string) (string, error) {
+func openStepTab(t task, step string, argv []string, workspace, prompt string) (string, map[string]any, error) {
 	reply, err := herdrApp("tab.new", map[string]any{
 		"name":   strings.ToUpper(step[:1]) + step[1:],
 		"space":  workspace,
@@ -770,12 +771,12 @@ func openStepTab(t task, step string, argv []string, workspace, prompt string) (
 	})
 	terminal, _ := reply["terminal"].(string)
 	if err != nil {
-		return terminal, err
+		return terminal, reply, err
 	}
 	if terminal == "" {
-		return "", refuse("herdr-app made no terminal for %s's %s step", t.id, step)
+		return "", reply, refuse("herdr-app made no terminal for %s's %s step", t.id, step)
 	}
-	return terminal, nil
+	return terminal, reply, nil
 }
 
 func stopStage(id, stage, launch string) error {

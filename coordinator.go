@@ -155,7 +155,7 @@ func startCoordinator(name string) error {
 	if _, err := hc("label", terminal, "herdr.role=coordinator", "herdr.space_name="+name); err != nil {
 		return failedAssistant(terminal, name, err)
 	}
-	if err := awaitMessage(terminal, name, argv, prompt, deliveryAttempts); err != nil {
+	if _, err := awaitMessage(terminal, name, argv, prompt, deliveryAttempts, reply); err != nil {
 		return failedAssistant(terminal, name, err)
 	}
 

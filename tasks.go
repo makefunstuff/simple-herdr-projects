@@ -691,68 +691,77 @@ func foregroundPID(reply map[string]any) int {
 	return 0
 }
 
-func awaitMessage(terminal, id string, argv []string, text string, attempts int) error {
-	var first map[string]any
+func awaitMessage(terminal, id string, argv []string, text string, attempts int, launchReply map[string]any) (int, error) {
 	var lastReason string
 	var last map[string]any
+	var firstSent bool
+	var ackSeen bool
 	for check := range attempts {
 		reply, err := hcJSON("get", terminal)
 		if err != nil {
-			return err
+			return 0, err
 		}
 		if reply["state"] != "live" {
-			return refuse("%s: the agent exited right after launch", id)
+			return 0, refuse("%s: the agent exited right after launch", id)
 		}
 		last = reply
-		ack, ok := reply["first_message"].(map[string]any)
-		if !ok {
-			return refuse("%s: no first-message acknowledgement from %s", id, terminal)
+		ackVal, present := reply["first_message"]
+		if !present && launchReply != nil {
+			ackVal, present = launchReply["first_message"]
 		}
-		first = ack
+		if !present {
+			if agentForegroundFor(reply, argv, textHash(text), "", "", "", 0) {
+				return foregroundPID(reply), nil
+			}
+			return 0, refuse("%s: the agent is not running after launch", id)
+		}
+		ack, ok := ackVal.(map[string]any)
+		if !ok {
+			return 0, refuse("%s: malformed first-message acknowledgement from %s", id, terminal)
+		}
 		sentValue, hasSent := ack["sent"]
 		sent, boolOK := sentValue.(bool)
 		if !hasSent || !boolOK {
-			return refuse("%s: malformed first-message acknowledgement from %s", id, terminal)
+			return 0, refuse("%s: malformed first-message acknowledgement from %s", id, terminal)
+		}
+		ackSeen = true
+		firstSent = sent
+		if r, _ := ack["reason"].(string); r != "" {
+			lastReason = r
 		}
 		if sent {
 			if !agentForegroundFor(reply, argv, textHash(text), "", "", "", 0) {
-				return refuse("%s: the first message went in but the agent is no longer running", id)
+				return 0, refuse("%s: the first message went in but the agent is no longer running", id)
 			}
-			return nil
-		}
-		if r, _ := ack["reason"].(string); r != "" {
-			lastReason = r
+			return foregroundPID(reply), nil
 		}
 		if check == attempts-1 {
 			break
 		}
 		if _, err := hc("read", terminal); err != nil {
-			return err
+			return 0, err
 		}
 		if _, err := hcJSON("wait", terminal, "--timeout", "1"); err != nil {
-			return err
+			return 0, err
 		}
 	}
-	if first == nil {
-		return refuse("%s: no first-message acknowledgement from %s", id, terminal)
+	if !ackSeen {
+		return 0, refuse("%s: malformed first-message acknowledgement from %s", id, terminal)
 	}
-	// A confirmed non-delivery (sent: false) may be retried once after the
-	// agent shp launched is verified in front. A shell or an unknown
-	// foreground never receives the task.
-	if last != nil && agentForegroundFor(last, argv, textHash(text), "", "", "", 0) && text != "" {
+	if !firstSent && last != nil && agentForegroundFor(last, argv, textHash(text), "", "", "", 0) && text != "" {
 		if stdout, stderr, err := run("hc", "send", "--", terminal, text); err != nil {
-			return refuse("%s: the agent's first message was not sent: %s", id, reason(stderr, stdout))
+			return 0, refuse("%s: the agent's first message was not sent: %s", id, reason(stderr, stdout))
 		}
 		if reply, err := hcJSON("get", terminal); err == nil && agentForegroundFor(reply, argv, textHash(text), "", "", "", 0) {
-			return nil
+			return foregroundPID(reply), nil
 		}
-		return refuse("%s: the agent took the first message but is no longer running", id)
+		return 0, refuse("%s: the agent took the first message but is no longer running", id)
 	}
 	why := ""
 	if lastReason != "" {
 		why = " (" + lastReason + ")"
 	}
-	return refuse("%s: the agent's first message was not sent%s", id, why)
+	return 0, refuse("%s: the agent's first message was not sent%s", id, why)
 }
 
 func shellProgram(name string) bool {
@@ -902,11 +911,19 @@ func agentForegroundFor(reply map[string]any, argv []string, promptHash, resumed
 	actual, ok := asStrings(front["argv"])
 	if !ok || len(actual) == 0 {
 		if resumedSession != "" {
+			status, _ := reply["status"].(map[string]any)
+			if expectedPID > 0 && foregroundPID(reply) == expectedPID && status["app"] == "claude-code" && name == "claude" {
+				return true
+			}
 			return false
 		}
 		// No argv from hc: only the executable name can be checked, and
 		// never for an interpreter.
 		return !scriptRuntime(name)
+	}
+	// Pi rewrites its process title to just "pi", dropping its arguments.
+	if name == "pi" && program == "pi" && len(actual) == 1 && filepath.Base(actual[0]) == "pi" && resumedSession == "" {
+		return expectedPID == 0 || foregroundPID(reply) == expectedPID
 	}
 	if filepath.Base(actual[0]) != name || len(actual) < len(eff) || !slices.Equal(actual[1:len(eff)], eff[1:]) {
 		return false

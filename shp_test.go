@@ -1445,7 +1445,7 @@ worktree: %s
 		f.makeSpace("work")
 		id := f.addTask("Add a search box")
 		f.fact("get.json", map[string]any{"state": "live", "first_message": nil})
-		if got := f.refused("start", id); !strings.Contains(got, "no first-message acknowledgement") {
+		if got := f.refused("start", id); !strings.Contains(got, "malformed first-message acknowledgement") {
 			t.Errorf("%q", got)
 		}
 		for _, call := range f.calls("hc.log") {

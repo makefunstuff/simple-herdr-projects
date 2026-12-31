@@ -144,7 +144,7 @@ func runReview(id string, again, finalHandoff bool, reviewer roleDef, cfg header
 	if _, err := hc("label", terminal, "herdr.task="+id, "herdr.role=reviewer"); err != nil {
 		return cleanupTerminal(terminal, err)
 	}
-	if err := awaitMessage(terminal, id, reviewerArgv, prompt, deliveryAttempts); err != nil {
+	if _, err := awaitMessage(terminal, id, reviewerArgv, prompt, deliveryAttempts, reply); err != nil {
 		if isFile(report) && reviewerExitedAfterDelivery(terminal) {
 			// A fast reviewer wrote its report and exited; that delivery is confirmed.
 		} else if strings.Contains(err.Error(), "exited right after launch") && !isFile(report) {

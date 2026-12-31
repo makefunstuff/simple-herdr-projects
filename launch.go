@@ -620,18 +620,20 @@ func launch(spaceHead header, t task, plan workerLaunch) (string, string, error)
 	}); err != nil {
 		return workspace, terminal, err
 	}
+	var ackPID int
 	if plan.separate {
-		if err := awaitMessage(terminal, t.id, plan.argv, plan.prompt, successorAttempts); err != nil {
+		ackPID, err = awaitMessage(terminal, t.id, plan.argv, plan.prompt, successorAttempts, reply)
+		if err != nil {
 			return workspace, terminal, err
 		}
-	} else if err := awaitMessage(terminal, t.id, plan.argv, plan.prompt, deliveryAttempts); err != nil {
+	} else if ackPID, err = awaitMessage(terminal, t.id, plan.argv, plan.prompt, deliveryAttempts, reply); err != nil {
 		return workspace, terminal, err
 	}
 	reply, err = hcJSON("get", terminal)
 	if err != nil {
 		return workspace, terminal, err
 	}
-	if reply["state"] != "live" || !agentForegroundFor(reply, plan.argv, textHash(plan.prompt), "", "", "", 0) {
+	if reply["state"] != "live" || !agentForegroundFor(reply, plan.argv, textHash(plan.prompt), "", "", "", ackPID) {
 		return workspace, terminal, refuse("%s: the worker is not running the acknowledged agent", t.id)
 	}
 	if len(t.head.list("asks")) > 0 {
@@ -647,8 +649,8 @@ func launch(spaceHead header, t task, plan workerLaunch) (string, string, error)
 	if _, err := update(t.id, func(cur *task) error {
 		cur.head.set("pending_launch", nil)
 		cur.head.set("uncertain", nil)
-		if pid := foregroundPID(reply); pid > 0 {
-			cur.head.set("agent_pid", json.Number(strconv.Itoa(pid)))
+		if ackPID > 0 {
+			cur.head.set("agent_pid", json.Number(strconv.Itoa(ackPID)))
 		}
 		return nil
 	}); err != nil {
