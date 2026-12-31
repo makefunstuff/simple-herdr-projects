@@ -95,11 +95,14 @@ func reviewCmd(raw []string) error {
 		return err
 	}
 	report := filepath.Join(dir, fmt.Sprintf("shp-review-%s-%d.md", id, round))
-	recorded := false
-	defer func() { // only a recorded or empty attempt is cleaned up
-		if recorded || !isFile(report) {
+	var terminal string
+	recorded, launched := false, false
+	defer func() { // a live reviewer may still be writing into a failed attempt
+		if recorded || !launched {
 			os.RemoveAll(dir)
+			return
 		}
+		fmt.Fprintf(os.Stderr, "shp: kept %s for reviewer %s; it may still be writing\n", dir, terminal)
 	}()
 
 	// The last round's reviewer stays with its report until this one is in.
@@ -129,15 +132,16 @@ func reviewCmd(raw []string) error {
 	if err != nil {
 		return err
 	}
-	terminal, _ := reply["terminal"].(string)
+	terminal, _ = reply["terminal"].(string)
 	if terminal == "" {
 		return refuse("herdr-app made no reviewer terminal for %s", id)
 	}
+	launched = true
 	if _, err := hc("label", terminal, "herdr.task="+id, "herdr.role=reviewer"); err != nil {
 		kill([]string{terminal})
 		return err
 	}
-	baseline, known, delivery, err := deliver(terminal, prompt, id)
+	baseline, _, delivery, err := deliver(terminal, prompt, id)
 	if err != nil {
 		kill([]string{terminal})
 		return err
@@ -147,7 +151,7 @@ func reviewCmd(raw []string) error {
 	}
 	kill(previous)
 	fmt.Printf("%s: round %d is with the reviewer in %s\n", id, round, terminal)
-	text, err := awaitReport(terminal, report, baseline, known, delivery)
+	text, err := awaitReport(terminal, report, baseline, delivery)
 	if err != nil {
 		if isFile(report) { // offer repair only when the launch commit is still current
 			if _, _, cerr := reportCounts(report); cerr != nil {
@@ -177,7 +181,7 @@ func reviewCmd(raw []string) error {
 // just appeared may still be being written, so it must parse cleanly before
 // it counts. One poll per iteration: the timeout is short once a file
 // exists, long while it is absent.
-func awaitReport(terminal, report string, baseline float64, known bool, delivery string) (string, error) {
+func awaitReport(terminal, report string, baseline float64, delivery string) (string, error) {
 	fresh := false  // some status other than the delivery one has been seen
 	partial := 0    // unparsable reads of unchanged content only
 	stable := 0     // unchanged, parseable reads while settling
@@ -203,7 +207,7 @@ func awaitReport(terminal, report string, baseline float64, known bool, delivery
 		// bounded startup grace, then the review is refused.
 		settled := state == "idle" || state == "done" || state == "blocked" || state == "error"
 		startupIdle := state == "idle" && turn <= baseline // persistent idle, including a known delivery turn
-		if settled && !isFile(report) && (state == delivery || !known) && turn <= baseline {
+		if settled && !isFile(report) && turn <= baseline {
 			if state == lastState {
 				idleStreak++
 			} else {
@@ -211,7 +215,7 @@ func awaitReport(terminal, report string, baseline float64, known bool, delivery
 			}
 			limit := 3
 			if startupIdle {
-				limit = 4 // a slow start gets more time, then the review is refused
+				limit = 12 // a slow start gets more time, then the review is refused
 			}
 			if idleStreak >= limit {
 				return "", refuse("the reviewer in %s stayed %s without writing %s; no round recorded", terminal, state, report)
