@@ -15,6 +15,8 @@ The store is `~/.herdr/simple/`. Task files live at `~/.herdr/simple/spaces/<spa
 2. Otherwise, if the current folder is inside a task's worktree (its `worktree` header matches `git rev-parse --show-toplevel`), use it only after comparing the checkout's `git -C <dir> rev-parse --path-format=absolute --git-common-dir` with the task's space `folder`'s; ask on mismatch or failed lookup (merged tasks keep stale paths).
 3. If there is no working directory context and no ID, or the ID is unknown, or several tasks or spaces match, ask the person which task and space. Do not guess or pick another task.
 
+Before editing, reporting or running checks, verify the checkout by either route (including an explicit ID): the task's space `folder` and recorded `worktree` must share the same absolute Git common directory (`git -C <dir> rev-parse --path-format=absolute --git-common-dir`), and `git -C <worktree> rev-parse --show-toplevel` must equal the resolved `worktree` (the recorded worktree is the checkout root). Stop and ask on mismatch or failed lookup; another clone on the same branch can occupy a stale path.
+
 Read the task header and brief, the space brief, and the repo's `AGENTS.md` or `CLAUDE.md` before changing anything. Also read the worker rules already in the conversation if present; the task file is the state.
 
 ## Ownership and state

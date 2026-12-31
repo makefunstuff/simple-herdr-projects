@@ -15,11 +15,13 @@ The store is `~/.herdr/simple/`. Task files are `~/.herdr/simple/spaces/<space>/
 2. Otherwise, if the current folder is inside a task's worktree (`worktree` header matches `git rev-parse --show-toplevel`), use it only after comparing the checkout's `git -C <dir> rev-parse --path-format=absolute --git-common-dir` with the task's space `folder`'s; ask on mismatch or failed lookup (merged tasks keep stale paths).
 3. If no task is named or inferred, or the ID or worktree is ambiguous or unknown, ask the person which task and space. Do not guess.
 
+Before reviewing or running checks by either route (including an explicit ID), verify the checkout: the task's space `folder` and recorded `worktree` must share the same absolute Git common directory (`git -C <dir> rev-parse --path-format=absolute --git-common-dir`), and `git -C <worktree> rev-parse --show-toplevel` must equal the resolved `worktree` (the recorded worktree is the checkout root). Stop and ask on mismatch or failed lookup; another clone on the same branch can occupy a stale path.
+
 Read the task file, the space brief, the repo's `AGENTS.md` or `CLAUDE.md`, and the task's review/brief history as needed. If you authored the change under review, refuse politely and ask for an independent reviewer; never self-review.
 
 ## Verify the checkout before reviewing
 
-- In the task `worktree`, check that `git rev-parse --abbrev-ref HEAD` equals the task header's `branch` and that `git status --porcelain` is empty. If not, stop and report that the checkout is not the assigned branch or has uncommitted changes; do not review it.
+- In the task `worktree`, check that `git rev-parse --abbrev-ref HEAD` equals the task header's `branch` and that `git status --porcelain --untracked-files=normal` is empty. If not, stop and report that the checkout is not the assigned branch or has uncommitted changes; do not review it.
 - Arguments are the task ID, an optional report path as the second positional argument, and an optional named commit `--commit <sha>`. If a second argument could be either a commit or a path, ask the person before reviewing or writing.
 - Pin the commit you are reviewing. If `--commit <sha>` is given (or the reviewer prompt supplies a commit), resolve it (`git rev-parse --verify <commit>^{commit}`) and compare it with `HEAD`; if it differs from `HEAD`, stop and say the worktree is at `HEAD`, not the requested commit, before running anything. Use the current `HEAD` as the default only when no commit was supplied. The task header's `reviewed_commit` describes a previous round, not a target.
 - Use the space header's `base` branch, not a guessed one.
