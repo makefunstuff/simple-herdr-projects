@@ -56,7 +56,7 @@ func fakeReviewer(state, payload string) int {
 
 // writeReport is the fake reviewer finishing: review.md lands where the report goes.
 func writeReport(state string) {
-	if exists(filepath.Join(state, "review_never")) || (exists(filepath.Join(state, "wait_exit")) && !exists(filepath.Join(state, "wait_exit_report"))) {
+	if exists(filepath.Join(state, "review_never")) || ((exists(filepath.Join(state, "wait_exit")) && !exists(filepath.Join(state, "wait_exit_report")) && !exists(filepath.Join(state, "review_header_staged")))) {
 		return
 	}
 	path, err := os.ReadFile(filepath.Join(state, "report_path"))
@@ -742,6 +742,23 @@ func TestReview(t *testing.T) {
 		}}})
 		f.ok("review", id)
 		wantField(t, f.header(id), "review", 1)
+	})
+
+	t.Run("a final snapshot that lost its body does not record the earlier draft", func(t *testing.T) {
+		f := newFixture(t)
+		f.makeSpace("work")
+		id, _ := f.working("Search box")
+		f.report(1, 0, 0)
+		f.fact("review_header_staged", true)
+		f.fact("wait_exit", true)
+		f.fact("ls.json", map[string]any{"terminals": []any{map[string]any{
+			"address": "t10", "state": "live", "status": map[string]any{"state": "working"},
+			"first_message": map[string]any{"sent": true},
+		}}})
+		wantIn(t, f.refused("review", id), "counts but no findings")
+		if _, ok := f.header(id)["review"]; ok {
+			t.Error("a round was recorded")
+		}
 	})
 
 	t.Run("a retry uses its own report file, not a refused attempt's", func(t *testing.T) {

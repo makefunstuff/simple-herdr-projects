@@ -142,9 +142,12 @@ func deliver(terminal, text, id string) (float64, error) {
 		if err != nil {
 			return 0, err
 		}
-		turn, _ := reply["turn"].(float64)
 		first, _ = reply["first_message"].(map[string]any)
 		if sent, _ := first["sent"].(bool); first == nil || sent {
+			if ft, ok := first["turn"].(float64); ok {
+				return ft, nil
+			}
+			turn, _ := reply["turn"].(float64)
 			return turn, nil
 		}
 		if bareShell(reply) {
@@ -160,11 +163,20 @@ func deliver(terminal, text, id string) (float64, error) {
 		if err != nil {
 			return 0, err
 		}
-		turn, _ = reply["turn"].(float64)
+		turn, _ := reply["turn"].(float64)
+		if ft, ok := reply["first_message"].(map[string]any)["turn"].(float64); ok {
+			turn = ft
+		}
 		if reply["state"] != "live" || bareShell(reply) {
 			break
 		}
 		if _, _, err := run("hc", "send", "--", terminal, text); err == nil {
+			if reply, err := hcJSON("get", terminal); err == nil {
+				if ft, ok := reply["first_message"].(map[string]any)["turn"].(float64); ok {
+					return ft, nil
+				}
+				turn, _ = reply["turn"].(float64)
+			}
 			return turn, nil
 		}
 	}

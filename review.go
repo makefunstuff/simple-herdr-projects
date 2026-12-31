@@ -207,7 +207,7 @@ func awaitReport(terminal, report string, baseline float64) (string, error) {
 						}
 						return text, nil
 					}
-					return validated, nil
+					return readText(report) // final snapshot is malformed: recordRound refuses it
 				}
 				time.Sleep(time.Second)
 				continue
@@ -381,7 +381,11 @@ func reviewedCmd(raw []string) error {
 		return err
 	}
 	done, _ := t.head.number("review")
-	return recordRound(t, done+1, head, expand(report), "")
+	text, err := readText(expand(report))
+	if err != nil {
+		return err
+	}
+	return recordRound(t, done+1, head, expand(report), text)
 }
 
 // reviewable refuses a task that has no work under way to review.
@@ -395,14 +399,7 @@ func reviewable(t task) error {
 // recordRound copies a report beside its task and records the round's counts
 // and the commit it reviewed.
 func recordRound(t task, round int, head, report, snapshot string) error {
-	var counts []int
-	var text string
-	var err error
-	if snapshot != "" {
-		counts, text, err = reportCountsText(report, snapshot)
-	} else {
-		counts, text, err = reportCounts(report)
-	}
+	counts, text, err := reportCountsText(report, snapshot)
 	if err != nil {
 		return err
 	}
@@ -439,27 +436,13 @@ func hasFindings(report, text string) bool {
 	return err == nil && strings.TrimSpace(body) != ""
 }
 
-// reportCounts reads a report's blocker, major and minor counts and its text.
+// reportCounts reads a report file and validates its counts.
 func reportCounts(report string) ([]int, string, error) {
 	text, err := readText(report)
 	if err != nil {
 		return nil, "", err
 	}
-	noCounts := refuse("%s has no header of blocker, major and minor counts; no round recorded "+
-		"(add one, then shp reviewed --report it)", tilde(report))
-	head, _, err := parseText(report, text)
-	if err != nil {
-		return nil, "", noCounts
-	}
-	counts := make([]int, len(levels))
-	for i, level := range levels {
-		n, ok := head.number(level)
-		if !ok || n < 0 {
-			return nil, "", noCounts
-		}
-		counts[i] = n
-	}
-	return counts, text, nil
+	return reportCountsText(report, text)
 }
 
 func readyCmd(raw []string) error {

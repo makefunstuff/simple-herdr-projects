@@ -537,6 +537,13 @@ func TestSpaceStart(t *testing.T) {
 		if !hasCall(f3.calls("hc.log"), "kill", "t20") {
 			t.Errorf("Assistant not killed after deliver failure: %v", f3.calls("hc.log"))
 		}
+		f4 := newFixture(t)
+		f4.makeSpace("work")
+		f4.fact("get.json", map[string]any{"state": "live", "pid": 1, "foreground": map[string]any{"pid": 1, "name": "bash"}, "first_message": map[string]any{"sent": true}})
+		wantIn(t, f4.refused("space", "start", "work"), "Assistant exited right after launch")
+		if !hasCall(f4.calls("hc.log"), "kill", "t20") {
+			t.Errorf("bare-shell Assistant not killed: %v", f4.calls("hc.log"))
+		}
 	})
 
 	t.Run("leaves a live Assistant alone", func(t *testing.T) {
