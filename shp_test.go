@@ -242,6 +242,14 @@ func fakeTerminal(state, address string) map[string]any {
 			reply["first_message"] = map[string]any{"sent": true}
 		}
 	}
+	if address == "t10" && exists(filepath.Join(state, "reviewer_ack_lost")) {
+		// The first read shows a delivered reviewer; later ones a failed message.
+		seen := filepath.Join(state, "reviewer-read")
+		if exists(seen) {
+			reply["first_message"] = map[string]any{"sent": false}
+		}
+		_ = os.WriteFile(seen, nil, 0o644)
+	}
 	if address == "t10" && exists(filepath.Join(state, "reviewer_exited")) {
 		reply["state"] = "finished"
 	}

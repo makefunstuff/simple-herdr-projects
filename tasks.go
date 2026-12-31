@@ -711,7 +711,6 @@ func (d delivery) holds(who agent, reply map[string]any) bool {
 func awaitMessage(terminal, id string, who agent, text string, attempts int, launchReply map[string]any) (delivery, error) {
 	who.promptHash = textHash(text)
 	var lastReason string
-	var last map[string]any
 	// failed: a failure was reported, and only a fresh success clears it.
 	// The launch reply speaks for the terminal only until the terminal does.
 	failed, terminalSpoke := false, false
@@ -744,7 +743,6 @@ func awaitMessage(terminal, id string, who agent, text string, attempts int, lau
 			}
 			return delivery{}, quietExit{refuse("%s: the agent exited right after launch", id)}
 		}
-		last = reply
 		switch {
 		case sent:
 			if bareShell(reply) {
@@ -776,7 +774,19 @@ func awaitMessage(terminal, id string, who agent, text string, attempts int, lau
 	if !failed {
 		return delivery{}, quietExit{refuse("%s: no evidence the agent in %s received its first message", id, terminal)}
 	}
-	if last != nil && who.runsIn(last) && text != "" {
+	// Before typing it again, read the screen and look once more: delivery,
+	// the agent and any dialog are judged on that last reply.
+	if _, err := hc("read", terminal); err != nil {
+		return delivery{}, err
+	}
+	last, err := hcJSON("get", terminal)
+	if err != nil {
+		return delivery{}, err
+	}
+	if ack, _ := last["first_message"].(map[string]any); ack["sent"] == true && who.runsIn(last) {
+		return delivery{pid: foregroundPID(last)}, nil
+	}
+	if last["state"] == "live" && who.runsIn(last) && text != "" {
 		if err := typeSafe(who.argv); err != nil {
 			return delivery{}, refuse("%s: its first message was not sent, and %v", id, err)
 		}
@@ -916,7 +926,7 @@ func typeSafe(argv []string) error {
 		rest = nil // deno runs a script only with run
 	}
 	if len(rest) == 0 || strings.HasPrefix(rest[0], "-") || exe == "bun" && !strings.ContainsAny(rest[0], "./") {
-		return refuse("shp types into %s only when its script comes first (%s); move interpreter options into the environment (NODE_OPTIONS, PYTHON*) or a wrapper script", exe, shellLine(argv))
+		return refuse("shp types into %s only when its script comes first; move interpreter options into the environment (NODE_OPTIONS, PYTHON*) or a wrapper script", exe)
 	}
 	return nil
 }
@@ -1168,7 +1178,7 @@ func sayCmd(raw []string) error {
 		}
 	}
 	if err := typeSafe(argv); err != nil {
-		return refuse("%s: %v; answer in its terminal", id, err)
+		return refuse("%s: %v. Then close its terminal, set its status to todo and run shp start %s: the question stays open for shp say", id, err, id)
 	}
 	// Everything is resolved: this read, just before typing, decides.
 	reply, err := hcJSON("get", terminal)

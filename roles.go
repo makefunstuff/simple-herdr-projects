@@ -370,7 +370,8 @@ func workerContract(t task, launch string) string {
 			"Report with: shp status %s --launch %s --progress <0-100> --step \"<what you are doing>\" --left <e.g. 20m>\n"+
 			"If you need the person, run: shp ask %s --launch %s \"<your question>\" and wait for the answer here.\n"+
 			"When your work is committed, run: shp review %s. Its \"to fix\" count (findings at or above must_fix, stored as blocking in shp show %s --json) is what to fix; commit and review again until it is 0, then run: shp ready %s --summary \"<what the person can now do, with verification evidence and outstanding limitations>\".\n"+
-			"Review refuses past the rounds limit; then ask the person: only a person passes --again.\n",
+			"Review refuses past the rounds limit; then ask the person: only a person passes --again.\n"+
+			"Never write, edit or record a review report yourself (shp reviewed is the person's); if a round fails, run shp review again or ask the person.\n",
 		expand(t.head.text("worktree")), t.head.text("branch"), tilde(t.path),
 		t.id, launch, t.id, launch, t.id, t.id, t.id)
 }

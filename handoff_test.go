@@ -2711,8 +2711,7 @@ func TestReviewPromptQuotesChecks(t *testing.T) {
 			prompt = payload.Task
 		}
 	}
-	wantIn(t, prompt, "go test -run 'TestA|TestB' ./...; make 'check it'")
-	wantIn(t, prompt, "git diff main...HEAD")
+	wantIn(t, prompt, "git diff main...HEAD\nChecks, one shell command line each, run as written:\ngo test -run 'TestA|TestB' ./...\nmake 'check it'\n")
 }
 
 func TestThreeStagesRetireOnlyTheirPredecessor(t *testing.T) {
@@ -2773,4 +2772,112 @@ func TestLateFailureReportBlocksTheTransfer(t *testing.T) {
 			t.Fatalf("a failed delivery became the owner: %v", got)
 		}
 	})
+}
+
+func TestTypingRefusalsKeepArgvPrivate(t *testing.T) {
+	const sentinel = "placeholder-sentinel"
+	argv := []any{"env", "TOKEN=" + sentinel, "node", "--trace-deprecation", "agent.js"}
+	f := newFixture(t)
+	f.makeSpace("work")
+	f.writeConfig("---\nworker: [\"env\", \"TOKEN=" + sentinel + "\", \"node\", \"--trace-deprecation\", \"agent.js\"]\n---\n")
+	id := f.addTask("Private argv")
+	// The first message fails, so shp would retry by typing: it refuses.
+	f.fact("get.json", map[string]any{"state": "live", "pid": 1, "first_message": map[string]any{"sent": false},
+		"foreground": map[string]any{"pid": 2, "name": "node", "argv": argv[2:]}})
+	got := f.shp("", "start", id)
+	if got.code == 0 || strings.Contains(got.stdout+got.stderr, sentinel) {
+		t.Fatalf("retry refusal: %+v", got)
+	}
+	f.unset("get.json")
+	f.ok("start", id)
+	f.worker(id)
+	f.ok("ask", id, "Which?")
+	f.fact("get.json", map[string]any{"state": "live", "pid": 1,
+		"foreground": map[string]any{"pid": 2, "name": "node", "argv": argv[2:]}})
+	got = f.shp("", "say", id, "This")
+	if got.code == 0 || strings.Contains(got.stdout+got.stderr, sentinel) || len(f.sent("t9")) != 0 {
+		t.Fatalf("say refusal: %+v", got)
+	}
+}
+
+func TestReviewerLosingItsMessageRecordsNoRound(t *testing.T) {
+	f := newFixture(t)
+	f.makeSpace("work")
+	id := f.addTask("Lost review")
+	f.ok("start", id)
+	worktree := f.worktree(id)
+	if err := os.WriteFile(filepath.Join(worktree, "x.txt"), []byte("x\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	f.gitAt(worktree, "add", ".")
+	f.gitAt(worktree, "-c", "user.name=Test", "-c", "user.email=[EMAIL]", "commit", "-qm", "x")
+	f.fact("reviewer_ack_lost", true)
+	wantIn(t, f.refused("review", id), "did not get its first message")
+	if got := f.header(id); got["review"] != nil {
+		t.Fatalf("a round was recorded: %v", got)
+	}
+}
+
+func TestFinalPollFailureNeedsAReadBeforeRetyping(t *testing.T) {
+	f := newFixture(t)
+	f.makeSpace("work")
+	id := f.addTask("Late failure")
+	agent := map[string]any{"state": "live", "pid": 1, "foreground": map[string]any{"pid": 2, "name": "pi"}}
+	failed := map[string]any{"state": "live", "pid": 1, "foreground": map[string]any{"pid": 2, "name": "pi"},
+		"first_message": map[string]any{"sent": false}}
+	f.fact("get_sequence.json", []any{agent, agent, agent, failed})
+	f.fact("read_fails", true)
+	f.refused("start", id)
+	if len(f.sent("t9")) != 0 {
+		t.Errorf("the first message was retyped without reading the terminal: %v", f.sent("t9"))
+	}
+}
+
+func TestUntypeableAgentRecoversThroughRestart(t *testing.T) {
+	f := newFixture(t)
+	f.makeSpace("work")
+	f.writeConfig("---\nworker: [\"node\", \"--trace-deprecation\", \"agent.js\"]\n---\n")
+	id := f.addTask("Restart to answer")
+	f.ok("start", id)
+	f.worker(id)
+	f.ok("ask", id, "Which?")
+	f.fact("get.json", map[string]any{"state": "live", "pid": 1,
+		"foreground": map[string]any{"pid": 2, "name": "node", "argv": []any{"node", "--trace-deprecation", "agent.js"}}})
+	wantIn(t, f.refused("say", id, "This"), "set its status to todo and run shp start")
+	// The person fixes the argv, closes the terminal and restarts the task.
+	f.writeConfig("---\nworker: [\"env\", \"NODE_OPTIONS=--trace-deprecation\", \"node\", \"agent.js\"]\n---\n")
+	f.unset("get.json")
+	f.fact("ls.json", map[string]any{"terminals": []any{}})
+	f.setStatus(id, "todo")
+	f.ok("start", id)
+	if got := f.header(id); got["status"] != "needs" {
+		t.Fatalf("the open question was lost on restart: %v", got)
+	}
+	f.worker(id)
+	f.fact("get.json", map[string]any{"state": "live", "pid": 1,
+		"foreground": map[string]any{"pid": 2, "name": "node", "argv": []any{"node", "agent.js"}}})
+	f.ok("say", id, "This")
+}
+
+func TestWorkerNeverRecordsItsOwnVerdict(t *testing.T) {
+	f := newFixture(t)
+	f.makeSpace("work")
+	id := f.addTask("Own verdict")
+	f.ok("start", id)
+	_, prompts := f.agentLaunches(id)
+	wantIn(t, prompts[0], "Never write, edit or record a review report yourself")
+	worktree := f.worktree(id)
+	if err := os.WriteFile(filepath.Join(worktree, "x.txt"), []byte("x\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	f.gitAt(worktree, "add", ".")
+	f.gitAt(worktree, "-c", "user.name=Test", "-c", "user.email=[EMAIL]", "commit", "-qm", "x")
+	if err := os.WriteFile(filepath.Join(f.state, "review.md"), []byte("no header\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	got := f.refused("review", id)
+	wantIn(t, got, "ask the person")
+	if strings.Contains(got, "shp reviewed --report") {
+		t.Errorf("the worker was told to record a report itself: %s", got)
+	}
 }

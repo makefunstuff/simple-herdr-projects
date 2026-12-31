@@ -24,7 +24,7 @@ func reviewPrompt(t task, spaceHead header, head, report, reviewer string, final
 			words, _ := asStrings(argv)
 			names[i] = shellLine(words)
 		}
-		checks = strings.Join(names, "; ")
+		checks = strings.Join(names, "\n")
 	}
 	var handoff string
 	if finalHandoff {
@@ -33,7 +33,7 @@ func reviewPrompt(t task, spaceHead header, head, report, reviewer string, final
 	return fmt.Sprintf(
 		"You review task %s, %q. Read only: never edit files except the requested report and its temporary file; never commit or push.\n"+
 			"%s\n"+
-			"The task file is %s. Review commit %s in %s: git diff %s. Checks (each a shell command line, run as written): %s.\n%s"+
+			"The task file is %s. Review commit %s in %s: git diff %s\nChecks, one shell command line each, run as written:\n%s\n%s"+
 			"Write the whole report to %[10]s.tmp, then rename it to %[10]s in one step (mv): shp takes the report the moment that name appears. First a header of counts,\n"+
 			"---\nblocker: <n>\nmajor: <n>\nminor: <n>\n---\n"+
 			"then each finding with its level, file, line and what to do. The counts must match the listed findings. Then stop.",
@@ -145,7 +145,9 @@ func runReview(id string, again, finalHandoff bool, reviewer roleDef, cfg header
 	if _, err := hc("label", terminal, "herdr.task="+id, "herdr.role=reviewer"); err != nil {
 		return cleanupTerminal(terminal, err)
 	}
-	if _, err := awaitMessage(terminal, id, agent{argv: reviewerArgv, folder: worktree}, prompt, deliveryAttempts, reply); err != nil {
+	reviewing := agent{argv: reviewerArgv, folder: worktree, promptHash: textHash(prompt)}
+	delivered, err := awaitMessage(terminal, id, reviewing, prompt, deliveryAttempts, reply)
+	if err != nil {
 		quiet := errors.As(err, new(quietExit))
 		if quiet && isFile(report) && reviewerExitedAfterDelivery(terminal, reply) {
 			// A fast reviewer wrote its report and exited, and nothing said
@@ -158,7 +160,7 @@ func runReview(id string, again, finalHandoff bool, reviewer roleDef, cfg header
 	}
 	kill(previous)
 	fmt.Printf("%s: round %d is with the reviewer in %s\n", id, round, terminal)
-	if err := awaitReport(terminal, report, agent{argv: reviewerArgv, folder: worktree, promptHash: textHash(prompt)}); err != nil {
+	if err := awaitReport(terminal, report, reviewing, delivered); err != nil {
 		return err
 	}
 	now, err := gitHead(worktree)
@@ -197,10 +199,10 @@ func reviewRole(t task) (roleDef, error) {
 
 // awaitReport waits for the reviewer's report however long it takes; it gives
 // up only when the reviewer has ended without writing one.
-func awaitReport(terminal, report string, reviewer agent) error {
+func awaitReport(terminal, report string, reviewer agent, delivered delivery) error {
 	for !isFile(report) {
 		started := time.Now()
-		err := reviewerWait(terminal, report, reviewer)
+		err := reviewerWait(terminal, report, reviewer, delivered)
 		if isFile(report) { // written just before the reviewer ended
 			return nil
 		}
@@ -236,7 +238,7 @@ func reviewerExitedAfterDelivery(terminal string, launchReply map[string]any) bo
 }
 
 // reviewerWait waits once on a reviewer, refusing one that has ended.
-func reviewerWait(terminal, report string, reviewer agent) error {
+func reviewerWait(terminal, report string, reviewer agent, delivered delivery) error {
 	reply, err := hcJSON("get", terminal)
 	if err != nil {
 		return err
@@ -246,6 +248,9 @@ func reviewerWait(terminal, report string, reviewer agent) error {
 			return nil
 		}
 		return refuse("the reviewer in %s ended without writing %s; no round recorded", terminal, report)
+	}
+	if !delivered.holds(reviewer, reply) {
+		return cleanupTerminal(terminal, refuse("the reviewer in %s did not get its first message; no round recorded", terminal))
 	}
 	_, err = hcJSON("wait", terminal, "--timeout", "60")
 	return err
@@ -350,7 +355,7 @@ func reviewable(t task) error {
 // recordRound copies a report beside its task and records the round's counts
 // and the commit it reviewed.
 func recordRound(t task, round int, head, report string, finalHandoff bool) error {
-	recovery := "fix the report header, then run shp reviewed --report " + tilde(report) + " " + t.id
+	recovery := "run shp review " + t.id + " again, or ask the person: only they record a report by hand"
 	if finalHandoff {
 		recovery = "retry the final handoff to get an independent report"
 	} else if t.head.text("role") != "" || t.head.text("workflow") != "" {
