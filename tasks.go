@@ -225,8 +225,8 @@ func addCmd(raw []string) error {
 		return refuse("--role and --workflow are ambiguous; pick one")
 	}
 	if hasRole {
-		if chosenRole == "reviewer" || chosenRole == "assistant" || chosenRole == "coordinator" {
-			return refuse("--role %s is not a worker role", chosenRole)
+		if err := validateTaskRole(chosenRole, "", ""); err != nil {
+			return err
 		}
 		if _, err := loadRole(chosenRole, true); err != nil {
 			return err
@@ -313,6 +313,17 @@ func addCmd(raw []string) error {
 		return err
 	}
 	fmt.Println(id)
+	return nil
+}
+
+// A saved workflow's role is display metadata and must name its stage.
+func validateTaskRole(role, workflow, stage string) error {
+	if workflow != "" && role != "" && role != stage {
+		return refuse("saved role %q conflicts with workflow stage %q", role, stage)
+	}
+	if role == "reviewer" || role == "assistant" || role == "coordinator" {
+		return refuse("%s is not a worker role", role)
+	}
 	return nil
 }
 
@@ -585,6 +596,13 @@ func sayCmd(raw []string) error {
 	}
 	if terminal == "" {
 		return refuse("%s has no live worker; edit its status to todo or queued and start it", id)
+	}
+	reply, err := hcJSON("get", terminal)
+	if err != nil {
+		return err
+	}
+	if reply["state"] != "live" || foreground(reply) == "" {
+		return refuse("%s has no agent running in %s; run shp resume or restart the task before sending an answer", id, terminal)
 	}
 	stdout, stderr, err := run("hc", "send", "--", terminal, text)
 	if err != nil {

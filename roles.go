@@ -426,86 +426,58 @@ func handoffCmd(raw []string) error {
 			return err
 		}
 	}
-	token, err := newAskID()
-	if err != nil {
-		return err
-	}
 	if _, err := update(t.id, func(cur *task) error {
-		if cur.head.text("status") != "working" || paused(cur.head.text("step")) || len(cur.head.list("asks")) > 0 ||
-			cur.head.text("stage") != wantStage || cur.head.text("launch_id") != launchID {
-			return refuse("%s changed while preparing the handoff; check its status and try again", t.id)
+		if err := checkHandoffState(t, *cur); err != nil {
+			return err
 		}
 		kept := filepath.Join(filepath.Dir(cur.path), fmt.Sprintf("%s.handoff-%s.md", cur.id, wantStage))
 		if err := writeText(kept, string(data)); err != nil {
 			return err
 		}
 		cur.head.set("handoff", filepath.Base(kept))
-		cur.head.set("handoff_claim", wantStage+"@"+token)
 		return nil
 	}); err != nil {
 		return err
 	}
-	if err := advance(t.id, wf, index, token, a.bools["again"], next, argv); err != nil {
-		// Only the owning attempt clears its claim.
-		_, _ = update(t.id, func(cur *task) error {
-			if cur.head.text("handoff_claim") == wantStage+"@"+token {
-				cur.head.set("handoff_claim", nil)
-			}
-			return nil
-		})
+	if next.name == "reviewer" {
+		err = runReview(t.id, a.bools["again"], true, next)
+	} else {
+		err = launchNext(t, wf, next, argv, string(data))
+	}
+	if err != nil {
 		return err
 	}
 	fmt.Printf("%s: %s handed off successfully\n", t.id, wantStage)
 	return nil
 }
 
-// advance launches the step after index, or the usual review when the
-// workflow is finished. Only the attempt holding the claim may advance.
-func advance(id string, wf workflow, index int, token string, again bool, next roleDef, argv []string) error {
-	claim := wf.steps[index] + "@" + token
-	cur, err := loadTask(id)
-	if err != nil {
-		return err
+func checkHandoffState(before, current task) error {
+	if current.head.text("status") != "working" || paused(current.head.text("step")) || len(current.head.list("asks")) > 0 ||
+		current.head.text("stage") != before.head.text("stage") || current.head.text("launch_id") != before.head.text("launch_id") {
+		return refuse("%s changed while preparing the handoff; check its status and try again", before.id)
 	}
-	if cur.head.text("status") != "working" || paused(cur.head.text("step")) || cur.head.text("handoff_claim") != claim {
-		return refuse("%s: the handoff claim for %q is no longer held; the advance was refused", id, wf.steps[index])
-	}
-	if index+1 >= len(wf.steps) || wf.steps[index+1] == "reviewer" {
-		return runReview(id, again, claim, next)
-	}
-	return launchNext(id, wf, index+1, token, next, argv)
+	return nil
 }
 
 // launchNext uses Herdr's agent-aware first message, never a raw terminal
 // send. The successor's first instruction waits for the transfer to finish,
 // then retires the predecessor before editing.
-func launchNext(id string, wf workflow, index int, token string, r roleDef, argv []string) error {
+func launchNext(t task, wf workflow, r roleDef, argv []string, previous string) error {
+	id := t.id
 	routing, err := lockTaskFile(id, "routing", false)
 	if err != nil {
 		return err
 	}
 	defer routing()
-	t, err := loadTask(id)
+	current, err := loadTask(id)
 	if err != nil {
 		return err
 	}
-	claim := wf.steps[index-1] + "@" + token
-	if t.head.text("status") != "working" || paused(t.head.text("step")) || t.head.text("handoff_claim") != claim {
-		return refuse("%s: the handoff claim for %q is no longer held", id, wf.steps[index-1])
+	if err := checkHandoffState(t, current); err != nil {
+		return err
 	}
-	step := wf.steps[index]
-	var previous string
-	if name := t.head.text("handoff"); name != "" {
-		want := fmt.Sprintf("%s.handoff-%s.md", t.id, wf.steps[index-1])
-		if name != want {
-			return refuse("%s: recorded handoff %q is not for stage %s", id, name, wf.steps[index-1])
-		}
-		data, err := os.ReadFile(filepath.Join(filepath.Dir(t.path), name))
-		if err != nil {
-			return refuse("%s: recorded handoff %s cannot be read: %v", id, name, err)
-		}
-		previous = string(data)
-	}
+	step := r.name
+	previousStage := t.head.text("stage")
 	workspace := t.head.text("workspace")
 	if workspace == "" {
 		return refuse("%s has no workspace yet; start it first", id)
@@ -514,7 +486,7 @@ func launchNext(id string, wf workflow, index int, token string, r roleDef, argv
 	if err != nil {
 		return err
 	}
-	prompt := stepPrompt(t, r, previous, step == lastWorkingStep(wf), launchID, wf.steps[index-1])
+	prompt := stepPrompt(t, r, previous, step == lastWorkingStep(wf), launchID, previousStage)
 	prevLaunchID := t.head.text("launch_id")
 	terminal, err := openStepTab(t, step, argv, workspace, prompt)
 	if err != nil {
@@ -534,16 +506,15 @@ func launchNext(id string, wf workflow, index int, token string, r roleDef, argv
 		return err
 	}
 	if _, err := update(id, func(cur *task) error {
-		if cur.head.text("status") != "working" || paused(cur.head.text("step")) || cur.head.text("handoff_claim") != claim {
-			return refuse("%s changed while launching %s", id, step)
+		if err := checkHandoffState(t, *cur); err != nil {
+			return err
 		}
 		cur.head.set("stage", step)
 		cur.head.set("role", step)
 		cur.head.set("launch_id", launchID)
-		cur.head.set("previous_stage", wf.steps[index-1])
+		cur.head.set("previous_stage", previousStage)
 		cur.head.set("previous_launch", prevLaunchID)
-		cur.head.set("handoff_in", fmt.Sprintf("%s.handoff-%s.md", t.id, wf.steps[index-1]))
-		cur.head.set("handoff_claim", nil)
+		cur.head.set("handoff_in", fmt.Sprintf("%s.handoff-%s.md", t.id, previousStage))
 		cur.head.set("step", "workflow "+wf.name+": "+step)
 		return nil
 	}); err != nil {

@@ -90,6 +90,11 @@ func fakeHC(state string, args []string) int {
 	switch args[0] {
 	case "get":
 		reply := fact(state, "get.json")
+		if exists(filepath.Join(state, "waited")) {
+			if late := fact(state, "get_after_wait.json"); late != nil {
+				reply = late
+			}
+		}
 		if reply == nil {
 			reply = fakeTerminal(state, args[len(args)-1])
 		}
@@ -97,6 +102,7 @@ func fakeHC(state string, args []string) int {
 	case "read":
 		fmt.Println("screen")
 	case "wait":
+		_ = os.WriteFile(filepath.Join(state, "waited"), nil, 0o644)
 		writeReport(state)
 		printJSON(map[string]any{"ended": false, "reason": "timeout", "turn": 0, "children": []any{}})
 	case "ls":
@@ -1046,6 +1052,28 @@ worktree: %s
 		}
 	})
 
+	t.Run("done during a launch closes the unpublished workspace", func(t *testing.T) {
+		f := newFixture(t)
+		f.makeSpace("work")
+		id := f.addTask("Cancelled during launch")
+		f.fact("app_slow", true)
+		starting := f.startBackground("start", id)
+		deadline := time.Now().Add(time.Second)
+		for countLaunches(f.calls("app.log")) == 0 && time.Now().Before(deadline) {
+			time.Sleep(10 * time.Millisecond)
+		}
+		f.ok("done", id)
+		if got := f.waitBackground(starting); got.code != 1 || !strings.Contains(got.stderr, "changed during launch") {
+			t.Fatalf("start after cancellation: %+v", got)
+		}
+		if got := f.header(id); got["status"] != "done" || got["workspace"] != nil {
+			t.Errorf("cancelled launch was published: %v", got)
+		}
+		if !hasCall(f.calls("app.log"), "do", "space.close", `{"confirmed":true,"id":"sp-test"}`) {
+			t.Error("new workspace was not closed")
+		}
+	})
+
 	t.Run("two ticks do not start the same task twice", func(t *testing.T) {
 		f := newFixture(t)
 		f.makeSpace("work")
@@ -1239,40 +1267,18 @@ worktree: %s
 		}
 	})
 
-	t.Run("a first message that did not go in is read then retried", func(t *testing.T) {
+	t.Run("a late first message is checked without a raw send", func(t *testing.T) {
 		f := newFixture(t)
 		f.makeSpace("work")
 		id := f.addTask("Add a search box")
 		f.fact("get.json", map[string]any{"state": "live", "first_message": map[string]any{"sent": false, "reason": "timeout"}})
+		f.fact("get_after_wait.json", map[string]any{"state": "live", "first_message": map[string]any{"sent": true}})
 		f.ok("start", id)
-		calls := f.calls("hc.log")
-		var sendIndex = -1
-		for i, call := range calls {
-			if call[0] == "send" {
-				if sendIndex >= 0 {
-					t.Fatalf("more than one send")
-				}
-				sendIndex = i
-				if call[1] != "--" || call[2] != "t9" {
-					t.Errorf("send %v", call)
-				}
-				taskFile := strings.Replace(f.taskPath(id), f.home, "~", 1)
-				if !strings.Contains(call[3], taskFile) {
-					t.Errorf("send text %q lacks %q", call[3], taskFile)
-				}
-			}
+		if calls := f.calls("hc.log"); !hasCall(calls, "read", "t9") || !hasCall(calls, "wait", "t9", "--timeout", "1") {
+			t.Errorf("first-message checks: %v", calls)
 		}
-		if sendIndex < 0 {
-			t.Fatalf("no send in %v", calls)
-		}
-		if !hasCall(calls[:sendIndex], "read") {
-			t.Error("no read before the send")
-		}
-		if !hasCall(calls[:sendIndex], "get") {
-			t.Error("no get before the send")
-		}
-		if status := f.header(id)["status"]; status != "working" {
-			t.Errorf("status %v", status)
+		if got := f.sent("t9"); len(got) > 0 {
+			t.Errorf("unexpected terminal send: %v", got)
 		}
 	})
 

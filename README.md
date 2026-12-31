@@ -97,9 +97,10 @@ show `role`, `workflow`, `stage` and the current `launch_id`. Use the
 handoff command from the active prompt; a replacement session has a new ID.
 A successor checks retirement of the predecessor before beginning work. If
 a handoff fails before transfer, fix the reported cause and repeat it with
-the same output. If delivery was interrupted and the new tab has no prompt,
-close that tab, set the task to `todo` and run `shp start <id>` to restart
-the saved stage with its input. A failed review can be retried; after the
+the same output. If delivery was interrupted, check `shp show <id>` and
+close any failed successor tab. If the recorded owner is still running,
+repeat the handoff from that tab. If the recorded owner is gone, set the
+task to `todo` and run `shp start <id>` to restart its saved stage. A failed review can be retried; after the
 first verdict, use `shp review` for fixes rather than handing off again.
 If the first final review hits the round limit, only the person may repeat
 the final handoff command with `--again`.

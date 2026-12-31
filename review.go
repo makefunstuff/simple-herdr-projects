@@ -50,12 +50,12 @@ func reviewCmd(raw []string) error {
 		return err
 	}
 	defer unlock()
-	return runReview(id, a.bools["again"], "", roleDef{})
+	return runReview(id, a.bools["again"], false, roleDef{})
 }
 
 // runReview is called with the task operation lock held. A final handoff
-// supplies its claim so the round and workflow completion record together.
-func runReview(id string, again bool, claim string, reviewer roleDef) error {
+// records the round and workflow completion together.
+func runReview(id string, again, finalHandoff bool, reviewer roleDef) error {
 	t, err := loadTask(id)
 	if err != nil {
 		return err
@@ -63,10 +63,12 @@ func runReview(id string, again bool, claim string, reviewer roleDef) error {
 	if err := reviewable(t); err != nil {
 		return err
 	}
-	if claim == "" {
-		if err := workflowGate(t); err != nil {
+	if finalHandoff {
+		if err := activeWorkflow(t); err != nil {
 			return err
 		}
+	} else if err := workflowGate(t); err != nil {
+		return err
 	}
 	cfg, err := config()
 	if err != nil {
@@ -112,7 +114,7 @@ func runReview(id string, again bool, claim string, reviewer roleDef) error {
 		return err
 	}
 	prompt := reviewPrompt(t, spaceHead, head, report, reviewer.body)
-	if claim != "" {
+	if finalHandoff {
 		prompt += "\nRead the implementer's handoff alongside the task: " + tilde(filepath.Join(filepath.Dir(t.path), t.id+".handoff-"+t.head.text("stage")+".md"))
 	}
 	reviewerArgv := roleAgent("reviewer", reviewer, nil, cfg)
@@ -131,7 +133,7 @@ func runReview(id string, again bool, claim string, reviewer roleDef) error {
 	if _, err := hc("label", terminal, "herdr.task="+id, "herdr.role=reviewer"); err != nil {
 		return err
 	}
-	if err := deliver(terminal, prompt, id); err != nil {
+	if err := deliver(terminal, id); err != nil {
 		return err
 	}
 	kill(previous)
@@ -146,7 +148,7 @@ func runReview(id string, again bool, claim string, reviewer roleDef) error {
 	if now != head {
 		return refuse("%s moved from %.7s to %.7s during round %d; no round recorded, review again", id, head, now, round)
 	}
-	if err := recordRound(t, round, head, report, claim); err != nil {
+	if err := recordRound(t, round, head, report, finalHandoff); err != nil {
 		return err
 	}
 	_ = os.Remove(report)
@@ -211,10 +213,20 @@ func workflowGate(t task) error {
 	if wf.mode != "separate" {
 		return nil
 	}
+	if err := activeWorkflow(t); err != nil {
+		return err
+	}
 	if t.head.text("stage") == lastWorkingStep(wf) && t.head.text("reviewed") == "1" {
 		return nil
 	}
 	return refuse("%s is at stage %q of workflow %s; finish the steps with shp handoff before review", t.id, t.head.text("stage"), wf.name)
+}
+
+func activeWorkflow(t task) error {
+	if paused(t.head.text("step")) || len(t.head.list("asks")) > 0 {
+		return refuse("%s is paused or waiting for an answer", t.id)
+	}
+	return nil
 }
 
 func reviewedCmd(raw []string) error {
@@ -261,7 +273,7 @@ func reviewedCmd(raw []string) error {
 		return refuse("%s uses workflow %s; its verdicts come from shp review, not a manual report", t.id, t.head.text("workflow"))
 	}
 	done, _ := t.head.number("review")
-	return recordRound(t, done+1, head, expand(report), "")
+	return recordRound(t, done+1, head, expand(report), false)
 }
 
 // reviewable refuses a task that has no work under way to review.
@@ -274,9 +286,9 @@ func reviewable(t task) error {
 
 // recordRound copies a report beside its task and records the round's counts
 // and the commit it reviewed.
-func recordRound(t task, round int, head, report, claim string) error {
+func recordRound(t task, round int, head, report string, finalHandoff bool) error {
 	recovery := "fix the report header, then run shp reviewed --report " + tilde(report) + " " + t.id
-	if claim != "" {
+	if finalHandoff {
 		recovery = "retry the final handoff to get an independent report"
 	} else if t.head.text("role") != "" || t.head.text("workflow") != "" {
 		recovery = "run shp review " + t.id + " to get an independent report"
@@ -299,12 +311,18 @@ func recordRound(t task, round int, head, report, claim string) error {
 		if err := reviewable(*cur); err != nil {
 			return err
 		}
-		if claim != "" {
-			if cur.head.text("handoff_claim") != claim {
-				return refuse("%s: final handoff changed during review", t.id)
+		if separate, err := taskSeparate(*cur); err != nil {
+			return err
+		} else if separate {
+			if err := activeWorkflow(*cur); err != nil {
+				return err
+			}
+		}
+		if finalHandoff {
+			if err := checkHandoffState(t, *cur); err != nil {
+				return err
 			}
 			cur.head.set("reviewed", "1")
-			cur.head.set("handoff_claim", nil)
 		}
 		cur.head.set("review", json.Number(strconv.Itoa(round)))
 		cur.head.set("reviewed_commit", head)

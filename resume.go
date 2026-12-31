@@ -80,7 +80,12 @@ func resumeCmd(raw []string) error {
 		}
 		session, err := sessionFor(tab.folder, tab.opening)
 		if err != nil {
-			fmt.Printf("%s: could not: %v\n", tab.who, err)
+			advice := "close the bare tab, set the task to todo and run shp start " + tab.who
+			if strings.HasPrefix(tab.who, "space ") {
+				name := strings.TrimSuffix(strings.TrimPrefix(tab.who, "space "), "'s Assistant")
+				advice = "close the bare Assistant tab and run shp space start " + name
+			}
+			fmt.Printf("%s: could not: %v; %s\n", tab.who, err, advice)
 			failed = true
 			continue
 		}
@@ -258,7 +263,7 @@ func sessionFor(folder, opening string) (string, error) {
 			return strings.TrimSuffix(filepath.Base(path), ".jsonl"), nil
 		}
 	}
-	return "", refuse("no Claude session in %s starts with %q; close the bare task tab and restart the saved stage with shp start after setting it to todo", tilde(dir), opening)
+	return "", refuse("no Claude session in %s starts with %q", tilde(dir), opening)
 }
 
 // firstPrompt is the text of the first user message in a Claude transcript,

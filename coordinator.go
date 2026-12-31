@@ -119,7 +119,7 @@ func startCoordinator(name string) error {
 	if _, err := hc("label", terminal, "herdr.role=coordinator"); err != nil {
 		return err
 	}
-	if err := deliver(terminal, prompt, name); err != nil {
+	if err := deliver(terminal, name); err != nil {
 		return err
 	}
 	fmt.Printf("space %s: its Assistant is in %s\n", name, terminal)

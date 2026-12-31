@@ -174,8 +174,8 @@ func makeWorktree(spaceHead header, t task) error {
 	return err
 }
 
-// deliver checks a launch task went in, and retries after reading; it never resends blind.
-func deliver(terminal, text, id string) error {
+// deliver waits for native delivery to settle. It never types a task into the terminal.
+func deliver(terminal, id string) error {
 	var first map[string]any
 	for range 3 {
 		reply, err := hcJSON("get", terminal)
@@ -186,22 +186,16 @@ func deliver(terminal, text, id string) error {
 		if sent, _ := first["sent"].(bool); first == nil || sent {
 			return nil
 		}
+		if reply["state"] != "live" || foreground(reply) == "" {
+			break
+		}
 		if _, err := hc("read", terminal); err != nil {
 			return err
 		}
 		if _, err := hcJSON("wait", terminal, "--timeout", "1"); err != nil {
 			return err
 		}
-		reply, err = hcJSON("get", terminal)
-		if err != nil {
-			return err
-		}
-		if reply["state"] != "live" {
-			break
-		}
-		if _, _, err := run("hc", "send", "--", terminal, text); err == nil {
-			return nil
-		}
+
 	}
 	why := ""
 	if reason, _ := first["reason"].(string); reason != "" {
@@ -248,6 +242,9 @@ func start(id string, queued bool) (task, error) {
 		if _, err := loadRole(t.head.text("role"), true); err != nil {
 			return task{}, err
 		}
+	}
+	if _, err := taskRole(t); err != nil {
+		return task{}, err
 	}
 	live, err := currentTerminal(id)
 	if err != nil {
@@ -370,10 +367,16 @@ func claim(id string, queued bool) (task, string, error) {
 
 // taskRole selects the role whose argv runs in the current worker tab.
 func taskRole(t task) (roleDef, error) {
+	if err := validateTaskRole(t.head.text("role"), t.head.text("workflow"), t.head.text("stage")); err != nil {
+		return roleDef{}, err
+	}
 	if t.head.text("workflow") != "" {
 		wf, err := workflowForTask(t)
 		if err != nil {
 			return roleDef{}, err
+		}
+		if wf.mode == "separate" && len(t.head.words("agent")) != 0 {
+			return roleDef{}, refuse("%s: separate workflows use per-role argv, not a task agent override", t.id)
 		}
 		stage := t.head.text("stage")
 		if stage == "" || wf.mode == "single" {
@@ -442,7 +445,6 @@ func launch(spaceHead header, t task) (string, error) {
 			cur.head.set("stage", role.name)
 			if separate {
 				cur.head.set("launch_id", launchID)
-				cur.head.set("handoff_claim", nil)
 			}
 			return nil
 		}); err != nil {
@@ -470,7 +472,14 @@ func launch(spaceHead header, t task) (string, error) {
 		}
 		return "", refuse("herdr-app made no workspace for %s's separate workflow", t.id)
 	}
+	if _, err := hc(append([]string{"label", terminal, "herdr.task=" + t.id}, labels...)...); err != nil {
+		return workspace, err
+	}
 	if _, err := update(t.id, func(cur *task) error {
+		status := cur.head.text("status")
+		if (status != "working" && status != "needs") || separate && cur.head.text("launch_id") != launchID {
+			return refuse("%s changed during launch; closing the new workspace", t.id)
+		}
 		var recorded any
 		if workspace != "" {
 			recorded = workspace
@@ -478,16 +487,16 @@ func launch(spaceHead header, t task) (string, error) {
 		cur.head.set("workspace", recorded)
 		return nil
 	}); err != nil {
-		return workspace, err
-	}
-	if _, err := hc(append([]string{"label", terminal, "herdr.task=" + t.id}, labels...)...); err != nil {
+		if workspace == "" {
+			kill([]string{terminal})
+		}
 		return workspace, err
 	}
 	if separate {
 		if err := awaitStagePrompt(terminal); err != nil {
 			return workspace, err
 		}
-	} else if err := deliver(terminal, prompt, t.id); err != nil {
+	} else if err := deliver(terminal, t.id); err != nil {
 		return workspace, err
 	}
 	reply, err = hcJSON("get", terminal)
@@ -608,7 +617,7 @@ func release(before task, previous, workspace string) error {
 	if t.head.text("status") != "working" {
 		return nil
 	}
-	for _, key := range []string{"workspace", "role", "stage", "launch_id", "handoff_claim"} {
+	for _, key := range []string{"workspace", "role", "stage", "launch_id"} {
 		if before.head.has(key) {
 			t.head.set(key, before.head.val(key))
 			continue

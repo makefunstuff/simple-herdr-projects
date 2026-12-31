@@ -188,6 +188,16 @@ func TestSingleAndSeparateWorkflows(t *testing.T) {
 		t.Fatalf("retirement did not target the planner")
 	}
 	f.ok("ask", id2, "Which proof?")
+	f.fact("get.json", shell("t11", map[string]any{"herdr.task": id2, "herdr.stage": "builder", "herdr.launch": builderLaunch}))
+	if got := f.refused("say", id2, "Use the checks"); !strings.Contains(got, "shp resume") {
+		t.Errorf("message to a bare shell: %s", got)
+	}
+	if got := f.header(id2); got["status"] != "needs" || len(f.sent("t11")) != 0 {
+		t.Fatalf("bare shell received answer or lost ask: %v", got)
+	}
+	if err := os.Remove(filepath.Join(f.state, "get.json")); err != nil {
+		t.Fatal(err)
+	}
 	f.ok("say", id2, "Use the checks")
 	if !hasCall(f.calls("hc.log"), "send", "--", "t11", "Use the checks") {
 		t.Error("answer did not reach the current launch")
@@ -246,7 +256,17 @@ func TestSingleAndSeparateWorkflows(t *testing.T) {
 	}
 	f.gitAt(worktree, "-c", "user.name=Test", "-c", "user.email=[EMAIL]", "commit", "--allow-empty", "-qm", "addressed review")
 	factReport("---\nblocker: 0\nmajor: 0\nminor: 0\n---\nClean.\n")
+	f.ok("status", id2, "--step", "PAUSED: waiting for a decision")
+	if got := f.refused("review", id2, "--again"); !strings.Contains(got, "paused") {
+		t.Errorf("paused review: %s", got)
+	}
+	f.ok("status", id2, "--step", "Resumed")
 	f.ok("review", id2, "--again")
+	f.ok("status", id2, "--step", "STOPPED: hold publication")
+	if got := f.refused("ready", id2); !strings.Contains(got, "paused") {
+		t.Errorf("paused ready: %s", got)
+	}
+	f.ok("status", id2, "--step", "Resumed")
 	f.ok("ready", id2, "--summary", "Built and reviewed")
 }
 
