@@ -140,13 +140,10 @@ func reviewCmd(raw []string) error {
 		kill([]string{terminal})
 		return err
 	}
-	if err := deliver(terminal, prompt, id); err != nil {
+	baseline, err := deliver(terminal, prompt, id)
+	if err != nil {
 		kill([]string{terminal})
 		return err
-	}
-	var baseline float64
-	if reply, err := hcJSON("get", terminal); err == nil {
-		baseline, _ = reply["turn"].(float64)
 	}
 	kill(previous)
 	fmt.Printf("%s: round %d is with the reviewer in %s\n", id, round, terminal)
@@ -162,10 +159,7 @@ func reviewCmd(raw []string) error {
 		return refuse("%s moved from %.7s to %.7s during round %d; no round recorded, review again", id, head, now, round)
 	}
 	headVerified = true
-	if err := os.WriteFile(report, []byte(text), 0o644); err != nil { // record the validated snapshot
-		return wrap(report, err)
-	}
-	if err := recordRound(t, round, head, report); err != nil {
+	if err := recordRound(t, round, head, report, text); err != nil {
 		return err
 	}
 	recorded = true
@@ -185,13 +179,13 @@ func awaitReport(terminal, report string, baseline float64) (string, error) {
 	settle := false // last wait saw no status, or only idle, to settle on
 	for {
 		if isFile(report) {
-			if _, _, err := reportCounts(report); err == nil {
+			if _, validated, err := reportCounts(report); err == nil {
 				if settle {
 					if info, err := os.Stat(report); err == nil && info.Size() == lastSize && info.ModTime().Equal(lastMod) {
 						stable++
 						if stable >= 2 {
-							if counts, text, err := reportCounts(report); err == nil && (counts[0]+counts[1]+counts[2] == 0 || hasFindings(report, text)) {
-								return snapshot(report)
+							if counts, _, err := reportCounts(report); err == nil && (counts[0]+counts[1]+counts[2] == 0 || hasFindings(report, validated)) {
+								return validated, nil
 							}
 							if stable >= 4 { // header only, still no body: give up
 								return "", refuse("the reviewer in %s left %s with counts but no findings; no round recorded", terminal, report)
@@ -207,10 +201,13 @@ func awaitReport(terminal, report string, baseline float64) (string, error) {
 				}
 				settle = state == "" || state == "idle"
 				if ended {
-					if counts, text, err := reportCounts(report); err == nil && (counts[0]+counts[1]+counts[2] > 0 && !hasFindings(report, text)) {
-						return "", refuse("the reviewer in %s ended with counts but no findings in %s; no round recorded", terminal, report)
+					if counts, text, err := reportCounts(report); err == nil {
+						if counts[0]+counts[1]+counts[2] > 0 && !hasFindings(report, text) {
+							return "", refuse("the reviewer in %s ended with counts but no findings in %s; no round recorded", terminal, report)
+						}
+						return text, nil
 					}
-					return snapshot(report)
+					return validated, nil
 				}
 				time.Sleep(time.Second)
 				continue
@@ -220,7 +217,7 @@ func awaitReport(terminal, report string, baseline float64) (string, error) {
 			}
 			partial++
 			if partial > 3 { // unchanged malformed content: recordRound reports it
-				return snapshot(report)
+				return readText(report)
 			}
 			ended, state, err := reviewerWait(terminal, "5", baseline)
 			if err != nil {
@@ -233,7 +230,7 @@ func awaitReport(terminal, report string, baseline float64) (string, error) {
 				if counts, text, err := reportCounts(report); err == nil && (counts[0]+counts[1]+counts[2] > 0 && !hasFindings(report, text)) {
 					return "", refuse("the reviewer in %s ended with counts but no findings in %s; no round recorded", terminal, report)
 				}
-				return snapshot(report) // recordRound reports the unparsable report
+				return readText(report) // recordRound reports the unparsable report
 			}
 			time.Sleep(time.Second) // a fast wait must not burn the retries
 			continue
@@ -245,7 +242,7 @@ func awaitReport(terminal, report string, baseline float64) (string, error) {
 				if counts, text, err := reportCounts(report); err == nil && (counts[0]+counts[1]+counts[2] > 0 && !hasFindings(report, text)) {
 					return "", refuse("the reviewer in %s ended with counts but no findings in %s; no round recorded", terminal, report)
 				}
-				return snapshot(report)
+				return readText(report)
 			}
 			continue
 		}
@@ -259,15 +256,6 @@ func awaitReport(terminal, report string, baseline float64) (string, error) {
 			time.Sleep(5 * time.Second) // an idle reviewer ends a wait at once
 		}
 	}
-}
-
-// snapshot is the validated report text, for recordRound to record as-is.
-func snapshot(report string) (string, error) {
-	text, err := readText(report)
-	if err != nil {
-		return "", err
-	}
-	return text, nil
 }
 
 // reviewerWait waits once on a reviewer, reporting whether it has ended and
@@ -393,7 +381,7 @@ func reviewedCmd(raw []string) error {
 		return err
 	}
 	done, _ := t.head.number("review")
-	return recordRound(t, done+1, head, expand(report))
+	return recordRound(t, done+1, head, expand(report), "")
 }
 
 // reviewable refuses a task that has no work under way to review.
@@ -406,8 +394,15 @@ func reviewable(t task) error {
 
 // recordRound copies a report beside its task and records the round's counts
 // and the commit it reviewed.
-func recordRound(t task, round int, head, report string) error {
-	counts, text, err := reportCounts(report)
+func recordRound(t task, round int, head, report, snapshot string) error {
+	var counts []int
+	var text string
+	var err error
+	if snapshot != "" {
+		counts, text, err = reportCountsText(report, snapshot)
+	} else {
+		counts, text, err = reportCounts(report)
+	}
 	if err != nil {
 		return err
 	}
@@ -504,6 +499,25 @@ func readyCmd(raw []string) error {
 	}
 	fmt.Println(taskLine(t.head))
 	return nil
+}
+
+// reportCountsText is reportCounts on text already read, for a validated snapshot.
+func reportCountsText(report, text string) ([]int, string, error) {
+	noCounts := refuse("%s has no header of blocker, major and minor counts; no round recorded "+
+		"(add one, then shp reviewed --report it)", tilde(report))
+	head, _, err := parseText(report, text)
+	if err != nil {
+		return nil, "", noCounts
+	}
+	counts := make([]int, len(levels))
+	for i, level := range levels {
+		n, ok := head.number(level)
+		if !ok || n < 0 {
+			return nil, "", noCounts
+		}
+		counts[i] = n
+	}
+	return counts, text, nil
 }
 
 // reviewedNow refuses a task on head whose last round is missing, stale or

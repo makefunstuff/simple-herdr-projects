@@ -135,42 +135,44 @@ func makeWorktree(spaceHead header, t task) error {
 }
 
 // deliver checks a launch task went in, and retries after reading; it never resends blind.
-func deliver(terminal, text, id string) error {
+func deliver(terminal, text, id string) (float64, error) {
 	var first map[string]any
 	for range 3 {
 		reply, err := hcJSON("get", terminal)
 		if err != nil {
-			return err
+			return 0, err
 		}
+		turn, _ := reply["turn"].(float64)
 		first, _ = reply["first_message"].(map[string]any)
 		if sent, _ := first["sent"].(bool); first == nil || sent {
-			return nil
+			return turn, nil
 		}
 		if bareShell(reply) {
 			break // dead agent: never type into its bare shell
 		}
 		if _, err := hc("read", terminal); err != nil {
-			return err
+			return 0, err
 		}
 		if _, err := hcJSON("wait", terminal, "--timeout", "1"); err != nil {
-			return err
+			return 0, err
 		}
 		reply, err = hcJSON("get", terminal)
 		if err != nil {
-			return err
+			return 0, err
 		}
+		turn, _ = reply["turn"].(float64)
 		if reply["state"] != "live" || bareShell(reply) {
 			break
 		}
 		if _, _, err := run("hc", "send", "--", terminal, text); err == nil {
-			return nil
+			return turn, nil
 		}
 	}
 	why := ""
 	if reason, _ := first["reason"].(string); reason != "" {
 		why = " (" + reason + ")"
 	}
-	return refuse("%s: the agent's first message was not sent%s", id, why)
+	return 0, refuse("%s: the agent's first message was not sent%s", id, why)
 }
 
 // start makes the worktree and launches the worker; a queued start also takes a slot.
@@ -338,7 +340,7 @@ func launch(spaceHead header, t task) (string, error) {
 		kill([]string{terminal})
 		return workspace, err
 	}
-	if err := deliver(terminal, prompt, t.id); err != nil {
+	if _, err := deliver(terminal, prompt, t.id); err != nil {
 		kill([]string{terminal})
 		return workspace, err
 	}

@@ -228,6 +228,11 @@ func busyShell(addresses []string) bool {
 		if err != nil || !bareShell(reply) {
 			return true
 		}
+		// A matching PID alone is not a shell: `exec nvim` keeps the PID.
+		// Require a recognized shell name, deferring on anything else.
+		if front, _ := reply["foreground"].(map[string]any); !slices.Contains([]string{"bash", "sh", "zsh", "fish"}, fmt.Sprint(front["name"])) {
+			return true
+		}
 	}
 	return false
 }
