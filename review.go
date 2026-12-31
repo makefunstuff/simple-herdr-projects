@@ -134,7 +134,7 @@ func runReview(id string, again, finalHandoff bool, reviewer roleDef) error {
 	if _, err := hc("label", terminal, "herdr.task="+id, "herdr.role=reviewer"); err != nil {
 		return err
 	}
-	if err := deliver(terminal, id, reviewerArgv); err != nil && !isFile(report) {
+	if err := deliver(terminal, id, reviewerArgv, prompt); err != nil && !isFile(report) {
 		if strings.Contains(err.Error(), "exited right after launch") {
 			return refuse("the reviewer in %s ended without writing %s; no round recorded", terminal, report)
 		}

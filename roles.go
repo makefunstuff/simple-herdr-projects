@@ -88,6 +88,7 @@ func loadRole(name string, explicit bool) (roleDef, error) {
 		if err != nil {
 			return roleDef{}, err
 		}
+		text = strings.ReplaceAll(text, "\r\n", "\n")
 		head, body, perr := parseText(path, text)
 		if perr == nil {
 			var agent []string
@@ -122,6 +123,7 @@ func loadRole(name string, explicit bool) (roleDef, error) {
 		if err != nil {
 			return roleDef{}, err
 		}
+		text = strings.ReplaceAll(text, "\r\n", "\n")
 		body := stripFrontmatter(text)
 		if strings.TrimSpace(body) != "" && !(body == text && strings.HasPrefix(text, "---\n")) {
 			return roleDef{name: name, body: body}, nil
@@ -420,6 +422,16 @@ func handoffCmd(raw []string) error {
 	if t.head.text("workflow") == "" {
 		return refuse("%s has no workflow; handoff is for separate workflows", t.id)
 	}
+	_, spaceHead, _, err := loadSpace(t.space)
+	if err != nil {
+		return err
+	}
+	if err := needRepo(t.space, spaceHead); err != nil {
+		return err
+	}
+	if err := verifyWorktree(spaceHead, t); err != nil {
+		return err
+	}
 	wf, err := workflowForTask(t)
 	if err != nil {
 		return err
@@ -563,16 +575,16 @@ func launchNext(t task, wf workflow, r roleDef, argv []string, previous string) 
 		return err
 	}
 	fail := func(err error) error {
-		removeLaunchArgv(id, launchID)
 		if stopErr := stopTerminal(terminal); stopErr != nil {
 			return errors.Join(err, stopErr)
 		}
+		removeLaunchArgv(id, launchID)
 		return errors.Join(err, setSuccessor(id, ""))
 	}
 	if _, err := hc("label", terminal, "herdr.task="+t.id, "herdr.role="+step, "herdr.stage="+step, "herdr.launch="+launchID); err != nil {
 		return fail(err)
 	}
-	if err := awaitStagePrompt(terminal, id, argv); err != nil {
+	if err := awaitStagePrompt(terminal, id, argv, prompt); err != nil {
 		return fail(err)
 	}
 	if _, err := update(id, func(cur *task) error {
@@ -639,8 +651,8 @@ func openStepTab(t task, step string, argv []string, workspace, prompt string) (
 
 // Await acknowledgement from the launcher itself. A generic live terminal
 // could be a shell; never fall back to typing the handoff into it.
-func awaitStagePrompt(terminal, id string, argv []string) error {
-	return awaitMessage(terminal, id, argv, 30)
+func awaitStagePrompt(terminal, id string, argv []string, text string) error {
+	return awaitMessage(terminal, id, argv, text, 30)
 }
 
 func stopStage(id, stage, launch string) error {

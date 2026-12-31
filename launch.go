@@ -129,6 +129,46 @@ func commonDir(path string) (string, error) {
 	return resolveDir(text)
 }
 
+// verifyWorktree checks an existing checkout is the task's own branch in the
+// space's repo.
+func verifyWorktree(spaceHead header, t task) error {
+	repo, err := resolveDir(expand(spaceHead.text("folder")))
+	if err != nil {
+		return err
+	}
+	worktree := expand(t.head.text("worktree"))
+	branch := t.head.text("branch")
+	if !exists(worktree) {
+		return refuse("%s has no worktree at %s", t.id, tilde(worktree))
+	}
+	where, err := resolveDir(worktree)
+	if err != nil {
+		return err
+	}
+	if repo == where {
+		return refuse("%s: its worktree is the repo itself", t.id)
+	}
+	current, err := git("-C", worktree, "rev-parse", "--abbrev-ref", "HEAD")
+	if err != nil {
+		return err
+	}
+	if current = strings.TrimSpace(current); current != branch {
+		return refuse("%s exists on %s, not %s", tilde(worktree), current, branch)
+	}
+	here, err := commonDir(worktree)
+	if err != nil {
+		return err
+	}
+	there, err := commonDir(repo)
+	if err != nil {
+		return err
+	}
+	if here != there {
+		return refuse("%s belongs to another repo, not %s", tilde(worktree), tilde(repo))
+	}
+	return nil
+}
+
 // makeWorktree creates a task's worktree, or checks the one it has.
 func makeWorktree(spaceHead header, t task) error {
 	repo, err := resolveDir(expand(spaceHead.text("folder")))
@@ -138,32 +178,7 @@ func makeWorktree(spaceHead header, t task) error {
 	worktree := expand(t.head.text("worktree"))
 	branch := t.head.text("branch")
 	if exists(worktree) {
-		where, err := resolveDir(worktree)
-		if err != nil {
-			return err
-		}
-		if repo == where {
-			return refuse("%s: its worktree is the repo itself", t.id)
-		}
-		current, err := git("-C", worktree, "rev-parse", "--abbrev-ref", "HEAD")
-		if err != nil {
-			return err
-		}
-		if current = strings.TrimSpace(current); current != branch {
-			return refuse("%s exists on %s, not %s", tilde(worktree), current, branch)
-		}
-		here, err := commonDir(worktree)
-		if err != nil {
-			return err
-		}
-		there, err := commonDir(repo)
-		if err != nil {
-			return err
-		}
-		if here != there {
-			return refuse("%s belongs to another repo, not %s", tilde(worktree), tilde(repo))
-		}
-		return nil
+		return verifyWorktree(spaceHead, t)
 	}
 	if branchExists(repo, branch) {
 		return refuse("branch %s already exists", branch)
@@ -177,8 +192,8 @@ func makeWorktree(spaceHead header, t task) error {
 
 // deliver waits for native delivery to settle, checking that the agent shp
 // launched is running. It never types a task into a terminal.
-func deliver(terminal, id string, argv []string) error {
-	return awaitMessage(terminal, id, argv, 4)
+func deliver(terminal, id string, argv []string, text string) error {
+	return awaitMessage(terminal, id, argv, text, 4)
 }
 
 // start makes the worktree and launches the worker; a queued start also takes a slot.
@@ -332,25 +347,6 @@ func claim(before task, queued bool) (task, string, error) {
 	return t, previous, nil
 }
 
-// taskRole selects the role whose argv runs in the current worker tab.
-func taskRole(t task) (roleDef, error) {
-	if t.head.text("workflow") != "" {
-		wf, err := workflowForTask(t)
-		if err != nil {
-			return roleDef{}, err
-		}
-		stage, err := workerStage(t, wf)
-		if err != nil {
-			return roleDef{}, err
-		}
-		if wf.mode == "single" {
-			return loadRole(wf.steps[0], true)
-		}
-		return loadRole(stage, true)
-	}
-	return standaloneRole(t)
-}
-
 // launchArgvPath keys a launch's argv by its launch id, so a new launch
 // never replaces the snapshot the persisted task still selects.
 func launchArgvPath(id, launch string) string {
@@ -387,12 +383,10 @@ func taskArgv(t task, cfg header) ([]string, error) {
 		}
 		return argv, checkArgv(t.id, argv)
 	}
-	r, err := taskRole(t)
-	if err != nil {
-		return nil, err
+	if launch := t.head.text("launch_id"); launch != "" {
+		return nil, refuse("%s: its launch %s has no saved argv; close its tab, set the task to todo and run shp start %s", t.id, launch, t.id)
 	}
-	argv := roleAgent(r.name, r, t.head.words("agent"), cfg)
-	return argv, checkArgv(r.name, argv)
+	return nil, refuse("%s: its role is unknown; reset the task to todo and run shp start %s", t.id, t.id)
 }
 
 func standaloneRole(t task) (roleDef, error) {
@@ -574,10 +568,10 @@ func launch(spaceHead header, t task, plan workerLaunch) (string, string, error)
 		return workspace, terminal, err
 	}
 	if plan.separate {
-		if err := awaitStagePrompt(terminal, t.id, plan.argv); err != nil {
+		if err := awaitStagePrompt(terminal, t.id, plan.argv, plan.prompt); err != nil {
 			return workspace, terminal, err
 		}
-	} else if err := deliver(terminal, t.id, plan.argv); err != nil {
+	} else if err := deliver(terminal, t.id, plan.argv, plan.prompt); err != nil {
 		return workspace, terminal, err
 	}
 	reply, err = hcJSON("get", terminal)
@@ -651,7 +645,6 @@ func confirmStopped(terminal string) error {
 // unless the worker got far enough to ask something. Closing is best effort:
 // the space may already be gone.
 func release(before task, previous, workspace, terminal, launchID string) error {
-	removeLaunchArgv(before.id, launchID)
 	var err error
 	if workspace != "" {
 		_, err = herdrApp("space.close", map[string]any{"id": workspace, "confirmed": true})
@@ -697,7 +690,11 @@ func release(before task, previous, workspace, terminal, launchID string) error 
 		}
 	}
 	t.head.set("status", previous)
-	return writeText(t.path, render(t.head, t.body))
+	if err := writeText(t.path, render(t.head, t.body)); err != nil {
+		return err
+	}
+	removeLaunchArgv(before.id, launchID)
+	return nil
 }
 
 func startCmd(raw []string) error {

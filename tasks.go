@@ -243,6 +243,11 @@ func addCmd(raw []string) error {
 			return refuse("--agent with a separate workflow is ambiguous; set the agent on each role instead")
 		}
 	}
+	if hasRole || hasWorkflow {
+		if err := validateLaunchChoice(agent, chosenRole, hasRole, wf, hasWorkflow); err != nil {
+			return err
+		}
+	}
 	unlock, err := lock()
 	if err != nil {
 		return err
@@ -324,6 +329,43 @@ func validateTaskRole(role, workflow, stage string) error {
 	}
 	if role == "reviewer" || role == "assistant" || role == "coordinator" {
 		return refuse("%s is not a worker role", role)
+	}
+	return nil
+}
+
+// validateLaunchChoice refuses an invalid effective argv before a task is
+// written: the same config, role and override precedence start uses.
+func validateLaunchChoice(agent []any, roleName string, hasRole bool, wf workflow, hasWorkflow bool) error {
+	cfg, err := config()
+	if err != nil {
+		return err
+	}
+	words, _ := asStrings(agent)
+	if hasRole {
+		r, err := loadRole(roleName, true)
+		if err != nil {
+			return err
+		}
+		if err := checkArgv(r.name, roleAgent(r.name, r, words, cfg)); err != nil {
+			return err
+		}
+	}
+	if hasWorkflow {
+		for i, step := range wf.steps {
+			r, err := loadRole(step, true)
+			if err != nil {
+				return err
+			}
+			var override []string
+			if step == "reviewer" {
+				override = nil
+			} else if wf.mode == "single" && i == 0 {
+				override = words
+			}
+			if err := checkArgv(step, roleAgent(step, r, override, cfg)); err != nil {
+				return err
+			}
+		}
 	}
 	return nil
 }
@@ -596,9 +638,10 @@ func askTime() string {
 
 // Require a positively identified foreground agent rather than treating any
 // live terminal (including editors and nested shells) as a message target.
-func awaitMessage(terminal, id string, argv []string, attempts int) error {
+func awaitMessage(terminal, id string, argv []string, text string, attempts int) error {
 	var first map[string]any
-	var reason string
+	var lastReason string
+	var last map[string]any
 	for check := range attempts {
 		reply, err := hcJSON("get", terminal)
 		if err != nil {
@@ -607,6 +650,7 @@ func awaitMessage(terminal, id string, argv []string, attempts int) error {
 		if reply["state"] != "live" {
 			return refuse("%s: the agent exited right after launch", id)
 		}
+		last = reply
 		ack, ok := reply["first_message"].(map[string]any)
 		if !ok {
 			return refuse("%s: no first-message acknowledgement from %s", id, terminal)
@@ -619,9 +663,9 @@ func awaitMessage(terminal, id string, argv []string, attempts int) error {
 			return nil
 		}
 		if r, _ := ack["reason"].(string); r != "" {
-			reason = r
+			lastReason = r
 		}
-		if check == attempts-1 || foreground(reply) == "" {
+		if check == attempts-1 {
 			break
 		}
 		if _, err := hc("read", terminal); err != nil {
@@ -634,9 +678,21 @@ func awaitMessage(terminal, id string, argv []string, attempts int) error {
 	if first == nil {
 		return refuse("%s: no first-message acknowledgement from %s", id, terminal)
 	}
+	// A confirmed non-delivery (sent: false) may be retried once after the
+	// agent shp launched is verified in front. A shell or an unknown
+	// foreground never receives the task.
+	if last != nil && agentForeground(last, argv) && text != "" {
+		if stdout, stderr, err := run("hc", "send", "--", terminal, text); err != nil {
+			return refuse("%s: the agent's first message was not sent: %s", id, reason(stderr, stdout))
+		}
+		if reply, err := hcJSON("get", terminal); err == nil && reply["state"] == "live" && agentForeground(reply, argv) {
+			return nil
+		}
+		return refuse("%s: the agent took the first message but is no longer running", id)
+	}
 	why := ""
-	if reason != "" {
-		why = " (" + reason + ")"
+	if lastReason != "" {
+		why = " (" + lastReason + ")"
 	}
 	return refuse("%s: the agent's first message was not sent%s", id, why)
 }
@@ -670,13 +726,9 @@ func agentForeground(reply map[string]any, argv []string) bool {
 	if program == name {
 		return true
 	}
-	status, _ := reply["status"].(map[string]any)
-	app, _ := status["app"].(string)
-	if app == "claude-code" {
-		app = "claude"
-	}
-	// A recognised app counts only when it is the agent shp launched.
-	return app != "" && app == name
+	// A launcher's status can outlive its agent, so it never overrides a
+	// foreground we can name. Only the executable (or its argv) counts.
+	return false
 }
 
 func scriptRuntime(name string) bool {

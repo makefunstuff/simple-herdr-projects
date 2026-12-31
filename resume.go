@@ -134,6 +134,10 @@ func agentTabs() (tabs []agentTab, failed bool, err error) {
 	if err != nil {
 		return nil, false, err
 	}
+	folderCount := map[string]int{}
+	for _, s := range found {
+		folderCount[expand(s.head.text("folder"))]++
+	}
 	for _, s := range found {
 		workspace := s.head.text("herdr_space")
 		if workspace == "" {
@@ -146,11 +150,16 @@ func agentTabs() (tabs []agentTab, failed bool, err error) {
 		if len(alive) == 0 {
 			continue
 		}
+		folder := expand(s.head.text("folder"))
 		argv, ok, err := readArgvFile(assistantArgvPath(s.name))
 		if err != nil {
 			fmt.Printf("space %s's Assistant: could not: %v\n", s.name, err)
 			failed = true
 			continue
+		}
+		opening := "You are the Assistant for" // legacy sessions, when unambiguous
+		if ok || folderCount[folder] > 1 {
+			opening = "You are the Assistant for the space " + s.name + ","
 		}
 		if !ok {
 			// Legacy Assistant: its space override or the coordinator config.
@@ -163,9 +172,9 @@ func agentTabs() (tabs []agentTab, failed bool, err error) {
 			tabs = append(tabs, agentTab{
 				who:      "space " + s.name + "'s Assistant",
 				terminal: terminal,
-				folder:   expand(s.head.text("folder")),
+				folder:   folder,
 				argv:     argv,
-				opening:  "You are the Assistant for", // the start of every Assistant guide shp has given
+				opening:  opening,
 				message:  fmt.Sprintf("%s Check your space with shp list --space %s and re-run what was in flight.", restarted, s.name),
 			})
 		}

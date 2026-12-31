@@ -357,7 +357,7 @@ func TestResumeUsesSavedAssistantArgv(t *testing.T) {
 	if err := os.Remove(filepath.Join(f.store, "roles", "assistant.md")); err != nil {
 		t.Fatal(err)
 	}
-	f.transcript(f.repo, "s-assistant", "You are the Assistant for the space work.", time.Hour)
+	f.transcript(f.repo, "s-assistant", "You are the Assistant for the space work, working in it.", time.Hour)
 	f.fact("ls.json", map[string]any{"terminals": []any{
 		shell("t20", map[string]any{"herdr.role": "coordinator", "herdr.space": workspace}),
 	}})
@@ -467,7 +467,7 @@ func TestLegacyAssistantUsesConfigNotNewRoleOverride(t *testing.T) {
 		t.Fatal(err)
 	}
 	workspace := spaceHead.text("herdr_space")
-	f.transcript(f.repo, "s-assistant", "You are the Assistant for the space work.", time.Hour)
+	f.transcript(f.repo, "s-assistant", "You are the Assistant for the space work, working in it.", time.Hour)
 	f.fact("ls.json", map[string]any{"terminals": []any{
 		shell("t20", map[string]any{"herdr.role": "coordinator", "herdr.space": workspace}),
 	}})
@@ -711,5 +711,238 @@ func TestRoleDirectoryPreventsTaskCreation(t *testing.T) {
 	wantIn(t, f.refused("add", "Bad role", "--role", "solo"), "is a directory")
 	if exists(f.taskPath("WORK-1")) {
 		t.Error("invalid role still created a task")
+	}
+}
+
+func TestConflictingForegroundOverridesStaleStatusApp(t *testing.T) {
+	f := newFixture(t)
+	f.makeSpace("work")
+	f.writeStore("roles/builder.md", "---\nagent: [\"claude\",\"--model\",\"x\"]\n---\nBuild it.\n")
+	id := f.addTask("Claude role", "--role", "builder")
+	f.ok("start", id)
+	f.worker(id)
+	f.ok("ask", id, "Which check?")
+	f.fact("get.json", map[string]any{"state": "live", "pid": 1,
+		"foreground": map[string]any{"pid": 2, "name": "nu"},
+		"status":     map[string]any{"app": "claude-code"}})
+	wantIn(t, f.refused("say", id, "Use tests"), "no confirmed agent")
+	if len(f.sent("t9")) != 0 || f.header(id)["status"] != "needs" {
+		t.Fatal("answer went into a conflicting process or closed the ask")
+	}
+
+	f2, separate, handoff := startPlanned(t)
+	before := f2.header(separate)
+	f2.fact("get.json", map[string]any{"state": "live", "pid": 1,
+		"foreground":    map[string]any{"pid": 2, "name": "nu"},
+		"status":        map[string]any{"app": "claude-code"},
+		"first_message": map[string]any{"sent": true}})
+	wantIn(t, f2.refused(handoff...), "no longer running")
+	for _, key := range []string{"stage", "role", "launch_id"} {
+		wantField(t, f2.header(separate), key, before[key])
+	}
+}
+
+func TestConfirmedNonDeliveryRetriesOnceAgentReady(t *testing.T) {
+	f := newFixture(t)
+	f.makeSpace("work")
+	id := f.addTask("Late ready")
+	f.fact("get.json", map[string]any{"state": "live", "pid": 1,
+		"foreground":    map[string]any{"pid": 2, "name": "pi", "argv": []any{"pi"}},
+		"first_message": map[string]any{"sent": false, "reason": "timeout"}})
+	f.ok("start", id)
+	if got := f.header(id); got["status"] != "working" {
+		t.Fatalf("task not working after verified retry: %v", got)
+	}
+	sends := f.sent("t9")
+	if len(sends) != 1 || !strings.Contains(sends[0], id) {
+		t.Errorf("expected one bounded retry to the verified agent, got %q", sends)
+	}
+}
+
+func TestMissingArgvSnapshotRefusesInsteadOfRerouting(t *testing.T) {
+	f := newFixture(t)
+	f.makeSpace("work")
+	id := f.addTask("Missing snapshot")
+	f.ok("start", id)
+	f.worker(id)
+	launch := fmt.Sprint(f.header(id)["launch_id"])
+	path := filepath.Join(f.store, "."+id+".launch-"+launch+".argv.json")
+	if err := os.Remove(path); err != nil {
+		t.Fatal(err)
+	}
+	f.ok("ask", id, "Which check?")
+	got := f.refused("say", id, "Use tests")
+	wantIn(t, got, "no saved argv")
+	wantIn(t, got, "shp start "+id)
+	if f.header(id)["status"] != "needs" || len(f.sent("t9")) != 0 {
+		t.Fatal("missing snapshot closed the ask or sent a message")
+	}
+}
+
+func TestFailedLaunchKeepsSnapshotUntilStopped(t *testing.T) {
+	f := newFixture(t)
+	f.makeSpace("work")
+	id := f.addTask("Keep snapshot")
+	f.fact("label_fails", true)
+	f.fact("ls.json", map[string]any{"terminals": []any{map[string]any{"address": "t9", "state": "live"}}})
+	f.refused("start", id)
+	launch := fmt.Sprint(f.header(id)["launch_id"])
+	path := filepath.Join(f.store, "."+id+".launch-"+launch+".argv.json")
+	if _, err := os.Stat(path); err != nil {
+		t.Fatalf("failed launch deleted its argv snapshot before stopping the terminal: %v", err)
+	}
+}
+
+func TestHandoffRefusesWrongBranch(t *testing.T) {
+	f, id, handoff := startPlanned(t)
+	worktree := f.worktree(id)
+	f.gitAt(worktree, "checkout", "-q", "-b", "other")
+	before := f.header(id)
+	wantIn(t, f.refused(handoff...), "exists on other")
+	for _, key := range []string{"stage", "role", "launch_id"} {
+		wantField(t, f.header(id), key, before[key])
+	}
+	if names, _ := f.agentLaunches(id); !slices.Equal(names, []string{"Chat"}) {
+		t.Errorf("a new agent launched on the wrong branch: %v", names)
+	}
+}
+
+func TestAddValidatesInheritedAgentConfig(t *testing.T) {
+	f := newFixture(t)
+	f.makeSpace("work")
+	f.writeConfig("---\nworker: []\n---\n")
+	f.writeStore("roles/planner.md", "Plan it.\n")
+	f.writeStore("workflows/one.md", "---\nsteps: [\"planner\", \"worker\"]\n---\n")
+	before, _, err := parseFile(filepath.Join(f.store, "spaces", "work.md"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, args := range [][]string{
+		{"add", "Bad role", "--space", "work", "--role", "planner"},
+		{"add", "Bad workflow", "--space", "work", "--workflow", "one"},
+	} {
+		wantIn(t, f.refused(args...), "argv")
+	}
+	if exists(f.taskPath("WORK-1")) {
+		t.Error("invalid inherited argv still wrote a task")
+	}
+	after, _, err := parseFile(filepath.Join(f.store, "spaces", "work.md"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if fmt.Sprint(after.val("next")) != fmt.Sprint(before.val("next")) {
+		t.Errorf("next advanced from %v to %v", before.val("next"), after.val("next"))
+	}
+}
+
+func TestAssistantResumeMatchesSpaceName(t *testing.T) {
+	f := newFixture(t)
+	f.writeConfig(claudeConfig)
+	f.makeSpace("work")
+	f.ok("space", "add", "other", "--folder", f.repo, "--prefix", "OTH")
+	otherPath := filepath.Join(f.store, "spaces", "other.md")
+	other, err := os.ReadFile(otherPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	text := strings.Replace(string(other), "herdr_space: sp-repo", "herdr_space: sp-other", 1)
+	if err := os.WriteFile(otherPath, []byte(text), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	f.ok("space", "start", "work")
+	spaceHead, _, err := parseFile(filepath.Join(f.store, "spaces", "work.md"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	workspace := spaceHead.text("herdr_space")
+	repo := f.repo
+	f.transcript(repo, "s-other", "You are the Assistant for the space other, working in "+repo+".", time.Minute)
+	f.transcript(repo, "s-work", "You are the Assistant for the space work, working in "+repo+".", time.Hour)
+	f.fact("ls.json", map[string]any{"terminals": []any{
+		shell("t20", map[string]any{"herdr.role": "coordinator", "herdr.space": workspace}),
+	}})
+	wantIn(t, f.ok("resume"), "resumed session s-work in t20")
+}
+
+func TestCRLFGuideStripsLegacyLinesKeepingAdditions(t *testing.T) {
+	old := "---\r\nname: worker\r\ncommand: pi\r\n---\r\n" +
+		"You are the worker for task {{id}} in space {{space}}.\r\n" +
+		"Work only in {{worktree}} on branch {{branch}}; do not start other agents.\r\n" +
+		"When your work is committed, run: shp review {{id}}. Fix what a round finds, commit and review again.\r\n" +
+		"Custom CRLF addition.\r\n"
+	f := newFixture(t)
+	f.makeSpace("work")
+	f.writeStore("roles/planner.md", old)
+	f.writeStore("workflows/two.md", "---\nsteps: [\"planner\", \"worker\"]\n---\n")
+	id := f.addTask("CRLF planner", "--workflow", "two")
+	f.ok("start", id)
+	_, prompts := f.agentLaunches(id)
+	prompt := prompts[0]
+	for _, gone := range []string{"name: worker", "command: pi", "When your work is committed, run: shp review", "\r"} {
+		if strings.Contains(prompt, gone) {
+			t.Errorf("planner prompt kept %q: %s", gone, prompt)
+		}
+	}
+	wantIn(t, prompt, "You are the planner for task "+id+" in space work.")
+	wantIn(t, prompt, "Custom CRLF addition.")
+	if data, err := os.ReadFile(filepath.Join(f.store, "roles", "planner.md")); err != nil || !strings.Contains(string(data), "\r\n") {
+		t.Error("reading the CRLF guide rewrote it")
+	}
+}
+
+func TestReviewerOverrideUsesArgvAndPlaceholders(t *testing.T) {
+	f := newFixture(t)
+	f.makeSpace("work")
+	f.writeStore("roles/reviewer.md", "---\nagent: [\"rev-agent\", \"--check\"]\n---\nCUSTOM REVIEW {{id}} {{task}} {{space}}\n")
+	id := f.addTask("Reviewer override")
+	f.ok("start", id)
+	commit := func(name string) {
+		t.Helper()
+		worktree := f.worktree(id)
+		if err := os.WriteFile(filepath.Join(worktree, name), []byte(name+"\n"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		f.gitAt(worktree, "add", ".")
+		f.gitAt(worktree, "-c", "user.name=Test", "-c", "user.email=[EMAIL]", "commit", "-qm", name)
+	}
+	writeReport := func() {
+		t.Helper()
+		if err := os.WriteFile(filepath.Join(f.state, "review.md"), []byte("---\nblocker: 0\nmajor: 0\nminor: 0\n---\nClean.\n"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+	commit("one.txt")
+	writeReport()
+	f.ok("review", id)
+	commit("two.txt")
+	writeReport()
+	f.ok("review", id)
+	reviews := 0
+	for _, call := range f.calls("app.log") {
+		if len(call) != 3 || call[1] != "tab.new" {
+			continue
+		}
+		var payload struct {
+			Name, Task string
+			Argv       []string
+		}
+		if err := json.Unmarshal([]byte(call[2]), &payload); err != nil {
+			t.Fatal(err)
+		}
+		if payload.Name != "Review" {
+			continue
+		}
+		reviews++
+		if fmt.Sprint(payload.Argv) != "[rev-agent --check]" {
+			t.Errorf("review %d argv: %v", reviews, payload.Argv)
+		}
+		wantIn(t, payload.Task, "CUSTOM REVIEW "+id)
+		wantIn(t, payload.Task, "first a header of counts")
+		if strings.Contains(payload.Task, "{{") {
+			t.Errorf("reviewer placeholders left literal: %s", payload.Task)
+		}
+	}
+	if reviews != 2 {
+		t.Errorf("review tabs: %d", reviews)
 	}
 }
