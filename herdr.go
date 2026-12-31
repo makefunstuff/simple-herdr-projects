@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"slices"
 )
 
 // herdrSpace is a space as herdr-app ls lists it; Machine is empty on this computer.
@@ -14,7 +15,9 @@ type herdrSpace struct {
 	Machine string
 	Tabs    []struct {
 		Name      string
-		Terminals []struct{}
+		Terminals []struct {
+			Terminal string `json:"terminal"`
+		}
 	}
 }
 
@@ -181,12 +184,22 @@ func closeDoneSpaces(tasks []task) []string {
 	}
 	var closed []string
 	for _, s := range listed {
-		if s.Machine != "" || hasTerminal(s) {
+		if s.Machine != "" {
 			continue
 		}
 		for _, t := range done {
 			if !ownsSpace(t, s) {
 				continue
+			}
+			if hasTerminal(s) {
+				// A space.close that kept the space leaves only the
+				// task's own terminals: kill those, then close again.
+				// Anything unverified keeps the space open.
+				alive, err := liveTerminals("herdr.task=" + t.id)
+				if err != nil || !allTaskTerminals(s, alive) {
+					continue
+				}
+				kill(alive)
 			}
 			if _, err := herdrApp("space.close", map[string]any{"id": s.ID, "confirmed": true}); err != nil {
 				fmt.Fprintf(os.Stderr, "shp: %v; %s's space %s may still be open\n", err, t.id, s.ID)
@@ -197,6 +210,21 @@ func closeDoneSpaces(tasks []task) []string {
 		}
 	}
 	return closed
+}
+
+// allTaskTerminals reports whether every terminal shown in the space is
+// one of the task's live terminals.
+func allTaskTerminals(s herdrSpace, alive []string) bool {
+	seen := 0
+	for _, tab := range s.Tabs {
+		for _, terminal := range tab.Terminals {
+			if !slices.Contains(alive, terminal.Terminal) {
+				return false
+			}
+			seen++
+		}
+	}
+	return seen > 0
 }
 
 // hasTerminal reports whether a space still shows a terminal in any tab.

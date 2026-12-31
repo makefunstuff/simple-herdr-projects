@@ -100,7 +100,13 @@ func reviewCmd(raw []string) error {
 			os.RemoveAll(dir)
 			return
 		}
-		fmt.Fprintf(os.Stderr, "shp: kept %s, reviewed commit %s; repair it and shp reviewed --report it\n", report, head)
+		if _, _, err := reportCounts(report); err != nil {
+			fmt.Fprintf(os.Stderr, "shp: kept %s, reviewed commit %s; repair it and shp reviewed --report it\n", report, head)
+		} else {
+			// A parseable report failed for another reason (e.g. HEAD
+			// moved): importing it would credit an unreviewed commit.
+			fmt.Fprintf(os.Stderr, "shp: kept %s; rerun shp review %s\n", report, id)
+		}
 	}()
 
 	// The last round's reviewer stays with its report until this one is in.
@@ -161,6 +167,7 @@ func awaitReport(terminal, report string) error {
 	var lastSize int64
 	var lastMod time.Time
 	stable := 0
+	noStatus := false // the last wait saw no status to settle on
 	for {
 		if isFile(report) {
 			if _, _, err := reportCounts(report); err == nil {
@@ -168,18 +175,21 @@ func awaitReport(terminal, report string) error {
 				// once the reviewer has finished its turn, or once the
 				// complete file has sat unchanged through a wait (a
 				// reviewer that publishes no status at all).
-				if info, err := os.Stat(report); err == nil && info.Size() == lastSize && info.ModTime().Equal(lastMod) {
-					stable++
-					if stable >= 2 {
-						return nil
+				if noStatus {
+					if info, err := os.Stat(report); err == nil && info.Size() == lastSize && info.ModTime().Equal(lastMod) {
+						stable++
+						if stable >= 2 {
+							return nil
+						}
+					} else if err == nil {
+						lastSize, lastMod, stable = info.Size(), info.ModTime(), 0
 					}
-				} else if err == nil {
-					lastSize, lastMod, stable = info.Size(), info.ModTime(), 0
 				}
-				ended, err := reviewerWait(terminal)
+				ended, hasStatus, err := reviewerWait(terminal)
 				if err != nil {
 					return err
 				}
+				noStatus = !hasStatus
 				if ended {
 					return nil
 				}
@@ -190,7 +200,7 @@ func awaitReport(terminal, report string) error {
 			if partial > 3 { // not just appearing: recordRound reports it
 				return nil
 			}
-			ended, err := reviewerWait(terminal)
+			ended, _, err := reviewerWait(terminal)
 			if err != nil {
 				return err
 			}
@@ -201,7 +211,7 @@ func awaitReport(terminal, report string) error {
 			continue
 		}
 		started := time.Now()
-		ended, err := reviewerWait(terminal)
+		ended, _, err := reviewerWait(terminal)
 		if isFile(report) { // written just before the reviewer ended
 			if ended {
 				return nil // the exit was observed; recordRound validates it
@@ -226,7 +236,7 @@ func awaitReport(terminal, report string) error {
 // turn has completed (turn > 0), so startup idle before the first turn
 // does not look finished. The wait's own ended flag is not trusted alone:
 // a timeout also returns, and an immediate idle return ends no turn.
-func reviewerWait(terminal string) (bool, error) {
+func reviewerWait(terminal string) (bool, bool, error) { // ended, hasStatus
 	ended := func(reply map[string]any) bool {
 		if reply["state"] != "live" || bareShell(reply) {
 			return true
@@ -243,28 +253,28 @@ func reviewerWait(terminal string) (bool, error) {
 	}
 	reply, err := hcJSON("get", terminal)
 	if err != nil {
-		return false, err
+		return false, false, err
 	}
 	if ended(reply) {
-		return true, nil
+		return true, reply["status"] != nil, nil
 	}
 	waited, err := hcJSON("wait", terminal, "--timeout", "60")
 	if err != nil {
-		return false, err
+		return false, false, err
 	}
 	reply, err = hcJSON("get", terminal)
 	if err != nil {
-		return false, err
+		return false, false, err
 	}
 	if ended(reply) {
-		return true, nil
+		return true, reply["status"] != nil, nil
 	}
 	// A definitive exit from the wait ends the reviewer even if the next
 	// get already shows a replacement program in the kept terminal.
 	if endedWait, _ := waited["ended"].(bool); endedWait && waited["reason"] == "exit" {
-		return true, nil
+		return true, reply["status"] != nil, nil
 	}
-	return false, nil
+	return false, reply["status"] != nil, nil
 }
 
 // reviewLock lets one review of a task run at a time, so two never race on

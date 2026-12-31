@@ -66,7 +66,11 @@ func writeReport(state string) {
 		}
 		count++
 		_ = os.WriteFile(filepath.Join(state, "wait_count"), []byte(fmt.Sprint(count)), 0o644)
-		if count < 2 { // header only until the second wait
+		threshold := 2
+		if exists(filepath.Join(state, "review_header_slow")) {
+			threshold = 4
+		}
+		if count < threshold { // header only until the threshold wait
 			return
 		}
 		if data, err := os.ReadFile(string(path)); err == nil && strings.Contains(string(data), "Findings.") {
@@ -266,7 +270,11 @@ func TestReview(t *testing.T) {
 		id, _ := f.working("Search box")
 		f.report(0, 0, 0)
 		f.fact("move_head", true)
-		wantIn(t, f.refused("review", id), "during round 1; no round recorded")
+		stderr := f.refused("review", id)
+		wantIn(t, stderr, "during round 1; no round recorded")
+		if strings.Contains(stderr, "shp reviewed") {
+			t.Errorf("moved HEAD offered a manual import: %s", stderr)
+		}
 		if _, ok := f.header(id)["review"]; ok {
 			t.Error("a round was recorded")
 		}
@@ -488,6 +496,26 @@ func TestReview(t *testing.T) {
 		f.fact("wait_exit", true)
 		f.fact("get.json", map[string]any{"state": "live", "status": map[string]any{"state": "working"}, "first_message": map[string]any{"sent": true}})
 		wantIn(t, f.refused("review", id), "ended without writing")
+	})
+
+	t.Run("a working reviewer with a slow body is not cut off by the stable fallback", func(t *testing.T) {
+		f := newFixture(t)
+		f.makeSpace("work")
+		id, _ := f.working("Search box")
+		f.report(1, 0, 0)
+		f.fact("review_header_then_body", true)
+		f.fact("review_header_slow", true)
+		f.fact("ls.json", map[string]any{"terminals": []any{map[string]any{
+			"address": "t10", "state": "live", "status": map[string]any{"state": "working"},
+			"first_message": map[string]any{"sent": true},
+		}}})
+		f.ok("review", id)
+		kept, err := os.ReadFile(filepath.Join(f.store, "spaces", "work", id+".review-1.md"))
+		if err != nil {
+			t.Fatal(err)
+		}
+		wantIn(t, string(kept), "Findings.")
+		wantField(t, f.header(id), "blocking", 1)
 	})
 
 	t.Run("a statusless reviewer with a stable complete report finishes", func(t *testing.T) {

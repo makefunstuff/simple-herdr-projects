@@ -349,6 +349,30 @@ func TestTickClosesDoneSpaces(t *testing.T) {
 		}
 	})
 
+	t.Run("a later tick kills verified task terminals and closes a retained space", func(t *testing.T) {
+		f := newFixture(t)
+		f.makeSpace("work")
+		id, worktree := f.working("Search box")
+		f.setStatus(id, "done")
+		f.setWorkspace(id, "sp-live")
+		space := herdrSpaceAt("sp-live", worktree, "Terminal")
+		space["tabs"].([]any)[0].(map[string]any)["terminals"] = []any{
+			map[string]any{"terminal": "t9"}, map[string]any{"terminal": "t-Terminal"},
+		}
+		f.openSpaces(herdrSpaceAt("sp-repo", f.repo), space)
+		f.fact("ls.json", map[string]any{"terminals": []any{
+			map[string]any{"address": "t9", "state": "live", "labels": map[string]any{"herdr.task": id}},
+			map[string]any{"address": "t-Terminal", "state": "live", "labels": map[string]any{"herdr.task": id}},
+		}})
+		f.ok("tick")
+		if !hasCall(f.calls("hc.log"), "kill", "t9") || !hasCall(f.calls("hc.log"), "kill", "t-Terminal") {
+			t.Errorf("task terminals not killed: %v", f.calls("hc.log"))
+		}
+		if got := closedIDs(f); !slices.Equal(got, []string{"sp-live"}) {
+			t.Errorf("closed %v", got)
+		}
+	})
+
 	t.Run("leaves a done task's space with a live terminal and an open task's space", func(t *testing.T) {
 		f := newFixture(t)
 		f.makeSpace("work")
