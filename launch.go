@@ -183,10 +183,10 @@ func deliver(terminal, text, id string) (float64, bool, string, error) {
 			var sent map[string]any
 			if json.Unmarshal([]byte(out), &sent) == nil {
 				if ft, ok := firstMessageTurn(sent); ok {
-					return ft, true, deliveryState(reply), nil
+					return ft, true, deliveryState(sent), nil
 				}
 				if st, ok := sent["turn"].(float64); ok {
-					return st, true, "", nil
+					return st, true, deliveryState(sent), nil
 				}
 			}
 			return turn, false, deliveryState(reply), nil // pre-send turn: the send may already have completed it

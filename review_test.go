@@ -734,10 +734,10 @@ func TestReview(t *testing.T) {
 			"first_message": map[string]any{"sent": true},
 		}}})
 		_ = os.Remove(filepath.Join(f.state, "review_never"))
-		deadline = time.Now().Add(5 * time.Second)
+		deadline = time.Now().Add(20 * time.Second)
 		for rp, _ := os.ReadFile(filepath.Join(f.state, "report_path")); len(rp) == 0 || !exists(string(rp)); rp, _ = os.ReadFile(filepath.Join(f.state, "report_path")) {
 			if time.Now().After(deadline) {
-				break
+				t.Fatal("the fake never wrote its report")
 			}
 			time.Sleep(50 * time.Millisecond)
 		}
@@ -886,6 +886,39 @@ func TestReview(t *testing.T) {
 		if _, ok := f.header(id)["review"]; ok {
 			t.Error("a round was recorded")
 		}
+	})
+
+	t.Run("idle past an unreported delivery turn ends a reportless review", func(t *testing.T) {
+		f := newFixture(t)
+		f.makeSpace("work")
+		id, _ := f.working("Search box")
+		f.report(0, 0, 0)
+		f.fact("review_never", true)
+		f.fact("ls.json", map[string]any{"terminals": []any{map[string]any{
+			"address": "t10", "state": "live", "status": map[string]any{"state": "working"}, "turn": 0,
+			"first_message": map[string]any{"sent": true},
+		}}})
+		first := f.startBackground("review", id)
+		deadline := time.Now().Add(10 * time.Second)
+		for time.Now().Before(deadline) {
+			for _, call := range f.calls("hc.log") {
+				if len(call) > 0 && call[0] == "wait" {
+					goto finished
+				}
+			}
+			time.Sleep(50 * time.Millisecond)
+		}
+		t.Fatal("no wait before the deadline")
+	finished:
+		f.fact("ls.json", map[string]any{"terminals": []any{map[string]any{
+			"address": "t10", "state": "live", "status": map[string]any{"state": "idle"}, "turn": 1,
+			"first_message": map[string]any{"sent": true},
+		}}})
+		got := f.waitBackground(first)
+		if got.code == 0 {
+			t.Fatalf("review succeeded without a report: %s", got.stdout)
+		}
+		wantIn(t, got.stderr, "ended without writing")
 	})
 
 	t.Run("a retry uses its own report file, not a refused attempt's", func(t *testing.T) {

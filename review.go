@@ -195,7 +195,7 @@ func awaitReport(terminal, report string, baseline float64, known bool, delivery
 		// bounded startup grace, then the review is refused.
 		settled := state == "idle" || state == "done" || state == "blocked" || state == "error"
 		startupIdle := !known && state == "idle" && turn == 0 // never started: no refusal
-		if settled && !startupIdle && turn <= baseline && (!known || (state == delivery && state != "idle")) {
+		if settled && !startupIdle && state == delivery && !(known && state == "idle") && turn <= baseline {
 			if state == lastState {
 				idleStreak++
 			} else {
@@ -218,6 +218,9 @@ func awaitReport(terminal, report string, baseline float64, known bool, delivery
 		}
 		if isFile(report) {
 			if counts, validated, err := reportCounts(report); err == nil {
+				if state == "working" {
+					stable, lastText = 0, "" // still rewriting: no stable draft
+				}
 				// A header can land before the findings: only trust it once
 				// the reviewer has finished, or once the file has sat
 				// unchanged through two settle waits.
@@ -237,6 +240,9 @@ func awaitReport(terminal, report string, baseline float64, known bool, delivery
 					}
 				}
 			} else {
+				if state == "working" {
+					partial = 0
+				}
 				if text, err := readText(report); err == nil && text != lastBad {
 					lastBad, partial = text, 0 // the file is advancing
 				}
@@ -248,6 +254,7 @@ func awaitReport(terminal, report string, baseline float64, known bool, delivery
 			time.Sleep(time.Second)
 			continue
 		}
+		stable, partial, lastText, lastBad = 0, 0, "", ""
 		if time.Since(started) < 5*time.Second {
 			time.Sleep(5 * time.Second) // an idle reviewer ends a wait at once
 		}
@@ -295,9 +302,8 @@ func reviewerWait(terminal, timeout string, baseline float64, known bool, delive
 			}
 			return true
 		case "idle":
-			if !known {
-				return false // awaitReport's idle streak decides, on positive turns
-			}
+			// Past the observed delivery turn, idle means the turn is
+			// over, whether or not the delivery turn was reported.
 			turn, _ := reply["turn"].(float64)
 			return turn > baseline
 		}
@@ -340,7 +346,7 @@ func reviewerWait(terminal, timeout string, baseline float64, known bool, delive
 				}
 				return true, state, turn, nil
 			}
-			if state == "idle" && known {
+			if state == "idle" {
 				if turn, _ := waited["turn"].(float64); turn > baseline {
 					return true, state, turn, nil
 				}
