@@ -269,7 +269,7 @@ func start(id string, queued bool) (task, error) {
 	oldSpace := t.head.text("workspace")
 	workspace, terminal, err := launch(spaceHead, t, plan)
 	interrupted := len(interrupt) > 0
-	if interrupted {
+	if err == nil && interrupted {
 		err = refuse("%s: interrupted while starting", id)
 	}
 	if err != nil {
@@ -284,6 +284,9 @@ func start(id string, queued bool) (task, error) {
 				os.Exit(130)
 			}
 			return task{}, err
+		}
+		if interrupted && err == nil {
+			err = refuse("%s: interrupted while starting", id)
 		}
 		if undoErr := release(t, previous, workspace, terminal, plan.launchID); undoErr != nil {
 			fmt.Fprintf(os.Stderr, "shp: %s was not put back to %s: %v\n", id, previous, undoErr)
@@ -511,6 +514,9 @@ func prepareLaunch(t task) (workerLaunch, error) {
 		opening, rest, _ := strings.Cut(p.prompt, "\n")
 		p.prompt = opening + "\nThis task is paused or waiting for an answer. Do not work or hand off until the person tells you to continue.\n" + rest
 	}
+	if err := validateReviewerFor(t, cfg); err != nil {
+		return p, err
+	}
 	p.role = selected.name
 	p.argv = roleAgent(p.role, selected, t.head.words("agent"), cfg)
 	return p, checkArgv(p.role, p.argv)
@@ -554,6 +560,10 @@ func launch(spaceHead header, t task, plan workerLaunch) (string, string, error)
 		"task":   plan.prompt,
 	})
 	if err != nil {
+		var reported herdrError
+		if !errors.As(err, &reported) || !reported.structured {
+			return "", "", uncertainLaunch{err.Error()}
+		}
 		return "", "", err
 	}
 	terminal, _ := reply["terminal"].(string)
@@ -794,8 +804,10 @@ func tickCmd(raw []string) error {
 			if errors.As(err, new(noSlot)) {
 				break
 			}
+			// Another tick may hold this task's launch; report errors only
+			// for work still waiting or left in an unknown state.
 			if current, readErr := loadTask(t.id); readErr == nil &&
-				current.head.text("status") == "queued" {
+				(current.head.text("status") == "queued" || current.head.text("uncertain") != "") {
 				fmt.Fprintf(os.Stderr, "shp: %v\n", err)
 				problems = append(problems, err)
 			}

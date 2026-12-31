@@ -160,6 +160,15 @@ func hcJSON(args ...string) (map[string]any, error) {
 	return reply, nil
 }
 
+// herdrError reports a herdr-app failure; structured means it answered with
+// an error object, so no work was started.
+type herdrError struct {
+	message    string
+	structured bool
+}
+
+func (e herdrError) Error() string { return e.message }
+
 // herdrApp asks herdr-app to do something and returns its reply.
 func herdrApp(command string, payload any) (map[string]any, error) {
 	data, err := json.Marshal(payload)
@@ -180,7 +189,7 @@ func herdrApp(command string, payload any) (map[string]any, error) {
 	if reported != nil {
 		message = fmt.Sprint(reported)
 	}
-	return nil, refuse("herdr-app %s: %s", command, message)
+	return nil, herdrError{message: fmt.Sprintf("herdr-app %s: %s", command, message), structured: reported != nil}
 }
 
 // reason is the last useful line of a failed command's output.

@@ -176,6 +176,11 @@ func agentTabs() (tabs []agentTab, failed bool, err error) {
 			opening = "You are the Assistant for the space " + s.name + ","
 		}
 		if !ok {
+			if newAssistant {
+				fmt.Printf("space %s's Assistant: could not: its labelled terminal %s has no saved argv; close it and run shp space start %s\n", s.name, alive[0], s.name)
+				failed = true
+				continue
+			}
 			// Legacy Assistant: its space override or the coordinator config.
 			argv = s.head.words("coordinator")
 			if len(argv) == 0 {

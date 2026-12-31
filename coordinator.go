@@ -180,10 +180,10 @@ func coordinatorTerminals(workspace, space string) (labelled, legacy []string, e
 }
 
 func failedAssistant(terminal, name string, delivery error) error {
-	_ = os.Remove(assistantArgvPath(name))
 	if err := stopTerminal(terminal); err != nil {
 		return fmt.Errorf("%w; %v", delivery, err)
 	}
+	_ = os.Remove(assistantArgvPath(name))
 	return delivery
 }
 

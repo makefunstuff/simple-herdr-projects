@@ -506,6 +506,7 @@ var taskRules = []rule{
 	{"handoff", isStringOrNil, "a handoff file"},
 	{"launch_id", isLaunchIDOrNil, "a hex launch id"},
 	{"successor", isStringOrNil, "a terminal"},
+	{"successor_uncertain", isStringOrNil, "a message"},
 	{"previous_stage", isStringOrNil, "a role name"},
 	{"previous_launch", isLaunchIDOrNil, "a hex launch id"},
 	{"orphan", isStringOrNil, "a terminal"},

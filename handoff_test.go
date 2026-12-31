@@ -1075,3 +1075,196 @@ func TestMalformedAcknowledgementNeverRetries(t *testing.T) {
 		t.Fatal("malformed acknowledgement typed a prompt to the successor")
 	}
 }
+
+func TestLostReplyWithErrorOrInterruptIsUncertain(t *testing.T) {
+	f := newFixture(t)
+	f.makeSpace("work")
+	id := f.addTask("Lost error reply", "--status", "queued")
+	f.fact("lost_reply_error", true)
+	wantIn(t, f.refused("start", id), "outcome is unknown")
+	if got := f.header(id); got["status"] != "working" || got["uncertain"] == nil {
+		t.Fatalf("nonzero lost reply returned to queue: %v", got)
+	}
+
+	f2 := newFixture(t)
+	f2.makeSpace("work")
+	id2 := f2.addTask("Interrupted lost reply", "--status", "queued")
+	f2.fact("lost_reply", true)
+	f2.fact("app_slow", true)
+	starting := f2.startBackground("start", id2)
+	deadline := time.Now().Add(2 * time.Second)
+	for countLaunches(f2.calls("app.log")) == 0 && time.Now().Before(deadline) {
+		time.Sleep(10 * time.Millisecond)
+	}
+	if err := starting.cmd.Process.Signal(os.Interrupt); err != nil {
+		t.Fatal(err)
+	}
+	got := f2.waitBackground(starting)
+	if got.code != 130 || !strings.Contains(got.stderr, "outcome is unknown") {
+		t.Fatalf("interrupted lost reply: %+v", got)
+	}
+	if header := f2.header(id2); header["status"] != "working" || header["uncertain"] == nil {
+		t.Fatalf("interrupted launch returned to queue: %v", header)
+	}
+}
+
+func TestNativeAgentArgvMustMatchForeground(t *testing.T) {
+	f := newFixture(t)
+	f.makeSpace("work")
+	id := f.addTask("Native argv", "--agent", `["claude","--model","opus"]`)
+	f.ok("start", id)
+	f.worker(id)
+	f.ok("ask", id, "Which check?")
+	f.fact("get.json", map[string]any{"state": "live", "pid": 1,
+		"foreground": map[string]any{"pid": 2, "name": "claude", "argv": []any{"claude", "--model", "haiku"}}})
+	wantIn(t, f.refused("say", id, "Use tests"), "no confirmed agent")
+	if len(f.sent("t9")) != 0 || f.header(id)["status"] != "needs" {
+		t.Fatal("answer reached a conflicting claude session or closed the ask")
+	}
+	// Appended prompt/resume arguments still match the configured prefix.
+	f.fact("get.json", map[string]any{"state": "live", "pid": 1,
+		"foreground": map[string]any{"pid": 2, "name": "claude",
+			"argv": []any{"claude", "--model", "opus", "You are the worker"}}})
+	f.ok("say", id, "Use tests")
+}
+
+func TestTickReportsUncertainLaunch(t *testing.T) {
+	f := newFixture(t)
+	f.makeSpace("work")
+	id := f.addTask("Tick lost reply", "--status", "queued")
+	f.fact("lost_reply", true)
+	got := f.shp("", "tick")
+	if got.code != 1 || !strings.Contains(got.stderr, "outcome is unknown") {
+		t.Fatalf("tick: %+v", got)
+	}
+	if header := f.header(id); header["status"] != "working" || header["uncertain"] == nil {
+		t.Fatalf("tick lost reply state: %v", header)
+	}
+	launches := countLaunches(f.calls("app.log"))
+	if second := f.shp("", "tick"); second.code != 0 {
+		t.Fatalf("second tick: %+v", second)
+	}
+	if countLaunches(f.calls("app.log")) != launches {
+		t.Error("second tick retried an uncertain task")
+	}
+}
+
+func TestSuccessorMissingTerminalReplyBlocksRetry(t *testing.T) {
+	f, id, handoff := startPlanned(t)
+	f.fact("tab_missing_terminal", true)
+	wantIn(t, f.refused(handoff...), "unknown")
+	if got := f.header(id); got["stage"] != "planner" || got["successor"] != "pending" || got["successor_uncertain"] == nil {
+		t.Fatalf("successor unknown state: %v", got)
+	}
+	names, _ := f.agentLaunches(id)
+	if !slices.Equal(names, []string{"Chat", "Worker"}) {
+		t.Fatalf("first handoff launches: %v", names)
+	}
+	wantIn(t, f.refused(handoff...), "unknown outcome")
+	names, _ = f.agentLaunches(id)
+	if !slices.Equal(names, []string{"Chat", "Worker"}) {
+		t.Fatalf("retry opened another successor: %v", names)
+	}
+}
+
+func TestEnvSplitStringRejected(t *testing.T) {
+	f := newFixture(t)
+	f.makeSpace("work")
+	for _, agent := range []string{`["env","-S","sh","pi"]`, `["env","-Ssh"]`, `["env","--split-string=sh pi"]`} {
+		wantIn(t, f.refused("add", "Split", "--space", "work", "--agent", agent), "not supported")
+	}
+	if exists(f.taskPath("WORK-1")) {
+		t.Error("env split-string created a task")
+	}
+}
+
+func TestLabelledAssistantWithoutSnapshotRefusesResume(t *testing.T) {
+	f := newFixture(t)
+	f.writeConfig(claudeConfig)
+	f.makeSpace("work")
+	f.ok("space", "start", "work")
+	if err := os.Remove(filepath.Join(f.store, ".assistant-work.argv.json")); err != nil {
+		t.Fatal(err)
+	}
+	space, _, err := parseFile(filepath.Join(f.store, "spaces", "work.md"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	f.transcript(f.repo, "s-assistant", "You are the Assistant for the space work, working in it.", time.Hour)
+	f.fact("ls.json", map[string]any{"terminals": []any{
+		shell("t20", map[string]any{"herdr.role": "coordinator", "herdr.space": space.text("herdr_space"), "herdr.space_name": "work"}),
+	}})
+	got := f.shp("", "resume")
+	if got.code != 1 || !strings.Contains(got.stdout, "no saved argv") || !strings.Contains(got.stdout, "shp space start work") {
+		t.Fatalf("missing Assistant snapshot: %+v", got)
+	}
+	if len(f.sent("t20")) != 0 {
+		t.Error("labelled Assistant resumed without its saved argv")
+	}
+}
+
+func TestFailedAssistantKeepsSnapshotUntilStopped(t *testing.T) {
+	f := newFixture(t)
+	f.makeSpace("work")
+	f.fact("get.json", map[string]any{"state": "live", "pid": 1, "first_message": map[string]any{"sent": false, "reason": "timeout"}})
+	f.fact("kill_fails", true)
+	if got := f.refused("space", "start", "work"); !strings.Contains(got, "is still live") && !strings.Contains(got, "first message") {
+		t.Fatalf("failed Assistant launch: %s", got)
+	}
+	if _, err := os.Stat(filepath.Join(f.store, ".assistant-work.argv.json")); err != nil {
+		t.Errorf("failed Assistant launch removed its argv before stopping the terminal: %v", err)
+	}
+}
+
+func TestInvalidImplicitReviewerBlocksWorkflow(t *testing.T) {
+	bad := "---\nagent: []\n---\nReview it.\n"
+	for _, mode := range []string{"single", "separate"} {
+		t.Run(mode, func(t *testing.T) {
+			f := newFixture(t)
+			f.makeSpace("work")
+			f.writeStore("roles/planner.md", "Plan it.\n")
+			f.writeStore("workflows/one.md", "---\nsteps: [\"planner\", \"worker\"]\nmode: "+mode+"\n---\n")
+			f.writeStore("roles/reviewer.md", bad)
+			wantIn(t, f.refused("add", "Bad reviewer", "--space", "work", "--workflow", "one"), "empty argv")
+			if exists(f.taskPath("WORK-1")) {
+				t.Fatal("invalid reviewer still created a task")
+			}
+		})
+	}
+	for _, mode := range []string{"single", "separate"} {
+		t.Run("launch "+mode, func(t *testing.T) {
+			f := newFixture(t)
+			f.makeSpace("work")
+			f.writeStore("roles/planner.md", "Plan it.\n")
+			f.writeStore("workflows/two.md", "---\nsteps: [\"planner\", \"worker\"]\nmode: "+mode+"\n---\n")
+			id := f.addTask("Late bad reviewer", "--workflow", "two")
+			f.writeStore("roles/reviewer.md", bad)
+			wantIn(t, f.refused("start", id), "empty argv")
+			if worktree := f.worktree(id); exists(worktree) {
+				t.Errorf("worktree created before reviewer validation: %s", worktree)
+			}
+		})
+	}
+}
+
+func TestLegacyFilterTrimsTrailingSpaceAndKeepsCustomLine(t *testing.T) {
+	guide := "You are the worker for task {{id}} in space {{space}}.  \n" +
+		"Work only in {{worktree}} on branch {{branch}}; do not start other agents.  \n" +
+		"When your work is committed, run: shp review {{id}}. Fix what a round finds, commit and review again.  \n" +
+		"Keep changelog entries short.  \n"
+	f := newFixture(t)
+	f.makeSpace("work")
+	f.writeStore("roles/planner.md", guide)
+	f.writeStore("workflows/two.md", "---\nsteps: [\"planner\", \"worker\"]\n---\n")
+	id := f.addTask("Trailing spaces", "--workflow", "two")
+	f.ok("start", id)
+	_, prompts := f.agentLaunches(id)
+	prompt := prompts[0]
+	if strings.Contains(prompt, "When your work is committed, run: shp review") {
+		t.Errorf("legacy review line with trailing spaces kept: %s", prompt)
+	}
+	if strings.Count(prompt, "You are the worker for task") != 0 {
+		t.Errorf("legacy worker opening kept in planner prompt: %s", prompt)
+	}
+	wantIn(t, prompt, "Keep changelog entries short.  ")
+}

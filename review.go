@@ -166,6 +166,14 @@ func reviewerInstructions(t task, body string) string {
 	return dropLines(body, func(line string) bool { return line == oldBan })
 }
 
+func validateReviewerFor(t task, cfg header) error {
+	r, err := reviewRole(t)
+	if err != nil {
+		return err
+	}
+	return checkArgv("reviewer", roleAgent("reviewer", r, nil, cfg))
+}
+
 // reviewRole treats a reviewer named in a workflow as an explicit selection.
 func reviewRole(t task) (roleDef, error) {
 	explicit := false

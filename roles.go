@@ -7,7 +7,6 @@ import (
 	"os"
 	"path/filepath"
 	"regexp"
-	"slices"
 	"strings"
 )
 
@@ -225,6 +224,9 @@ func loadWorkflow(name string) (workflow, error) {
 			return workflow{}, wrap(path, err)
 		}
 	}
+	if _, err := loadRole("reviewer", true); err != nil {
+		return workflow{}, wrap(path, err)
+	}
 	return wf, nil
 }
 
@@ -305,14 +307,18 @@ func dropLines(body string, drop func(string) bool) string {
 // itself. An override copied from an earlier shipped guide still has them, and
 // they would contradict a separate workflow's handoff.
 func ownInstructions(r roleDef, t task, launch string) string {
-	contract := strings.Split(workerContract(t, launch), "\n")
+	contract := map[string]bool{}
+	for _, line := range strings.Split(workerContract(t, launch), "\n") {
+		contract[strings.TrimSpace(line)] = true
+	}
 	oldOpening := fmt.Sprintf("You are the worker for task %s in space %s.", t.id, t.space)
 	oldWork := fmt.Sprintf("Work only in %s on branch %s; do not start other agents.",
 		expand(t.head.text("worktree")), t.head.text("branch"))
 	var own []string
 	for _, line := range strings.Split(fillRole(r.body, t), "\n") {
-		old := line == oldOpening || line == oldWork
-		if line == "" || !slices.Contains(contract, line) && !old {
+		trimmed := strings.TrimSpace(line)
+		old := trimmed == oldOpening || trimmed == oldWork
+		if trimmed == "" || !contract[trimmed] && !old {
 			own = append(own, line)
 		}
 	}
@@ -460,6 +466,16 @@ func handoffCmd(raw []string) error {
 	if a.bools["again"] && wantStage != lastWorkingStep(wf) {
 		return refuse("--again is for a person's authorization of the final review")
 	}
+	if err := noSuccessor(t); err != nil {
+		return err
+	}
+	cfg, err := config()
+	if err != nil {
+		return err
+	}
+	if err := validateReviewerFor(t, cfg); err != nil {
+		return err
+	}
 	if t.head.text("reviewed") == "1" {
 		return refuse("%s already completed its final handoff; use shp review for fixes", t.id)
 	}
@@ -476,9 +492,6 @@ func handoffCmd(raw []string) error {
 		}
 		argv = roleAgent(next.name, next, nil, cfg)
 		if err := checkArgv(next.name, argv); err != nil {
-			return err
-		}
-		if err := noSuccessor(t); err != nil {
 			return err
 		}
 	}
@@ -560,10 +573,22 @@ func launchNext(t task, wf workflow, r roleDef, argv []string, previous string) 
 	}
 	prompt := stepPrompt(t, r, previous, step == lastWorkingStep(wf), launchID, previousStage)
 	prevLaunchID := t.head.text("launch_id")
-	terminal, err := openStepTab(t, step, argv, workspace, prompt)
-	if err != nil {
+	// Record the pending successor before asking Herdr for its tab, so a
+	// lost reply or crash cannot lead to a second successor on retry.
+	if err := setSuccessor(id, "pending"); err != nil {
 		removeLaunchArgv(id, launchID)
 		return err
+	}
+	terminal, err := openStepTab(t, step, argv, workspace, prompt)
+	if err != nil {
+		var reported herdrError
+		if errors.As(err, &reported) && reported.structured {
+			_ = setSuccessor(id, "")
+			removeLaunchArgv(id, launchID)
+			return err
+		}
+		_ = setSuccessorUncertain(id, err.Error())
+		return refuse("%s: the successor launch outcome is unknown (%v); check Herdr for a new %s tab, close it, then remove the successor and successor_uncertain lines from %s and retry the handoff", id, err, step, tilde(t.path))
 	}
 	// Until it takes over, the task names the new terminal, so no retry
 	// starts a second successor beside one that would not stop.
@@ -595,6 +620,7 @@ func launchNext(t task, wf workflow, r roleDef, argv []string, previous string) 
 		cur.head.set("role", step)
 		cur.head.set("launch_id", launchID)
 		cur.head.set("successor", nil)
+		cur.head.set("successor_uncertain", nil)
 		cur.head.set("previous_stage", previousStage)
 		cur.head.set("previous_launch", prevLaunchID)
 		cur.head.set("handoff_in", fmt.Sprintf("%s.handoff-%s.md", t.id, previousStage))
@@ -605,6 +631,15 @@ func launchNext(t task, wf workflow, r roleDef, argv []string, previous string) 
 	}
 	removeLaunchArgv(id, prevLaunchID)
 	return nil
+}
+
+func setSuccessorUncertain(id, msg string) error {
+	_, err := update(id, func(cur *task) error {
+		cur.head.set("successor", "pending")
+		cur.head.set("successor_uncertain", msg)
+		return nil
+	})
+	return err
 }
 
 func setSuccessor(id, terminal string) error {
@@ -622,6 +657,13 @@ func setSuccessor(id, terminal string) error {
 // noSuccessor refuses while a successor that never took over is still live.
 func noSuccessor(t task) error {
 	terminal := t.head.text("successor")
+	if terminal == "pending" || t.head.text("successor_uncertain") != "" {
+		msg := t.head.text("successor_uncertain")
+		if msg == "" {
+			msg = "the launch did not finish"
+		}
+		return refuse("%s: a successor launch has an unknown outcome (%s); check Herdr for a new tab, close it, then remove the successor and successor_uncertain lines from %s and retry the handoff", t.id, msg, tilde(t.path))
+	}
 	if terminal == "" {
 		return nil
 	}

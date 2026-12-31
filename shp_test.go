@@ -239,8 +239,12 @@ func fakeApp(state string, args []string) int {
 		fmt.Println(`{"error": "no such space"}`)
 		return 1
 	case args[1] == "tab.new":
-		fakeLaunch(state, "t11", args[2])
-		fmt.Println(`{"space": "sp-test", "tab": "tb-step", "terminal": "t11"}`)
+		if exists(filepath.Join(state, "tab_missing_terminal")) {
+			fmt.Println(`{"space": "sp-test"}`)
+		} else {
+			fakeLaunch(state, "t11", args[2])
+			fmt.Println(`{"space": "sp-test", "tab": "tb-step", "terminal": "t11"}`)
+		}
 	case args[1] == "space.new" && strings.Contains(args[2], `"argv"`):
 		fakeLaunch(state, "t9", args[2])
 		if exists(filepath.Join(state, "app_slow")) {
@@ -249,6 +253,10 @@ func fakeApp(state string, args []string) int {
 		if exists(filepath.Join(state, "lost_reply")) {
 			fmt.Println("garbled reply")
 			return 0
+		}
+		if exists(filepath.Join(state, "lost_reply_error")) {
+			fmt.Println("garbled error reply")
+			return 1
 		}
 		if exists(filepath.Join(state, "missing_workspace")) {
 			fmt.Println(`{"tab": "tb-test", "terminal": "t9"}`)

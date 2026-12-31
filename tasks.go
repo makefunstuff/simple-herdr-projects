@@ -232,6 +232,9 @@ func addCmd(raw []string) error {
 		if _, err := loadRole(chosenRole, true); err != nil {
 			return err
 		}
+		if _, err := loadRole("reviewer", true); err != nil {
+			return err
+		}
 	}
 	var wf workflow
 	if hasWorkflow {
@@ -699,7 +702,9 @@ func unwrapEnv(argv []string) ([]string, error) {
 				return nil, refuse("env has no command after --")
 			}
 			return rest, nil
-		case arg == "-u" || arg == "--unset" || arg == "-C" || arg == "--chdir" || arg == "-S" || arg == "--split-string":
+		case arg == "-S" || arg == "--split-string" || strings.HasPrefix(arg, "-S") || strings.HasPrefix(arg, "--split-string="):
+			return nil, refuse("env %s is not supported; pass the agent directly", arg)
+		case arg == "-u" || arg == "--unset" || arg == "-C" || arg == "--chdir":
 			if len(rest) < 2 {
 				return nil, refuse("env option %s needs a value", arg)
 			}
@@ -755,14 +760,25 @@ func agentForeground(reply map[string]any, argv []string) bool {
 	if shellProgram(name) {
 		return false
 	}
+	if program != name {
+		return false
+	}
+	actual, ok := asStrings(front["argv"])
 	if scriptRuntime(name) {
-		actual, ok := asStrings(front["argv"])
 		// Herdr adds the first message after the configured arguments.
-		return ok && len(eff) > 1 && len(actual) >= len(eff) && program == name && slices.Equal(actual[1:len(eff)], eff[1:])
+		return ok && len(eff) > 1 && len(actual) >= len(eff) && slices.Equal(actual[1:len(eff)], eff[1:])
+	}
+	if ok && len(actual) > 0 {
+		// Herdr appends the prompt or resume arguments after the configured
+		// prefix; those must match, not just the executable's name.
+		if filepath.Base(actual[0]) != name || len(actual) < len(eff) {
+			return false
+		}
+		return slices.Equal(actual[1:len(eff)], eff[1:])
 	}
 	// A launcher's status can outlive its agent, so it never overrides a
 	// foreground we can name. Only the executable (or its argv) counts.
-	return program == name
+	return true
 }
 
 func scriptRuntime(name string) bool {
