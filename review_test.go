@@ -590,8 +590,8 @@ func TestReview(t *testing.T) {
 		}
 		f.fact("move_head", true)
 		stderr := f.refused("review", id)
-		wantIn(t, stderr, "during round 1; no round recorded")
-		if strings.Contains(stderr, "shp reviewed") {
+		wantIn(t, stderr, "no header of blocker, major and minor counts")
+		if strings.Contains(stderr, "repair it and shp reviewed") {
 			t.Errorf("moved HEAD offered a manual import: %s", stderr)
 		}
 	})
@@ -759,6 +759,16 @@ func TestReview(t *testing.T) {
 		if _, ok := f.header(id)["review"]; ok {
 			t.Error("a round was recorded")
 		}
+	})
+
+	t.Run("an already-finished reviewer with no delivery turn is refused, not waited on", func(t *testing.T) {
+		f := newFixture(t)
+		f.makeSpace("work")
+		id, _ := f.working("Search box")
+		f.report(0, 0, 0)
+		f.fact("review_never", true)
+		f.fact("get.json", map[string]any{"state": "live", "status": map[string]any{"state": "idle"}, "turn": 1, "first_message": map[string]any{"sent": true}})
+		wantIn(t, f.refused("review", id), "ended without writing")
 	})
 
 	t.Run("a retry uses its own report file, not a refused attempt's", func(t *testing.T) {

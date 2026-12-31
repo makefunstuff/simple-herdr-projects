@@ -291,7 +291,7 @@ func newFixture(t *testing.T) *fixture {
 	}
 	f.store = filepath.Join(f.home, ".herdr", "simple")
 	for _, entry := range os.Environ() {
-		if strings.HasPrefix(entry, "GIT_") {
+		if strings.HasPrefix(entry, "GIT_") || strings.HasPrefix(entry, "HC_TERMINAL_ID=") {
 			continue
 		}
 		f.env = append(f.env, entry)

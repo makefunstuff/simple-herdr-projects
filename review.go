@@ -140,14 +140,14 @@ func reviewCmd(raw []string) error {
 		kill([]string{terminal})
 		return err
 	}
-	baseline, err := deliver(terminal, prompt, id)
+	baseline, known, err := deliver(terminal, prompt, id)
 	if err != nil {
 		kill([]string{terminal})
 		return err
 	}
 	kill(previous)
 	fmt.Printf("%s: round %d is with the reviewer in %s\n", id, round, terminal)
-	text, err := awaitReport(terminal, report, baseline)
+	text, err := awaitReport(terminal, report, baseline, known)
 	if err != nil {
 		return err
 	}
@@ -170,7 +170,7 @@ func reviewCmd(raw []string) error {
 // up only when the reviewer has ended without writing one. A file that has
 // just appeared may still be being written, so it must parse cleanly before
 // it counts.
-func awaitReport(terminal, report string, baseline float64) (string, error) {
+func awaitReport(terminal, report string, baseline float64, known bool) (string, error) {
 	partial := 0 // unparsable reads of unchanged content only
 	var lastBad string
 	var lastSize int64
@@ -196,7 +196,7 @@ func awaitReport(terminal, report string, baseline float64) (string, error) {
 						lastSize, lastMod, stable = info.Size(), info.ModTime(), 0
 					}
 				}
-				ended, state, _, err := reviewerWait(terminal, "5", baseline)
+				ended, state, _, err := reviewerWait(terminal, "5", baseline, known)
 				if err != nil {
 					return "", err
 				}
@@ -208,7 +208,7 @@ func awaitReport(terminal, report string, baseline float64) (string, error) {
 						}
 						return text, nil
 					}
-					return readText(report) // final snapshot is malformed: recordRound refuses it
+					return "", refuse("%s has no header of blocker, major and minor counts; no round recorded (add one, then shp reviewed --report it)", tilde(report))
 				}
 				time.Sleep(time.Second)
 				continue
@@ -217,10 +217,10 @@ func awaitReport(terminal, report string, baseline float64) (string, error) {
 				lastBad, partial = text, 0 // the file is advancing
 			}
 			partial++
-			if partial > 3 { // unchanged malformed content: recordRound reports it
-				return readText(report)
+			if partial > 3 { // unchanged malformed content
+				return "", refuse("%s has no header of blocker, major and minor counts; no round recorded (add one, then shp reviewed --report it)", tilde(report))
 			}
-			ended, state, _, err := reviewerWait(terminal, "5", baseline)
+			ended, state, _, err := reviewerWait(terminal, "5", baseline, known)
 			if err != nil {
 				return "", err
 			}
@@ -234,13 +234,13 @@ func awaitReport(terminal, report string, baseline float64) (string, error) {
 					}
 					return text, nil
 				}
-				return readText(report) // recordRound reports the unparsable report
+				return "", refuse("%s has no header of blocker, major and minor counts; no round recorded (add one, then shp reviewed --report it)", tilde(report))
 			}
 			time.Sleep(time.Second) // a fast wait must not burn the retries
 			continue
 		}
 		started := time.Now()
-		ended, state, turn, err := reviewerWait(terminal, "60", baseline)
+		ended, state, turn, err := reviewerWait(terminal, "60", baseline, known)
 		if isFile(report) { // written just before the reviewer ended
 			if ended {
 				if counts, text, err := reportCounts(report); err == nil {
@@ -249,7 +249,7 @@ func awaitReport(terminal, report string, baseline float64) (string, error) {
 					}
 					return text, nil
 				}
-				return readText(report)
+				return "", refuse("%s has no header of blocker, major and minor counts; no round recorded (add one, then shp reviewed --report it)", tilde(report))
 			}
 			continue
 		}
@@ -259,7 +259,7 @@ func awaitReport(terminal, report string, baseline float64) (string, error) {
 		if err != nil {
 			return "", err
 		}
-		if state == "idle" && turn > baseline {
+		if state == "idle" && turn > 0 {
 			idleStreak++
 			if idleStreak >= 3 { // sustained idle past delivery: it is done
 				return "", refuse("the reviewer in %s ended without writing %s; no round recorded", terminal, report)
@@ -280,7 +280,7 @@ func awaitReport(terminal, report string, baseline float64) (string, error) {
 // finished. A definitive result from the wait itself (exit, or a status
 // change) is honored before the next get, so a replacement program or a
 // vanished terminal cannot mask it.
-func reviewerWait(terminal, timeout string, baseline float64) (bool, string, float64, error) {
+func reviewerWait(terminal, timeout string, baseline float64, known bool) (bool, string, float64, error) {
 	ended := func(reply map[string]any) bool {
 		if reply["state"] != "live" || bareShell(reply) {
 			return true
@@ -290,6 +290,9 @@ func reviewerWait(terminal, timeout string, baseline float64) (bool, string, flo
 		case "done", "blocked", "error":
 			return true
 		case "idle":
+			if !known {
+				return false // awaitReport's idle streak decides, on positive turns
+			}
 			turn, _ := reply["turn"].(float64)
 			return turn > baseline
 		}
@@ -327,7 +330,7 @@ func reviewerWait(terminal, timeout string, baseline float64) (bool, string, flo
 			if state == "done" || state == "blocked" || state == "error" {
 				return true, state, waitedTurn(waited), nil
 			}
-			if state == "idle" {
+			if state == "idle" && known {
 				if turn, _ := waited["turn"].(float64); turn > baseline {
 					return true, state, turn, nil
 				}

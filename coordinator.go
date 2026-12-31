@@ -121,7 +121,7 @@ func startCoordinator(name string) error {
 		kill([]string{terminal})
 		return err
 	}
-	if _, err := deliver(terminal, prompt, name); err != nil {
+	if _, _, err := deliver(terminal, prompt, name); err != nil {
 		kill([]string{terminal})
 		return err
 	}
