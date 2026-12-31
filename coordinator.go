@@ -47,9 +47,14 @@ func spaceStartCmd(raw []string) error {
 // without placeholders is hc's own assistant template; the space's details
 // are appended for it.
 func coordinatorPrompt(name string, head header, path string) string {
-	prompt := guide("assistant", coordinatorGuide)
+	body := coordinatorGuide
+	if r, err := loadRole("assistant", false); err == nil && r.from != "embedded" {
+		body = r.body
+	}
 	folder := expand(head.text("folder"))
-	if !strings.Contains(prompt, "{{") {
+	prompt := fmt.Sprintf("You are the Assistant for the space %s, working in %s.\n", name, tilde(folder)) +
+		"Read the space file " + tilde(path) + ": its body is the space's brief.\n\n" + body
+	if !strings.Contains(body, "{{") {
 		prompt += fmt.Sprintf("\nYour space is %s at %s; its file is %s.\n", name, tilde(folder), tilde(path))
 	}
 	return fillGuide(prompt, "{{space}}", name, "{{folder}}", tilde(folder), "{{file}}", tilde(path))

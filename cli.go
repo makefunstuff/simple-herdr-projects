@@ -295,16 +295,18 @@ func helpText(argv []string) string {
 		return importHelp
 	case "resume":
 		return resumeHelp
+	case "handoff":
+		return handoffHelp
 	}
 	return mainHelp
 }
 
-const mainHelp = `usage: shp [-h] {config,space,add,list,show,start,tick,status,ask,say,review,reviewed,ready,accept,reopen,done,import,resume} ...
+const mainHelp = `usage: shp [-h] {config,space,add,list,show,start,tick,status,ask,say,review,reviewed,ready,accept,reopen,done,import,resume,handoff} ...
 
 Spaces and tasks for coding agents on Herdr.
 
 positional arguments:
-  {config,space,add,list,show,start,tick,status,ask,say,review,reviewed,ready,accept,reopen,done,import,resume}
+  {config,space,add,list,show,start,tick,status,ask,say,review,reviewed,ready,accept,reopen,done,import,resume,handoff}
     config              print the config file
     space               spaces are git repos
     add                 add a task
@@ -323,6 +325,7 @@ positional arguments:
     done                drop a task, keeping its branch and worktree
     import              copy Shepherdr 3.1's spaces, tasks and roles
     resume              bring back the Claude sessions a reboot ended
+    handoff             hand a separate-workflow step's output to the next agent
 
 options:
   -h, --help            show this help message and exit
@@ -386,7 +389,12 @@ options:
   --parent PARENT
   --after AFTER
   --agent AGENT         argv JSON, e.g. ["claude"]; empty runs the config
-                        worker
+                        worker. Wins over a role's agent; not allowed with a
+                        separate workflow.
+  --role ROLE           a role from ~/.herdr/simple/roles/<ROLE>.md, or
+                        worker, reviewer or assistant
+  --workflow WORKFLOW   a workflow from ~/.herdr/simple/workflows/<WORKFLOW>.md
+                        (steps + mode: single or separate); not with --role
 `
 
 const listHelp = `usage: shp list [-h] [--json] [--space SPACE]
@@ -523,6 +531,20 @@ workers are labelled so shp finds them.
 options:
   -h, --help  show this help message and exit
   --dry-run   print the report; write nothing
+`
+
+const handoffHelp = `usage: shp handoff [-h] --file FILE id
+
+Hands a separate-workflow step's output to the next agent: shp keeps the
+file beside the task and launches the next step, or the usual review when
+no step is left. Only the current stage may hand off, once.
+
+positional arguments:
+  id
+
+options:
+  -h, --help  show this help message and exit
+  --file FILE the step's output
 `
 
 const resumeHelp = `usage: shp resume [-h]

@@ -1,0 +1,131 @@
+package main
+
+import (
+	"os"
+	"path/filepath"
+	"strings"
+	"testing"
+)
+
+func TestLoadRoleAndWorkflow(t *testing.T) {
+	home := t.TempDir()
+	t.Setenv("HOME", home)
+	write := func(rel, text string) {
+		p := filepath.Join(home, ".herdr", "simple", rel)
+		if err := os.MkdirAll(filepath.Dir(p), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(p, []byte(text), 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+	write("roles/planner.md", "---\nagent: [\"pi\", \"--model\", \"plan\"]\n---\nPlan {{id}}.\n")
+	r, err := loadRole("planner", true)
+	if err != nil || strings.TrimSpace(r.body) != "Plan {{id}}." || len(r.agent) != 3 {
+		t.Fatalf("planner role: %+v, %v", r, err)
+	}
+	if _, err := loadRole("../etc", true); err == nil {
+		t.Error("path traversal role name accepted")
+	}
+	if _, err := loadRole("missing", true); err == nil || !strings.Contains(err.Error(), "no such role") {
+		t.Errorf("missing role: %v", err)
+	}
+	// A local file shadows the embedded worker guide.
+	write("roles/worker.md", "Local worker.\n")
+	if r, err := loadRole("worker", true); err != nil || r.body != "Local worker.\n" {
+		t.Fatalf("worker shadow: %+v, %v", r, err)
+	}
+	write("workflows/plan-build.md", "---\nsteps: [\"planner\", \"worker\"]\nmode: separate\n---\n")
+	if wf, err := loadWorkflow("plan-build"); err != nil || wf.mode != "separate" || len(wf.steps) != 2 {
+		t.Fatalf("workflow: %+v, %v", wf, err)
+	}
+	write("workflows/bad.md", "---\nsteps: [\"planner\", \"ghost\"]\n---\n")
+	if _, err := loadWorkflow("bad"); err == nil {
+		t.Error("workflow with unknown step accepted")
+	}
+	write("workflows/dup.md", "---\nsteps: [\"planner\", \"planner\"]\n---\n")
+	if _, err := loadWorkflow("dup"); err == nil {
+		t.Error("duplicate step accepted")
+	}
+	if _, err := loadWorkflow("nope"); err == nil {
+		t.Error("missing workflow accepted")
+	}
+}
+
+func TestSingleAndSeparateWorkflows(t *testing.T) {
+	f := newFixture(t)
+	f.makeSpace("work")
+	roles := filepath.Join(f.store, "roles")
+	wfs := filepath.Join(f.store, "workflows")
+	if err := os.MkdirAll(roles, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(wfs, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	os.WriteFile(filepath.Join(roles, "planner.md"), []byte("---\nagent: [\"plan-agent\"]\n---\nFIRST-STEP-PLAN {{id}}\n"), 0o644)
+	os.WriteFile(filepath.Join(roles, "builder.md"), []byte("SECOND-STEP-BUILD {{id}}\n"), 0o644)
+	os.WriteFile(filepath.Join(wfs, "one.md"), []byte("---\nsteps: [\"planner\", \"builder\"]\nmode: single\n---\n"), 0o644)
+	os.WriteFile(filepath.Join(wfs, "two.md"), []byte("---\nsteps: [\"planner\", \"builder\"]\nmode: separate\n---\n"), 0o644)
+
+	if got := f.refused("add", "X", "--space", "work", "--role", "ghost"); !strings.Contains(got, "no such role") {
+		t.Errorf("bad --role: %s", got)
+	}
+	if got := f.refused("add", "X", "--space", "work", "--workflow", "two", "--agent", `["x"]`); !strings.Contains(got, "ambiguous") {
+		t.Errorf("--agent with separate: %s", got)
+	}
+	if got := f.refused("add", "X", "--space", "work", "--role", "planner", "--workflow", "one"); !strings.Contains(got, "ambiguous") {
+		t.Errorf("--role with --workflow: %s", got)
+	}
+
+	// Single: one launch, both steps in order, lifecycle intact.
+	id := f.addTask("Single flow", "--workflow", "one")
+	f.ok("start", id)
+	apps := f.calls("app.log")
+	launches := 0
+	for _, call := range apps {
+		if len(call) > 1 && call[1] == "space.new" && strings.Contains(strings.Join(call, " "), "FIRST-STEP-PLAN") {
+			launches++
+			joined := strings.Join(call, " ")
+			if strings.Index(joined, "FIRST-STEP-PLAN") > strings.Index(joined, "SECOND-STEP-BUILD") {
+				t.Error("single workflow steps out of order")
+			}
+			if !strings.Contains(joined, "shp review") || !strings.Contains(joined, "You are the worker for task") {
+				t.Errorf("single prompt lost lifecycle contract: %s", joined)
+			}
+		}
+	}
+	if launches != 1 {
+		t.Errorf("single workflow launched %d workers, want 1: %v", launches, apps)
+	}
+	if got := f.header(id); got["workflow"] != "one" {
+		t.Errorf("header workflow: %v", got)
+	}
+
+	// Separate: first step launches, handoff launches the second, then
+	// a final handoff runs the usual review.
+	id2 := f.addTask("Separate flow", "--workflow", "two")
+	f.ok("start", id2)
+	if got := f.header(id2); got["stage"] != "planner" {
+		t.Fatalf("stage after start: %v", got)
+	}
+	plan := filepath.Join(f.state, "plan.md")
+	os.WriteFile(plan, []byte("the plan\n"), 0o644)
+	f.ok("handoff", id2, "--file", plan)
+	if got := f.header(id2); got["stage"] != "builder" {
+		t.Fatalf("stage after handoff: %v", got)
+	}
+	// The builder commits, then hands off; no step is left, so review runs.
+	worktree, _ := f.header(id2)["worktree"].(string)
+	worktree = strings.Replace(worktree, "~", f.home, 1)
+	os.WriteFile(filepath.Join(worktree, "change.txt"), []byte("built\n"), 0o644)
+	f.gitAt(worktree, "add", ".")
+	f.gitAt(worktree, "-c", "user.name=Test", "-c", "user.email=test@example.com", "commit", "-qm", "built")
+	os.WriteFile(filepath.Join(f.state, "review.md"), []byte("---\nblocker: 0\nmajor: 0\nminor: 0\n---\nClean.\n"), 0o644)
+	build := filepath.Join(f.state, "build.md")
+	os.WriteFile(build, []byte("built it\n"), 0o644)
+	f.ok("handoff", id2, "--file", build)
+	if got := f.header(id2); got["review"] == nil {
+		t.Errorf("final handoff did not run review: %v", got)
+	}
+}

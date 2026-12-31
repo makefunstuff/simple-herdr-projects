@@ -27,6 +27,10 @@ func reviewPrompt(t task, spaceHead header, head, report string) string {
 		}
 		checks = strings.Join(names, "; ")
 	}
+	reviewer := reviewerGuide
+	if r, err := loadRole("reviewer", false); err == nil {
+		reviewer = r.body
+	}
 	return fmt.Sprintf(
 		"You review task %s, %q, read-only: never edit files, commit or push.\n"+
 			"%s"+
@@ -34,7 +38,7 @@ func reviewPrompt(t task, spaceHead header, head, report string) string {
 			"Write your report to %s: first a header of counts,\n"+
 			"---\nblocker: <n>\nmajor: <n>\nminor: <n>\n---\n"+
 			"then each finding with its level, file, line and what to do. Then stop.",
-		t.id, t.head.text("title"), guide("reviewer", reviewerGuide), tilde(t.path), head, expand(t.head.text("worktree")),
+		t.id, t.head.text("title"), reviewer, tilde(t.path), head, expand(t.head.text("worktree")),
 		spaceHead.text("base"), checks, report)
 }
 

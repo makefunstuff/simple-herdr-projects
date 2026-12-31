@@ -45,3 +45,35 @@ The concepts follow [Shepherdr](https://github.com/eliasstravik/shepherdr) (MIT)
 ## License
 
 MIT
+
+## Roles and workflows
+
+A role is a Markdown prompt in `~/.herdr/simple/roles/<name>.md`, with an
+optional `agent: ["argv", ...]` frontmatter. Built-ins are `worker`,
+`reviewer` and `assistant`; a file shadows a built-in, and
+`~/.config/herdr-core/templates/<name>.md` is the next lookup. Placeholders
+`{{id}}`, `{{space}}`, `{{worktree}}`, `{{branch}}` and `{{task}}` are filled
+in. shp always adds the task/space identity, lifecycle and review-gate
+instructions, so a custom prompt never drops them. `--agent` on `shp add`
+wins over a role's agent; a role's agent wins over `config.md`.
+
+Use a role on its own with `shp add "Title" --role planner`. A workflow is
+`~/.herdr/simple/workflows/<name>.md`:
+
+```
+---
+steps: ["planner", "worker"]
+mode: separate
+---
+```
+
+`shp add "Title" --workflow plan-build` picks it (not with `--role`).
+`mode: single` gives one worker every step's instructions in order;
+`mode: separate` launches a distinct agent per step, and each step hands off
+with `shp handoff <id> --file <output>`, which launches the next step (or the
+usual independent review when none is left). `shp show <id>` and `--json`
+show `role`, `workflow` and the current `stage`. A missing or invalid role,
+guide or workflow is refused before anything is written; a failed handoff
+clears the recorded handoff so the step can be retried. Local
+`assistant.md`, `worker.md` and `reviewer.md` shadow all defaults — try a
+shipped guide again by moving your file aside, never by overwriting it.

@@ -33,6 +33,7 @@ var commands = map[string]func([]string) error{
 	"done":     doneCmd,
 	"import":   importCmd,
 	"resume":   resumeCmd,
+	"handoff":  handoffCmd,
 }
 
 func dispatch(argv []string) int {

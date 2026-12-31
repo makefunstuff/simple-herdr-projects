@@ -192,6 +192,8 @@ func fakeApp(state string, args []string) int {
 	case args[1] == "tab.new" && exists(filepath.Join(state, "tabs_fail")):
 		fmt.Println(`{"error": "no such space"}`)
 		return 1
+	case args[1] == "tab.new":
+		fmt.Println(`{"space": "sp-test", "tab": "tb-step", "terminal": "t11"}`)
 	case args[1] == "space.new" && strings.Contains(args[2], `"argv"`):
 		if exists(filepath.Join(state, "app_slow")) {
 			time.Sleep(2 * time.Second)

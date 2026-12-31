@@ -181,7 +181,7 @@ func taskLine(h header) string {
 }
 
 func addCmd(raw []string) error {
-	a, err := parseArgs(raw, []string{"space", "brief", "status", "parent", "after", "agent"}, nil)
+	a, err := parseArgs(raw, []string{"space", "brief", "status", "parent", "after", "agent", "role", "workflow"}, nil)
 	if err != nil {
 		return err
 	}
@@ -216,6 +216,18 @@ func addCmd(raw []string) error {
 	}
 	parent := a.optional("parent")
 	after := a.values["after"]
+	if _, hasRole := a.value("role"); hasRole {
+		if _, hasWf := a.value("workflow"); hasWf {
+			return refuse("--role and --workflow are ambiguous; pick one")
+		}
+	}
+	if _, hasAgent := a.value("agent"); hasAgent {
+		if wfName, hasWf := a.value("workflow"); hasWf {
+			if wf, err := loadWorkflow(wfName); err == nil && wf.mode == "separate" {
+				return refuse("--agent with a separate workflow is ambiguous; set the agent on each role instead")
+			}
+		}
+	}
 
 	unlock, err := lock()
 	if err != nil {
@@ -228,6 +240,20 @@ func addCmd(raw []string) error {
 	path, head, body, err := loadSpace(spaceName)
 	if err != nil {
 		return err
+	}
+	chosenRole := ""
+	if roleName, ok := a.value("role"); ok {
+		if _, err := loadRole(roleName, true); err != nil {
+			return err
+		}
+		chosenRole = roleName
+	}
+	chosenWorkflow := ""
+	if wfName, ok := a.value("workflow"); ok {
+		if _, err := loadWorkflow(wfName); err != nil {
+			return err
+		}
+		chosenWorkflow = wfName
 	}
 	if parent != "" {
 		if _, err := loadTask(parent); err != nil {
@@ -254,6 +280,12 @@ func addCmd(raw []string) error {
 		{"branch", branch},
 		{"worktree", tilde(worktree)},
 		{"asks", []any{}},
+	}
+	if chosenRole != "" {
+		fields = append(fields, field{"role", chosenRole})
+	}
+	if chosenWorkflow != "" {
+		fields = append(fields, field{"workflow", chosenWorkflow})
 	}
 	if parent != "" {
 		fields = append(fields, field{"parent", parent})
@@ -533,7 +565,7 @@ func sayCmd(raw []string) error {
 	if status := t.head.text("status"); status != "working" && status != "needs" {
 		return refuse("%s is %s; a message goes to a working or waiting worker", id, status)
 	}
-	terminal, err := workerTerminal(id)
+	terminal, err := currentTerminal(id)
 	if err != nil {
 		return err
 	}

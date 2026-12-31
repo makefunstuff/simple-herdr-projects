@@ -38,6 +38,38 @@ func workerTerminal(id string) (string, error) {
 	return alive[0], nil
 }
 
+// currentTerminal is the terminal to talk to for a task: its workflow's
+// current stage, or its worker when there is no workflow.
+func currentTerminal(id string) (string, error) {
+	reply, err := hcJSON("ls", "--label", "herdr.task="+id)
+	if err != nil {
+		return "", err
+	}
+	terminals, _ := reply["terminals"].([]any)
+	var stage, first string
+	if t, err := loadTask(id); err == nil {
+		stage = t.head.text("stage")
+	}
+	for _, item := range terminals {
+		terminal, _ := item.(map[string]any)
+		if terminal["state"] != "live" {
+			continue
+		}
+		address, _ := terminal["address"].(string)
+		if address == "" {
+			continue
+		}
+		if first == "" {
+			first = address
+		}
+		labels, _ := terminal["labels"].(map[string]any)
+		if stage != "" && labels["herdr.stage"] == stage {
+			return address, nil
+		}
+	}
+	return first, nil
+}
+
 // liveTerminals are the addresses of the live terminals with all these labels.
 func liveTerminals(labels ...string) ([]string, error) {
 	argv := []string{"ls"}
@@ -65,14 +97,15 @@ func branchExists(repo, branch string) bool {
 	return err == nil
 }
 
-// workerPrompt is the first message a worker gets.
+// workerPrompt is the first message a worker gets: the lifecycle contract,
+// then the worker role's instructions (a local file shadows the embedded
+// guide; the contract stays either way).
 func workerPrompt(t task) string {
-	return fillGuide(guide("worker", workerGuide),
-		"{{id}}", t.id,
-		"{{space}}", t.space,
-		"{{worktree}}", expand(t.head.text("worktree")),
-		"{{branch}}", t.head.text("branch"),
-		"{{task}}", tilde(t.path))
+	r, err := loadRole("worker", false)
+	if err != nil {
+		r = roleDef{name: "worker", body: workerGuide}
+	}
+	return workerContract(t) + "\n" + fillRole(r.body, t)
 }
 
 // commonDir is where a checkout's shared git objects live.
@@ -309,12 +342,29 @@ func launch(spaceHead header, t task) (string, error) {
 		if err != nil {
 			return "", err
 		}
-		argv = cfg.words("worker") // config refuses an empty worker
+		if wfName := t.head.text("workflow"); wfName != "" {
+			wf, err := loadWorkflow(wfName)
+			if err != nil {
+				return "", err
+			}
+			if r, err := loadRole(wf.steps[0], true); err != nil {
+				return "", err
+			} else if len(r.agent) > 0 {
+				argv = r.agent
+			} else {
+				argv = roleAgent(wf.steps[0], r, nil, cfg)
+			}
+		} else {
+			argv = cfg.words("worker") // config refuses an empty worker
+		}
 	}
 	if t.head.text("workspace") != "" {
 		killTerminals(t.id) // a restart's; start closes its old space later
 	}
-	prompt := workerPrompt(t)
+	prompt, labels, err := launchPrompt(t, argv)
+	if err != nil {
+		return "", err
+	}
 	reply, err := herdrApp("space.new", map[string]any{
 		"name":   t.id + " · " + t.head.text("title"),
 		"folder": expand(t.head.text("worktree")),
@@ -330,7 +380,7 @@ func launch(spaceHead header, t task) (string, error) {
 	if terminal == "" {
 		return workspace, refuse("herdr-app made no terminal for %s", t.id)
 	}
-	if _, err := hc("label", terminal, "herdr.task="+t.id, "herdr.role=worker"); err != nil {
+	if _, err := hc(append([]string{"label", terminal, "herdr.task=" + t.id}, labels...)...); err != nil {
 		return workspace, err
 	}
 	if err := deliver(terminal, prompt, t.id); err != nil {
@@ -346,7 +396,44 @@ func launch(spaceHead header, t task) (string, error) {
 	if workspace != "" {
 		openTaskTabs(t, workspace)
 	}
+	if wfName := t.head.text("workflow"); wfName != "" {
+		if wf, err := loadWorkflow(wfName); err == nil {
+			_, _ = update(t.id, func(cur *task) error {
+				cur.head.set("role", wf.steps[0])
+				cur.head.set("stage", wf.steps[0])
+				return nil
+			})
+		}
+	}
 	return workspace, nil
+}
+
+// launchPrompt builds the first message and labels for a task's first
+// agent: a single-worker workflow puts every step in one prompt, a separate
+// workflow starts its first step, and a plain task gets the worker prompt.
+// It also resolves the agent argv for workflow steps.
+func launchPrompt(t task, taskArgv []string) (string, []string, error) {
+	wfName := t.head.text("workflow")
+	if wfName == "" {
+		return workerPrompt(t), []string{"herdr.role=worker"}, nil
+	}
+	wf, err := loadWorkflow(wfName)
+	if err != nil {
+		return "", nil, err
+	}
+	if wf.mode == "single" {
+		var parts []string
+		for _, step := range wf.steps {
+			r, err := loadRole(step, true)
+			if err != nil {
+				return "", nil, err
+			}
+			parts = append(parts, fillRole(r.body, t))
+		}
+		return workerContract(t) + "\nFollow these steps in order:\n" + strings.Join(parts, "\n---\n"), []string{"herdr.role=worker"}, nil
+	}
+	first := wf.steps[0]
+	return stepPrompt(t, first, ""), []string{"herdr.role=" + first, "herdr.stage=" + first}, nil
 }
 
 // release undoes a failed launch: it closes the space and puts the task back,

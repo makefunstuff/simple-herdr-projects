@@ -435,6 +435,10 @@ var taskRules = []rule{
 	{"proof", isStringOrNil, "an id"},
 	{"pr", isStringOrNil, "a URL"},
 	{"merged", isStringOrNil, "a commit"},
+	{"role", isStringOrNil, "a role name"},
+	{"workflow", isStringOrNil, "a workflow name"},
+	{"stage", isStringOrNil, "a workflow stage"},
+	{"handoff", isStringOrNil, "a handoff file"},
 }
 
 var spaceRules = []rule{
