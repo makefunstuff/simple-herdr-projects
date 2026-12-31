@@ -466,6 +466,9 @@ func advance(id string, wf workflow, index int, token string) error {
 	}
 	if index+1 >= len(wf.steps) || wf.steps[index+1] == "reviewer" {
 		if _, err := update(id, func(cur *task) error {
+			if cur.head.text("pending_review") == "1" {
+				return refuse("%s is mid-review; wait for that round", id)
+			}
 			if cur.head.text("handoff_claim") != claim {
 				return refuse("%s: handoff claim lost before review", id)
 			}
@@ -564,6 +567,8 @@ func launchNext(id string, wf workflow, index int, token string) error {
 			return refuse("%s: state changed while launching %s; the new tab was retired", id, step)
 		}
 		cur.head.set("stage", step)
+		cur.head.set("role", step)
+		cur.head.set("launch_id", launchID)
 		cur.head.set("handoff_in", fmt.Sprintf("%s.handoff-%s.md", t.id, wf.steps[index-1]))
 		cur.head.set("handoff_claim", nil)
 		cur.head.set("step", "workflow "+wf.name+": "+step)
@@ -576,6 +581,7 @@ func launchNext(id string, wf workflow, index int, token string) error {
 		_, _ = update(id, func(cur *task) error {
 			if cur.head.text("stage") == step {
 				cur.head.set("stage", wf.steps[index-1])
+				cur.head.set("role", wf.steps[index-1])
 				if index > 1 {
 					cur.head.set("handoff_in", fmt.Sprintf("%s.handoff-%s.md", t.id, wf.steps[index-2]))
 				} else {
@@ -591,6 +597,15 @@ func launchNext(id string, wf workflow, index int, token string) error {
 			return nil
 		})
 		return err
+	}
+	// Retire the outgoing owner before the successor gets its prompt.
+	prev, err := liveTerminals("herdr.task="+t.id, "herdr.stage="+wf.steps[index-1])
+	if err != nil {
+		return rollback(err)
+	}
+	kill(prev)
+	if still, err := liveTerminals("herdr.task="+t.id, "herdr.stage="+wf.steps[index-1]); err != nil || len(still) > 0 {
+		return rollback(refuse("%s: the previous %s agent did not relinquish control", t.id, wf.steps[index-1]))
 	}
 	if _, _, err := run("hc", "send", "--", terminal, prompt); err != nil {
 		return rollback(refuse("%s: the %s prompt did not go in: %s", t.id, step, reason(err.Error(), "")))
