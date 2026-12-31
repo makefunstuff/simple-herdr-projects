@@ -328,6 +328,9 @@ func reviewerWait(terminal, timeout string, baseline float64, known bool, delive
 	}
 	reply, err := hcJSON("get", terminal)
 	if err != nil {
+		if terminalGone(err) {
+			return false, "", 0, fmt.Errorf("%w: %w", errTerminalGone, err)
+		}
 		return false, "", 0, err
 	}
 	turn, _ := reply["turn"].(float64)
@@ -339,6 +342,9 @@ func reviewerWait(terminal, timeout string, baseline float64, known bool, delive
 	}
 	waited, err := hcJSON("wait", terminal, "--timeout", timeout)
 	if err != nil {
+		if terminalGone(err) {
+			return false, "", 0, fmt.Errorf("%w: %w", errTerminalGone, err)
+		}
 		return false, "", 0, err
 	}
 	if endedWait, _ := waited["ended"].(bool); endedWait {
@@ -366,7 +372,7 @@ func reviewerWait(terminal, timeout string, baseline float64, known bool, delive
 	}
 	reply, err = hcJSON("get", terminal)
 	if err != nil {
-		if strings.Contains(err.Error(), "not_found") {
+		if terminalGone(err) {
 			return false, "", 0, fmt.Errorf("%w: %w", errTerminalGone, err)
 		}
 		return false, "", 0, err
@@ -374,6 +380,9 @@ func reviewerWait(terminal, timeout string, baseline float64, known bool, delive
 	turn, _ = reply["turn"].(float64)
 	return ended(reply, false), stateOf(reply), turn, nil
 }
+
+// terminalGone reports whether hc failed because the terminal is missing.
+func terminalGone(err error) bool { return strings.Contains(err.Error(), "not_found") }
 
 // errTerminalGone marks a follow-up get failing after a wait: the terminal
 // disappeared, which is an exit, not an unrelated hc failure.
