@@ -9,9 +9,9 @@ When invoked, you become the coordinator for this project in this very conversat
 
 ## 1. Identify the repo or project
 
-- If the request names a folder, resolve symlinks and `~` and use it. Otherwise, before trusting `git rev-parse --show-toplevel`, check whether the current folder is inside an existing task or linked worktree: match the task `worktree` headers in `~/.herdr/simple/spaces/*/*.md` (and the space `folder` fields). Inside a task worktree, resolve its owning space and permanent `folder` and configure that space; never create a space on the temporary worktree. If you are in a linked worktree with no matching space or task, find the main checkout (from `git rev-parse --git-common-dir`, its parent) and ask before creating anything.
+- Resolve the candidate folder first: the folder named in the request if given, else the current directory (`pwd -P`). If it is inside a Git worktree, also find its top level (`git rev-parse --show-toplevel`) and common dir (`git rev-parse --git-common-dir`).
+- Apply the same ownership checks to an explicit path and to the current directory: match the task `worktree` headers in `~/.herdr/simple/spaces/*/*.md` and the space `folder` fields against the resolved folder and its git top level. Inside a task worktree, resolve its owning space and permanent `folder` and configure that space; never create a space on a temporary checkout, even when its path was passed explicitly. If the folder is a linked worktree (`--git-dir` differs from `--git-common-dir`) with no matching space or task, find the main checkout from the common dir's parent and ask before creating anything. If the folder is ambiguous, ask.
 - For an ordinary repo checkout, the project root is the git top level. If the folder is not a git repo, it may be an existing folder-only space (no `base`; tasks cannot start there) or a notes folder. Preserve an existing folder-only space's brief and settings. New spaces come only from `shp space add`, which requires a git repo; for a new non-git folder, explain this and ask the person, and never hand-edit a space file.
-- If the folder or project is ambiguous, ask the person before changing anything.
 
 ## 2. Find or create the space
 

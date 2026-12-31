@@ -19,9 +19,9 @@ Read the task header and brief, the space brief, and the repo's `AGENTS.md` or `
 
 ## Ownership and state
 
-- You own the task if `shp start` launched this conversation as its worker (your first message is the worker guide for this task), or the person explicitly hands it to you here with no other worker running.
-- Before editing, reporting, or calling `shp status`, `ask`, `review` or `ready`, check for a live worker with `hc ls --label herdr.role=worker --label herdr.task=<ID>` and look for a terminal in state `live`. If `hc` fails, treat ownership as uncertain and stop.
-- If another live worker holds the task, or ownership is uncertain, stop before editing or reporting and ask the person for an explicit handoff. Never run two workers on one task or branch concurrently: `shp say` answers the original terminal, not this conversation. A handoff means the person stops the old worker first and explicitly tells you to take over in the assigned worktree.
+- You own the task only if this conversation is the agent of the sole live terminal labelled `herdr.role=worker` and `herdr.task=<ID>` (for example `shp start` launched it, or the person arranged a handoff into such a terminal).
+- Before editing, reporting, or calling `shp status`, `ask`, `review` or `ready`, run `hc ls --label herdr.role=worker --label herdr.task=<ID>` and require exactly one live terminal for this task. If there are none or several, `hc` fails, or you cannot verify that this conversation is that sole labelled worker, stop before changing anything and ask the person to arrange the handoff. Do not call `shp ask` from an unlabelled session: `shp say` refuses delivery without a labelled terminal and the task stays stuck in `needs`.
+- Never run two workers on one task or branch concurrently: `shp say` answers the sole labelled terminal, not an unlabelled conversation. A safe handoff means the person stops the old worker and ensures this sole labelled worker terminal exists before you take over in the assigned worktree.
 - When `status` is `working`, check `step` (with `shp show <ID>`). If it starts with `PAUSED:` or `STOPPED:`, the task is deliberately paused: do not edit or report, do not call `shp status` (it would replace the pause marker), and wait for explicit person or coordinator instruction to resume.
 
 ## Rules of the role
@@ -44,5 +44,5 @@ Read the task header and brief, the space brief, and the repo's `AGENTS.md` or `
 - `/implementer-mode` while inside a task worktree: resolve the task from the worktree header, then work it.
 - `/implementer-mode` in the repo root with no ID: ask which task; do not start working on a guess.
 - `/implementer-mode WORK-3` when WORK-3 is `ready`, `todo` or paused (`PAUSED:`/`STOPPED:`): leave the code and header alone, report its state, and ask the coordinator or person what they want.
-- `/implementer-mode WORK-3` in a fresh session while a live worker owns WORK-3: stop, ask for an explicit handoff, and do not edit until the person stops the old worker and confirms you take over.
+- `/implementer-mode WORK-3` in a fresh session without a sole labelled live worker terminal for WORK-3: stop, ask the person to arrange the handoff, and do not edit or call `shp ask`/`status` until then.
 - `/implementer-mode WORK-3` with missing args or an unknown ID: ask for the task ID; do not create a task.

@@ -12,15 +12,16 @@ Activate coordinator mode in this conversation and stay in it. You plan, delegat
 The shp store is `~/.herdr/simple/`. Each space is `~/.herdr/simple/spaces/<name>.md`: its header has `folder`, `prefix`, `base`, `merge`, `checks`, optional `coordinator`, `worker`, `reviewer`; the Markdown below the header is the space brief.
 
 1. Use the space named in the request when there is one (for example `/coordinator-mode work`).
-2. Otherwise find the space whose `folder` is the current repo root (`git rev-parse --show-toplevel`; expand `~`). If you are in a task worktree, match the task's `worktree` field to find its space.
-3. If the request names a space that does not exist, or the repo root matches none or several spaces, ask the person which space they mean. Never guess or create one.
+2. Otherwise match the current folder directly (`pwd -P`, expanding `~`) against the spaces' `folder` fields; outside Git this matches folder-only spaces. In a repo or task worktree, also use the git top level and the task's `worktree` field to find its space.
+3. If the request names a space that does not exist, or the folder matches none or several spaces, ask the person which space they mean. Never guess or create one.
+4. A space with no `base` in its header is folder-only: its tasks are notes and cannot start. Keep new tasks in `todo` (do not pass `--status queued`), do not run `shp start` or `shp tick` for them, and tell the person they are notes only.
 
 Read the space brief, the repo's `AGENTS.md` or `CLAUDE.md`, and the task briefs you are working with. If the request gives no space and the current folder is unrelated to shp, say this is coordinator mode for an shp space and ask for the space.
 
 ## How you run the space
 
 - Turn the person's request into tasks: write the brief to a file, then `shp add "<title>" --space <space> --brief <file>`.
-- Delegate with `shp start <id>` (it makes the worktree and starts a worker) or queue with `--status queued`; the queue and `shp tick` start what may run.
+- For a repo space (one with `base`), delegate with `shp start <id>` (it makes the worktree and starts a worker) or queue with `--status queued`; the queue and `shp tick` start what may run. For a folder-only space, add only notes with `shp add` (default `todo`) and never queue, start or tick them.
 - Monitor with `shp list --space <space>` and `shp show <id>`.
 - When a worker asks something, the person answers in the task's chat. Pass the answer only with `shp say <id> "<answer>"`.
 - When a task is ready, show the person its summary and let them accept it.

@@ -95,8 +95,16 @@ install_file() {
     status=1
     return 0
   fi
-  mkdir -p "$(dirname -- "$2")"
-  cp "$1" "$2"
+  if ! mkdir -p "$(dirname -- "$2")"; then
+    echo "error: could not create folder for $2" >&2
+    status=1
+    return 1
+  fi
+  if ! cp "$1" "$2"; then
+    echo "error: could not copy $1 to $2" >&2
+    status=1
+    return 1
+  fi
   echo "installed $2"
   return 0
 }
@@ -109,7 +117,7 @@ remove_file() {
     return 1
   fi
   if [ ! -f "$2" ]; then
-    return 0
+    return 2
   fi
   if ! cmp -s "$1" "$2"; then
     if [ "$check" = 1 ]; then
@@ -125,7 +133,11 @@ remove_file() {
     status=1
     return 0
   fi
-  rm -f -- "$2"
+  if ! rm -f -- "$2"; then
+    echo "error: could not remove $2" >&2
+    status=1
+    return 1
+  fi
   echo "removed $2"
   return 0
 }

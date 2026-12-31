@@ -75,15 +75,17 @@ func TestInstallSkills(t *testing.T) {
 				t.Fatalf("%s: %v", adapterPath, err)
 			}
 			own := "~/.agents/skills/" + name + "/SKILL.md"
-			for _, want := range []string{"$ARGUMENTS", own, "argument-hint:"} {
-				if !strings.Contains(string(adapter), want) {
-					t.Errorf("Pi adapter %s lacks %q", name, want)
-				}
+			front, body, ok := strings.Cut(string(adapter), "\n---\n")
+			if !strings.HasPrefix(front, "---\n") || !ok {
+				t.Fatalf("Pi adapter %s has no clear frontmatter/body split", name)
+			}
+			if !strings.Contains(front, "argument-hint:") || !strings.Contains(body, "$ARGUMENTS") || !strings.Contains(body, own) {
+				t.Errorf("Pi adapter %s must put the skill path and $ARGUMENTS in its prompt body", name)
 			}
 			// Each adapter forwards its role's arguments (space, task/report, folder)
-			// to its own skill, including the empty invocation.
+			// to its own skill from the prompt body, including the empty invocation.
 			for _, arg := range []string{arguments[name], ""} {
-				got := strings.ReplaceAll(string(adapter), "$ARGUMENTS", arg)
+				got := strings.ReplaceAll(body, "$ARGUMENTS", arg)
 				if strings.Contains(got, "$ARGUMENTS") || !strings.Contains(got, own) {
 					t.Errorf("Pi adapter %s does not forward %q to %s", name, arg, own)
 				}
@@ -178,26 +180,32 @@ func TestInstallSkills(t *testing.T) {
 		if got, _ := os.ReadFile(custom); string(got) != "customized\n" {
 			t.Errorf("remove clobbered a customization: %q", got)
 		}
-		// Drop the customized copy, then finish removing the empty folder.
-		if err := os.Remove(custom); err != nil {
-			t.Fatal(err)
-		}
-		if out, code := installSkills(t, home, "--remove"); code != 0 {
-			t.Fatalf("second remove exited %d:\n%s", code, out)
-		}
 		for _, name := range names {
 			for _, path := range []string{
 				filepath.Join(home, ".agents", "skills", name, "SKILL.md"),
 				filepath.Join(home, ".claude", "skills", name, "SKILL.md"),
 				filepath.Join(home, ".pi", "agent", "prompts", name+".md"),
 			} {
+				if path == custom {
+					continue
+				}
 				if _, err := os.Stat(path); !os.IsNotExist(err) {
 					t.Errorf("%s was not removed", path)
 				}
 			}
+			if name == "reviewer-mode" {
+				// The customization was kept, so its folder remains.
+				if _, err := os.Stat(filepath.Join(home, ".agents", "skills", name)); err != nil {
+					t.Errorf("customized skill folder was removed: %v", err)
+				}
+				continue
+			}
 			if _, err := os.Stat(filepath.Join(home, ".agents", "skills", name)); !os.IsNotExist(err) {
 				t.Errorf("empty skill folder for %s was not removed", name)
 			}
+		}
+		if got, _ := os.ReadFile(custom); string(got) != "customized\n" {
+			t.Errorf("customized copy changed: %q", got)
 		}
 		if got, err := os.ReadFile(other); err != nil || string(got) != "mine\n" {
 			t.Errorf("removal touched an unrelated skill: %v %q", err, got)
@@ -206,10 +214,10 @@ func TestInstallSkills(t *testing.T) {
 
 	t.Run("skills carry the role rules, invocation examples and no machine paths", func(t *testing.T) {
 		wants := map[string][]string{
-			"coordinator-mode": {"/coordinator-mode work", "Never write or edit code", "Only the person accepts", "shp say", "shp list --space"},
-			"implementer-mode": {"/implementer-mode WORK-3", "Never self-review", "Never accept, merge", "shp status", "shp ask", "shp review", "shp ready", "Only the person accepts", "herdr.role=worker", "PAUSED:", "STOPPED:", "explicit handoff"},
-			"reviewer-mode":    {"/reviewer-mode WORK-3", "blocker: <n>", "major: <n>", "minor: <n>", "Never edit files", "self-review", "/tmp/report.md", "git status --porcelain", "pinned"},
-			"shp-project-init": {"/shp-project-init", "--expect-folder", "--worker", "--reviewer", "--coordinator", "do not start any tasks", "global config", "folder-only", "worktree", "--model"},
+			"coordinator-mode": {"/coordinator-mode work", "Never write or edit code", "Only the person accepts", "shp say", "shp list --space", "folder-only", "pwd -P"},
+			"implementer-mode": {"/implementer-mode WORK-3", "Never self-review", "Never accept, merge", "shp status", "shp ask", "shp review", "shp ready", "Only the person accepts", "herdr.role=worker", "sole live terminal", "shp say", "PAUSED:", "STOPPED:"},
+			"reviewer-mode":    {"/reviewer-mode WORK-3", "blocker: <n>", "major: <n>", "minor: <n>", "Never edit files", "self-review", "/tmp/report.md", "git status --porcelain", "pinned", "named commit"},
+			"shp-project-init": {"/shp-project-init", "--expect-folder", "--worker", "--reviewer", "--coordinator", "do not start any tasks", "global config", "folder-only", "worktree", "--model", "explicit path"},
 		}
 		for name, lists := range wants {
 			data, err := os.ReadFile(filepath.Join("skills", name, "SKILL.md"))
@@ -323,6 +331,47 @@ func TestInstallSkillsSafety(t *testing.T) {
 		}
 		if out, code := installSkills(t, home, "--remove"); code == 0 || !strings.Contains(out, "conflict: kept "+dir) {
 			t.Fatalf("remove over directory exited %d:\n%s", code, out)
+		}
+	})
+
+	t.Run("remove leaves pre-existing empty skill folders alone when no file existed", func(t *testing.T) {
+		home := t.TempDir()
+		emptyAgent := filepath.Join(home, ".agents", "skills", "coordinator-mode")
+		emptyClaude := filepath.Join(home, ".claude", "skills", "coordinator-mode")
+		for _, dir := range []string{emptyAgent, emptyClaude} {
+			if err := os.MkdirAll(dir, 0o755); err != nil {
+				t.Fatal(err)
+			}
+		}
+		out, code := installSkills(t, home, "--remove")
+		if code != 0 || strings.Contains(out, "removed") {
+			t.Fatalf("remove before install exited %d:\n%s", code, out)
+		}
+		for _, dir := range []string{emptyAgent, emptyClaude} {
+			if _, err := os.Stat(dir); err != nil {
+				t.Errorf("pre-existing empty folder was removed: %v", err)
+			}
+		}
+	})
+
+	t.Run("reports a blocked parent and skips its Pi prompt", func(t *testing.T) {
+		home := t.TempDir()
+		if err := os.MkdirAll(filepath.Join(home, ".agents"), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		// A regular file where the skills directory should be makes mkdir and cp fail.
+		if err := os.WriteFile(filepath.Join(home, ".agents", "skills"), []byte("blocked\n"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		out, code := installSkills(t, home)
+		if code == 0 || !strings.Contains(out, "error: could not create folder for "+filepath.Join(home, ".agents", "skills", "coordinator-mode", "SKILL.md")) {
+			t.Fatalf("blocked parent install exited %d:\n%s", code, out)
+		}
+		if strings.Contains(out, "installed "+filepath.Join(home, ".agents", "skills", "coordinator-mode", "SKILL.md")) {
+			t.Errorf("failed write was reported as installed: %s", out)
+		}
+		if _, err := os.Stat(filepath.Join(home, ".pi", "agent", "prompts", "coordinator-mode.md")); !os.IsNotExist(err) {
+			t.Errorf("Pi prompt installed despite failed shared skill")
 		}
 	})
 
