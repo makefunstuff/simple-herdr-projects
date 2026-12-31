@@ -469,6 +469,7 @@ var taskRules = []rule{
 	{"stage", isStringOrNil, "a workflow stage"},
 	{"handoff", isStringOrNil, "a handoff file"},
 	{"launch_id", isStringOrNil, "an id"},
+	{"launch_argv", isStringsOrNil, "an argv list"},
 	{"previous_stage", isStringOrNil, "a role name"},
 	{"previous_launch", isStringOrNil, "an id"},
 	{"reviewed", isStringOrNil, "a flag"},

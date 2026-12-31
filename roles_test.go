@@ -202,6 +202,14 @@ func TestSingleAndSeparateWorkflows(t *testing.T) {
 			t.Errorf("missing launch labels: %v", call)
 		}
 	}
+	f.ok("status", id2, "--step", "PAUSED: before retirement")
+	if got := f.refused("retire", id2, "planner", builderLaunch); !strings.Contains(got, "paused") {
+		t.Errorf("retirement while paused: %s", got)
+	}
+	if hasCall(f.calls("hc.log"), "kill", "t9") {
+		t.Fatal("retirement killed the planner while paused")
+	}
+	f.ok("status", id2, "--step", "Resumed")
 	f.ok("retire", id2, "planner", builderLaunch)
 	if !hasCall(f.calls("hc.log"), "kill", "t9") {
 		t.Fatalf("retirement did not target the planner")
@@ -320,6 +328,12 @@ func TestSeparateStartDoesNotTypeIntoShell(t *testing.T) {
 	if got := f.header(id); got["status"] != "todo" || got["stage"] != nil || len(f.sent("t9")) != 0 {
 		t.Fatalf("unsafe launch recovery: %v, sends %v", got, f.sent("t9"))
 	}
+	bare := shell("t9", nil)
+	bare["first_message"] = map[string]any{"sent": true}
+	f.fact("get.json", bare)
+	if got := f.refused("start", id); !strings.Contains(got, "agent is no longer running") {
+		t.Fatalf("historical acknowledgement on a bare shell: %s", got)
+	}
 	if err := os.Remove(filepath.Join(f.state, "get.json")); err != nil {
 		t.Fatal(err)
 	}
@@ -332,6 +346,40 @@ func TestSeparateStartDoesNotTypeIntoShell(t *testing.T) {
 	}
 	if got := f.header(id); got["status"] != "working" {
 		t.Fatalf("failed launch with an unconfirmed terminal returned to queue: %v", got)
+	}
+}
+
+func TestSayUsesLaunchArgvAndRejectsInterpreterREPL(t *testing.T) {
+	f := newFixture(t)
+	f.makeSpace("work")
+	path := filepath.Join(f.store, "roles", "builder.md")
+	if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(path, []byte("---\nagent: [\"node\", \"agent.js\"]\n---\nBuild it.\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	id := f.addTask("Interpreter role", "--role", "builder")
+	f.ok("start", id)
+	f.worker(id)
+	f.ok("ask", id, "Which check?")
+	if err := os.Remove(path); err != nil {
+		t.Fatal(err)
+	}
+	front := map[string]any{"pid": 2, "name": "node", "argv": []string{"node"}}
+	reply := map[string]any{"state": "live", "pid": 1, "foreground": front}
+	f.fact("get.json", reply)
+	if got := f.refused("say", id, "Use tests"); !strings.Contains(got, "no confirmed agent") {
+		t.Fatalf("interpreter REPL accepted input: %s", got)
+	}
+	if f.header(id)["status"] != "needs" || len(f.sent("t9")) != 0 {
+		t.Fatal("answer went to the REPL or closed the ask")
+	}
+	front["argv"] = []string{"node", "agent.js"}
+	f.fact("get.json", reply)
+	f.ok("say", id, "Use tests")
+	if !hasCall(f.calls("hc.log"), "send", "--", "t9", "Use tests") {
+		t.Error("answer did not go to the launched script after role removal")
 	}
 }
 

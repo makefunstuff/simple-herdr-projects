@@ -15,7 +15,7 @@ import (
 var levels = []string{"blocker", "major", "minor"}
 
 // reviewPrompt is the first message a reviewer gets.
-func reviewPrompt(t task, spaceHead header, head, report, reviewer string) string {
+func reviewPrompt(t task, spaceHead header, head, report, reviewer string, finalHandoff bool) string {
 	checks := "none"
 	if list := spaceHead.list("checks"); len(list) > 0 {
 		names := make([]string, len(list))
@@ -25,15 +25,19 @@ func reviewPrompt(t task, spaceHead header, head, report, reviewer string) strin
 		}
 		checks = strings.Join(names, "; ")
 	}
+	var handoff string
+	if finalHandoff {
+		handoff = "Read the implementer's handoff alongside the task: " + tilde(filepath.Join(filepath.Dir(t.path), t.id+".handoff-"+t.head.text("stage")+".md")) + "\n"
+	}
 	return fmt.Sprintf(
 		"You review task %s, %q. Read only: never edit files except the requested report; never commit or push.\n"+
 			"%s\n"+
-			"The task file is %s. Review commit %s in %s: git diff %s...HEAD. Checks: %s.\n"+
+			"The task file is %s. Review commit %s in %s: git diff %s...HEAD. Checks: %s.\n%s"+
 			"Write your report to %s: first a header of counts,\n"+
 			"---\nblocker: <n>\nmajor: <n>\nminor: <n>\n---\n"+
 			"then each finding with its level, file, line and what to do. The counts must match the listed findings. Then stop.",
 		t.id, t.head.text("title"), fillRole(reviewer, t), tilde(t.path), head, expand(t.head.text("worktree")),
-		spaceHead.text("base"), checks, report)
+		spaceHead.text("base"), checks, handoff, report)
 }
 
 func reviewCmd(raw []string) error {
@@ -113,10 +117,7 @@ func runReview(id string, again, finalHandoff bool, reviewer roleDef) error {
 	if err != nil {
 		return err
 	}
-	prompt := reviewPrompt(t, spaceHead, head, report, reviewer.body)
-	if finalHandoff {
-		prompt += "\nRead the implementer's handoff alongside the task: " + tilde(filepath.Join(filepath.Dir(t.path), t.id+".handoff-"+t.head.text("stage")+".md"))
-	}
+	prompt := reviewPrompt(t, spaceHead, head, report, reviewer.body, finalHandoff)
 	reviewerArgv := roleAgent("reviewer", reviewer, nil, cfg)
 	payload := map[string]any{"name": "Review", "folder": worktree, "argv": reviewerArgv, "task": prompt}
 	if workspace := t.head.text("workspace"); workspace != "" {

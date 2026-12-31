@@ -117,13 +117,28 @@ func startCoordinator(name string) error {
 		return refuse("herdr-app made no Assistant terminal for space %s", name)
 	}
 	if _, err := hc("label", terminal, "herdr.role=coordinator"); err != nil {
-		return err
+		return failedAssistant(terminal, err)
 	}
 	if err := deliver(terminal, name); err != nil {
-		return err
+		return failedAssistant(terminal, err)
 	}
+
 	fmt.Printf("space %s: its Assistant is in %s\n", name, terminal)
 	return nil
+}
+
+func failedAssistant(terminal string, delivery error) error {
+	if _, err := hc("kill", terminal); err != nil {
+		return fmt.Errorf("%w; close failed Assistant terminal %s: %v", delivery, terminal, err)
+	}
+	alive, err := liveTerminals()
+	if err != nil {
+		return fmt.Errorf("%w; cannot confirm terminal %s stopped: %v", delivery, terminal, err)
+	}
+	if slices.Contains(alive, terminal) {
+		return fmt.Errorf("%w; close failed Assistant terminal %s before retrying", delivery, terminal)
+	}
+	return delivery
 }
 
 // recordHerdrSpace saves the Herdr space a space was found in.

@@ -272,7 +272,7 @@ func start(id string, queued bool) (task, error) {
 		err = refuse("%s: interrupted while starting", id)
 	}
 	if err != nil {
-		if undoErr := release(t, previous, workspace, terminal, plan.separate); undoErr != nil {
+		if undoErr := release(t, previous, workspace, terminal); undoErr != nil {
 			fmt.Fprintf(os.Stderr, "shp: %s was not put back to %s: %v\n", id, previous, undoErr)
 		}
 		if interrupted {
@@ -363,6 +363,20 @@ func taskRole(t task) (roleDef, error) {
 		return loadRole(stage, true)
 	}
 	return standaloneRole(t)
+}
+
+// taskArgv uses the launch snapshot for live routing and resume. Role edits
+// apply on the next launch, not to an agent which is already running.
+func taskArgv(t task, cfg header) ([]string, error) {
+	if argv := t.head.words("launch_argv"); len(argv) > 0 {
+		return argv, checkArgv(t.id, argv)
+	}
+	r, err := taskRole(t)
+	if err != nil {
+		return nil, err
+	}
+	argv := roleAgent(r.name, r, t.head.words("agent"), cfg)
+	return argv, checkArgv(r.name, argv)
 }
 
 func standaloneRole(t task) (roleDef, error) {
@@ -521,6 +535,7 @@ func launch(spaceHead header, t task, plan workerLaunch) (string, string, error)
 		if workspace != "" {
 			recorded = workspace
 		}
+		cur.head.set("launch_argv", plan.argv)
 		cur.head.set("workspace", recorded)
 		return nil
 	}); err != nil {
@@ -559,12 +574,12 @@ func launch(spaceHead header, t task, plan workerLaunch) (string, string, error)
 // release undoes a failed launch: it closes the space and puts the task back,
 // unless the worker got far enough to ask something. Closing is best effort:
 // the space may already be gone.
-func release(before task, previous, workspace, terminal string, separate bool) error {
+func release(before task, previous, workspace, terminal string) error {
 	var err error
 	if workspace != "" {
 		_, err = herdrApp("space.close", map[string]any{"id": workspace, "confirmed": true})
 	}
-	if separate && terminal != "" {
+	if terminal != "" {
 		// Check by returned address: a failed launch may never have gained labels.
 		if workspace == "" || err != nil {
 			if _, err := hc("kill", terminal); err != nil {
@@ -578,7 +593,7 @@ func release(before task, previous, workspace, terminal string, separate bool) e
 		if slices.Contains(live, terminal) {
 			return refuse("%s: failed launch still has terminal %s; close it before retrying", before.id, terminal)
 		}
-	} else if separate && err != nil {
+	} else if err != nil {
 		return err
 	}
 	unlock, err := lock()
@@ -593,7 +608,7 @@ func release(before task, previous, workspace, terminal string, separate bool) e
 	if t.head.text("status") != "working" {
 		return nil
 	}
-	for _, key := range []string{"workspace", "role", "stage", "launch_id"} {
+	for _, key := range []string{"workspace", "role", "stage", "launch_id", "launch_argv"} {
 		if before.head.has(key) {
 			t.head.set(key, before.head.val(key))
 			continue

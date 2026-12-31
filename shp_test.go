@@ -507,6 +507,23 @@ func TestSpaceStart(t *testing.T) {
 		}
 	})
 
+	t.Run("an Assistant without its brief is stopped and can be started again", func(t *testing.T) {
+		f := newFixture(t)
+		f.makeSpace("work")
+		f.fact("get.json", map[string]any{"state": "live", "pid": 1,
+			"foreground": map[string]any{"pid": 1, "name": "bash"}, "first_message": map[string]any{"sent": false}})
+		if got := f.refused("space", "start", "work"); !strings.Contains(got, "first message was not sent") {
+			t.Fatalf("failed Assistant launch: %s", got)
+		}
+		if !hasCall(f.calls("hc.log"), "kill", "t20") || len(f.sent("t20")) != 0 {
+			t.Fatal("Assistant was not stopped safely")
+		}
+		if err := os.Remove(filepath.Join(f.state, "get.json")); err != nil {
+			t.Fatal(err)
+		}
+		f.ok("space", "start", "work")
+	})
+
 	t.Run("leaves a live Assistant alone", func(t *testing.T) {
 		f := newFixture(t)
 		f.makeSpace("work")

@@ -202,13 +202,12 @@ func agentTabs() (tabs []agentTab, failed bool, err error) {
 			failed = true
 			continue
 		}
-		r, err := taskRole(t)
+		argv, err := taskArgv(t, cfg)
 		if err != nil {
 			fmt.Printf("%s: could not: %v\n", t.id, err)
 			failed = true
 			continue
 		}
-		argv := roleAgent(r.name, r, t.head.words("agent"), cfg)
 		message := fmt.Sprintf("%s Check task %s with shp show %s and re-run what was in flight.", restarted, t.id, t.id)
 		if status != "working" || paused(t.head.text("step")) {
 			message = fmt.Sprintf("%s Task %s waits for the person: stay paused and do nothing.", restarted, t.id)

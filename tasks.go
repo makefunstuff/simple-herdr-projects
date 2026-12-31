@@ -8,6 +8,7 @@ import (
 	"os"
 	"path/filepath"
 	"regexp"
+	"slices"
 	"sort"
 	"strconv"
 	"strings"
@@ -557,13 +558,18 @@ func agentForeground(reply map[string]any, argv []string) bool {
 	}
 	name := filepath.Base(argv[0])
 	if name == "env" {
-		for _, arg := range argv[1:] {
+		for i, arg := range argv[1:] {
 			if strings.Contains(arg, "=") || strings.HasPrefix(arg, "-") {
 				continue
 			}
+			argv = argv[i+1:]
 			name = filepath.Base(arg)
 			break
 		}
+	}
+	if scriptRuntime(name) {
+		actual, ok := asStrings(front["argv"])
+		return ok && len(argv) > 1 && len(actual) > 1 && program == name && slices.Equal(actual[1:], argv[1:])
 	}
 	switch program {
 	case "bash", "sh", "dash", "zsh", "fish", "ksh", "env":
@@ -573,8 +579,16 @@ func agentForeground(reply map[string]any, argv []string) bool {
 		return true
 	}
 	status, _ := reply["status"].(map[string]any)
-	return (program == "node" || program == "bun" || program == "deno") &&
+	return scriptRuntime(program) &&
 		(status["app"] == name || name == "claude" && status["app"] == "claude-code")
+}
+
+func scriptRuntime(name string) bool {
+	switch name {
+	case "node", "nodejs", "bun", "deno", "ruby", "perl", "php", "lua":
+		return true
+	}
+	return strings.HasPrefix(name, "python")
 }
 
 func sayCmd(raw []string) error {
@@ -631,15 +645,15 @@ func sayCmd(raw []string) error {
 	if err != nil {
 		return err
 	}
-	role, err := taskRole(t)
-	if err != nil {
-		return err
-	}
 	cfg, err := config()
 	if err != nil {
 		return err
 	}
-	if !agentForeground(reply, roleAgent(role.name, role, t.head.words("agent"), cfg)) {
+	argv, err := taskArgv(t, cfg)
+	if err != nil {
+		return err
+	}
+	if !agentForeground(reply, argv) {
 		return refuse("%s has no confirmed agent running in %s; run shp resume or restart the task before sending an answer", id, terminal)
 	}
 	stdout, stderr, err := run("hc", "send", "--", terminal, text)

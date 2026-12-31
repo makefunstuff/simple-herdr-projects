@@ -512,6 +512,7 @@ func launchNext(t task, wf workflow, r roleDef, argv []string, previous string) 
 		cur.head.set("stage", step)
 		cur.head.set("role", step)
 		cur.head.set("launch_id", launchID)
+		cur.head.set("launch_argv", argv)
 		cur.head.set("previous_stage", previousStage)
 		cur.head.set("previous_launch", prevLaunchID)
 		cur.head.set("handoff_in", fmt.Sprintf("%s.handoff-%s.md", t.id, previousStage))
@@ -549,11 +550,14 @@ func awaitStagePrompt(terminal string) error {
 		if err != nil {
 			return err
 		}
-		if reply["state"] != "live" || foreground(reply) == "" {
+		if reply["state"] != "live" {
 			break
 		}
 		first, _ := reply["first_message"].(map[string]any)
 		if first["sent"] == true {
+			if foreground(reply) == "" {
+				return refuse("%s: first message went in but the agent is no longer running", terminal)
+			}
 			return nil
 		}
 		if reason, _ := first["reason"].(string); reason != "" {
@@ -603,5 +607,18 @@ func retireCmd(raw []string) error {
 	if t.head.text("launch_id") != launch || t.head.text("previous_stage") != stage || t.head.text("previous_launch") == "" {
 		return refuse("%s: no matching predecessor for this launch", id)
 	}
-	return stopStage(id, stage, t.head.text("previous_launch"))
+	if status := t.head.text("status"); status != "working" {
+		return refuse("%s is %s; wait before starting work", id, status)
+	}
+	if err := activeWorkflow(t); err != nil {
+		return err
+	}
+	if err := stopStage(id, stage, t.head.text("previous_launch")); err != nil {
+		return err
+	}
+	current, err := loadTask(id)
+	if err != nil {
+		return err
+	}
+	return checkHandoffState(t, current)
 }
