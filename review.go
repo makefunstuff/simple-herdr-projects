@@ -192,6 +192,7 @@ func awaitReport(terminal, report string, baseline float64, delivery string) (st
 	stable := 0     // unchanged, parseable reads while settling
 	idleStreak := 0 // repeated settled statuses with no turn advance
 	var lastBad, lastText string
+	var startupSince time.Time
 	for {
 		timeout := "60"
 		if isFile(report) {
@@ -209,15 +210,24 @@ func awaitReport(terminal, report string, baseline float64, delivery string) (st
 			return "", err
 		}
 		// A settled status that has not advanced the turn counts toward a
-		// bounded startup grace, then the review is refused.
+		// bounded startup grace, then the review is refused. Idle gets a full
+		// normal wait interval because hc may return an idle wait immediately.
+		const startupGrace = 65 * time.Second
 		settled := state == "idle" || state == "done" || state == "blocked" || state == "error"
 		if settled && !isFile(report) && turn <= baseline {
 			idleStreak++ // consecutive settled polls without progress, across status changes
-			if idleStreak >= 4 {
+			if state == "idle" {
+				if startupSince.IsZero() {
+					startupSince = time.Now()
+				}
+				if time.Since(startupSince) >= startupGrace {
+					return "", refuse("the reviewer in %s stayed idle without writing %s; no round recorded", terminal, report)
+				}
+			} else if idleStreak >= 3 {
 				return "", refuse("the reviewer in %s stayed %s without writing %s; no round recorded", terminal, state, report)
 			}
 		} else {
-			idleStreak = 0
+			idleStreak, startupSince = 0, time.Time{}
 		}
 		if ended {
 			if isFile(report) {
