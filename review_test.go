@@ -806,6 +806,88 @@ func TestReview(t *testing.T) {
 		wantField(t, f.header(id), "review", 1)
 	})
 
+	t.Run("an unchanged startup done through the first wait does not end the review", func(t *testing.T) {
+		f := newFixture(t)
+		f.makeSpace("work")
+		id, _ := f.working("Search box")
+		f.report(0, 0, 0)
+		f.fact("review_never", true)
+		f.fact("ls.json", map[string]any{"terminals": []any{map[string]any{
+			"address": "t10", "state": "live", "status": map[string]any{"state": "done"}, "turn": 1,
+			"first_message": map[string]any{"sent": true, "turn": 1},
+		}}})
+		first := f.startBackground("review", id)
+		deadline := time.Now().Add(10 * time.Second)
+		for time.Now().Before(deadline) {
+			for _, call := range f.calls("hc.log") {
+				if len(call) > 0 && call[0] == "wait" {
+					goto switched
+				}
+			}
+			time.Sleep(50 * time.Millisecond)
+		}
+		t.Fatal("no wait before the deadline")
+	switched:
+		f.fact("ls.json", map[string]any{"terminals": []any{map[string]any{
+			"address": "t10", "state": "live", "status": map[string]any{"state": "working"}, "turn": 1,
+			"first_message": map[string]any{"sent": true, "turn": 1},
+		}}})
+		_ = os.Remove(filepath.Join(f.state, "review_never"))
+		got := f.waitBackground(first)
+		if got.code != 0 {
+			t.Fatalf("review exited %d: %s", got.code, got.stderr)
+		}
+		wantField(t, f.header(id), "review", 1)
+	})
+
+	t.Run("a block at turn zero after delivery ends the review", func(t *testing.T) {
+		f := newFixture(t)
+		f.makeSpace("work")
+		id, _ := f.working("Search box")
+		f.report(0, 0, 0)
+		f.fact("review_never", true)
+		f.fact("ls.json", map[string]any{"terminals": []any{map[string]any{
+			"address": "t10", "state": "live", "status": map[string]any{"state": "idle"}, "turn": 0,
+			"first_message": map[string]any{"sent": true},
+		}}})
+		first := f.startBackground("review", id)
+		deadline := time.Now().Add(10 * time.Second)
+		for time.Now().Before(deadline) {
+			for _, call := range f.calls("hc.log") {
+				if len(call) > 0 && call[0] == "wait" {
+					goto blocked
+				}
+			}
+			time.Sleep(50 * time.Millisecond)
+		}
+		t.Fatal("no wait before the deadline")
+	blocked:
+		f.fact("ls.json", map[string]any{"terminals": []any{map[string]any{
+			"address": "t10", "state": "live", "status": map[string]any{"state": "blocked"}, "turn": 0,
+			"first_message": map[string]any{"sent": true},
+		}}})
+		got := f.waitBackground(first)
+		if got.code == 0 {
+			t.Fatalf("review succeeded unexpectedly: %s", got.stdout)
+		}
+		wantIn(t, got.stderr, "ended without writing")
+	})
+
+	t.Run("an unavailable follow-up get does not record a draft", func(t *testing.T) {
+		f := newFixture(t)
+		f.makeSpace("work")
+		id, _ := f.working("Search box")
+		f.report(0, 0, 0)
+		f.fact("review_late", true)
+		f.fact("get_fails_after_wait", true)
+		f.fact("get_unavailable", true)
+		f.fact("get.json", map[string]any{"state": "live", "status": map[string]any{"state": "working"}, "first_message": map[string]any{"sent": true}})
+		wantIn(t, f.refused("review", id), "unavailable")
+		if _, ok := f.header(id)["review"]; ok {
+			t.Error("a round was recorded")
+		}
+	})
+
 	t.Run("a retry uses its own report file, not a refused attempt's", func(t *testing.T) {
 		f := newFixture(t)
 		f.makeSpace("work")

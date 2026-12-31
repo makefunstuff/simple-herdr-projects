@@ -90,6 +90,11 @@ func fakeHC(state string, args []string) int {
 	switch args[0] {
 	case "get":
 		if exists(filepath.Join(state, "get_fails_after_wait")) && exists(filepath.Join(state, "wait_done")) {
+			if exists(filepath.Join(state, "get_unavailable")) {
+				fmt.Fprintln(os.Stderr, `{"error": {"kind": "unavailable", "message": "core is down"}}`)
+			} else {
+				fmt.Fprintln(os.Stderr, `{"error": {"kind": "not_found", "message": "no such terminal"}}`)
+			}
 			return 1
 		}
 		reply := fact(state, "get.json")

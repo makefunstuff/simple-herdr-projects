@@ -144,33 +144,33 @@ func firstMessageTurn(reply map[string]any) (float64, bool) {
 }
 
 // deliver checks a launch task went in, and retries after reading; it never resends blind.
-func deliver(terminal, text, id string) (float64, bool, error) {
+func deliver(terminal, text, id string) (float64, bool, string, error) {
 	var first map[string]any
 	for range 3 {
 		reply, err := hcJSON("get", terminal)
 		if err != nil {
-			return 0, false, err
+			return 0, false, "", err
 		}
 		first, _ = reply["first_message"].(map[string]any)
 		if sent, _ := first["sent"].(bool); first == nil || sent {
 			if ft, ok := firstMessageTurn(reply); ok {
-				return ft, true, nil
+				return ft, true, deliveryState(reply), nil
 			}
 			turn, _ := reply["turn"].(float64)
-			return turn, false, nil
+			return turn, false, deliveryState(reply), nil
 		}
 		if bareShell(reply) {
 			break // dead agent: never type into its bare shell
 		}
 		if _, err := hc("read", terminal); err != nil {
-			return 0, false, err
+			return 0, false, "", err
 		}
 		if _, err := hcJSON("wait", terminal, "--timeout", "1"); err != nil {
-			return 0, false, err
+			return 0, false, "", err
 		}
 		reply, err = hcJSON("get", terminal)
 		if err != nil {
-			return 0, false, err
+			return 0, false, "", err
 		}
 		turn, _ := reply["turn"].(float64)
 		if ft, ok := firstMessageTurn(reply); ok {
@@ -183,20 +183,20 @@ func deliver(terminal, text, id string) (float64, bool, error) {
 			var sent map[string]any
 			if json.Unmarshal([]byte(out), &sent) == nil {
 				if ft, ok := firstMessageTurn(sent); ok {
-					return ft, true, nil
+					return ft, true, deliveryState(reply), nil
 				}
 				if st, ok := sent["turn"].(float64); ok {
-					return st, true, nil
+					return st, true, "", nil
 				}
 			}
-			return turn, false, nil // pre-send turn: the send may already have completed it
+			return turn, false, deliveryState(reply), nil // pre-send turn: the send may already have completed it
 		}
 	}
 	why := ""
 	if reason, _ := first["reason"].(string); reason != "" {
 		why = " (" + reason + ")"
 	}
-	return 0, false, refuse("%s: the agent's first message was not sent%s", id, why)
+	return 0, false, "", refuse("%s: the agent's first message was not sent%s", id, why)
 }
 
 // start makes the worktree and launches the worker; a queued start also takes a slot.
@@ -364,7 +364,7 @@ func launch(spaceHead header, t task) (string, error) {
 		kill([]string{terminal})
 		return workspace, err
 	}
-	if _, _, err := deliver(terminal, prompt, t.id); err != nil {
+	if _, _, _, err := deliver(terminal, prompt, t.id); err != nil {
 		kill([]string{terminal})
 		return workspace, err
 	}
@@ -481,4 +481,15 @@ func tickCmd(raw []string) error {
 		return exitCode(1)
 	}
 	return nil
+}
+
+// deliveryState is the status state a terminal reported when its first
+// message was delivered, if any.
+func deliveryState(reply map[string]any) string {
+	if status, _ := reply["status"].(map[string]any); status != nil {
+		if state, _ := status["state"].(string); state != "" {
+			return state
+		}
+	}
+	return ""
 }
