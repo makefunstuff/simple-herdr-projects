@@ -31,7 +31,7 @@ func reviewPrompt(t task, spaceHead header, head, report, reviewer string) strin
 			"The task file is %s. Review commit %s in %s: git diff %s...HEAD. Checks: %s.\n"+
 			"Write your report to %s: first a header of counts,\n"+
 			"---\nblocker: <n>\nmajor: <n>\nminor: <n>\n---\n"+
-			"then each finding with its level, file, line and what to do. Then stop.",
+			"then each finding with its level, file, line and what to do. The counts must match the listed findings. Then stop.",
 		t.id, t.head.text("title"), fillRole(reviewer, t), tilde(t.path), head, expand(t.head.text("worktree")),
 		spaceHead.text("base"), checks, report)
 }
@@ -50,12 +50,12 @@ func reviewCmd(raw []string) error {
 		return err
 	}
 	defer unlock()
-	return runReview(id, a.bools["again"], "")
+	return runReview(id, a.bools["again"], "", roleDef{})
 }
 
 // runReview is called with the task operation lock held. A final handoff
 // supplies its claim so the round and workflow completion record together.
-func runReview(id string, again bool, claim string) error {
+func runReview(id string, again bool, claim string, reviewer roleDef) error {
 	t, err := loadTask(id)
 	if err != nil {
 		return err
@@ -71,6 +71,12 @@ func runReview(id string, again bool, claim string) error {
 	cfg, err := config()
 	if err != nil {
 		return err
+	}
+	if reviewer.name == "" {
+		reviewer, err = reviewRole(t)
+		if err != nil {
+			return err
+		}
 	}
 	done, _ := t.head.number("review")
 	limit, _ := cfg.number("rounds")
@@ -105,11 +111,10 @@ func runReview(id string, again bool, claim string) error {
 	if err != nil {
 		return err
 	}
-	reviewer, err := loadRole("reviewer", false)
-	if err != nil {
-		return err
-	}
 	prompt := reviewPrompt(t, spaceHead, head, report, reviewer.body)
+	if claim != "" {
+		prompt += "\nRead the implementer's handoff alongside the task: " + tilde(filepath.Join(filepath.Dir(t.path), t.id+".handoff-"+t.head.text("stage")+".md"))
+	}
 	reviewerArgv := roleAgent("reviewer", reviewer, nil, cfg)
 	payload := map[string]any{"name": "Review", "folder": worktree, "argv": reviewerArgv, "task": prompt}
 	if workspace := t.head.text("workspace"); workspace != "" {
@@ -146,6 +151,19 @@ func runReview(id string, again bool, claim string) error {
 	}
 	_ = os.Remove(report)
 	return nil
+}
+
+// reviewRole treats a reviewer named in a workflow as an explicit selection.
+func reviewRole(t task) (roleDef, error) {
+	explicit := false
+	if t.head.text("workflow") != "" {
+		wf, err := workflowForTask(t)
+		if err != nil {
+			return roleDef{}, err
+		}
+		explicit = wf.steps[len(wf.steps)-1] == "reviewer"
+	}
+	return loadRole("reviewer", explicit)
 }
 
 // awaitReport waits for the reviewer's report however long it takes; it gives
@@ -257,7 +275,13 @@ func reviewable(t task) error {
 // recordRound copies a report beside its task and records the round's counts
 // and the commit it reviewed.
 func recordRound(t task, round int, head, report, claim string) error {
-	counts, text, err := reportCounts(report)
+	recovery := "fix the report header, then run shp reviewed --report " + tilde(report) + " " + t.id
+	if claim != "" {
+		recovery = "retry the final handoff to get an independent report"
+	} else if t.head.text("role") != "" || t.head.text("workflow") != "" {
+		recovery = "run shp review " + t.id + " to get an independent report"
+	}
+	counts, text, err := reportCounts(report, recovery)
 	if err != nil {
 		return err
 	}
@@ -296,13 +320,12 @@ func recordRound(t task, round int, head, report, claim string) error {
 }
 
 // reportCounts reads a report's blocker, major and minor counts and its text.
-func reportCounts(report string) ([]int, string, error) {
+func reportCounts(report, recovery string) ([]int, string, error) {
 	text, err := readText(report)
 	if err != nil {
 		return nil, "", err
 	}
-	noCounts := refuse("%s has no header of blocker, major and minor counts; no round recorded "+
-		"(add one, then shp reviewed --report it)", tilde(report))
+	noCounts := refuse("%s has no header of blocker, major and minor counts; no round recorded (%s)", tilde(report), recovery)
 	head, _, err := parseText(report, text)
 	if err != nil {
 		return nil, "", noCounts

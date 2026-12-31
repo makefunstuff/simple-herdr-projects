@@ -216,6 +216,9 @@ func addCmd(raw []string) error {
 	}
 	parent := a.optional("parent")
 	after := a.values["after"]
+	if len(a.values["role"]) > 1 || len(a.values["workflow"]) > 1 {
+		return refuse("choose each of --role and --workflow at most once")
+	}
 	chosenRole, hasRole := a.value("role")
 	wfName, hasWorkflow := a.value("workflow")
 	if hasRole && hasWorkflow {

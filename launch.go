@@ -60,7 +60,11 @@ func currentTerminal(id string) (string, error) {
 	if separate {
 		stage := t.head.text("stage")
 		if stage == "" {
-			return "", nil
+			wf, err := workflowForTask(t)
+			if err != nil {
+				return "", err
+			}
+			stage = wf.steps[0]
 		}
 		labels := []string{"herdr.task=" + id, "herdr.stage=" + stage}
 		if launch := t.head.text("launch_id"); launch != "" {
@@ -254,8 +258,16 @@ func start(id string, queued bool) (task, error) {
 	}
 	if separate, err := taskSeparate(t); err != nil {
 		return task{}, err
-	} else if separate && t.head.text("stage") != "" {
-		matches, err := liveTerminals("herdr.task="+id, "herdr.stage="+t.head.text("stage"))
+	} else if separate {
+		stage := t.head.text("stage")
+		if stage == "" {
+			wf, err := workflowForTask(t)
+			if err != nil {
+				return task{}, err
+			}
+			stage = wf.steps[0]
+		}
+		matches, err := liveTerminals("herdr.task="+id, "herdr.stage="+stage)
 		if err != nil {
 			return task{}, err
 		}
@@ -296,21 +308,8 @@ func start(id string, queued bool) (task, error) {
 		return task{}, err
 	}
 
-	unlock, err := lock()
-	if err != nil {
-		return task{}, err
-	}
-	defer unlock()
 	t, err = loadTask(id)
 	if err != nil {
-		return task{}, err
-	}
-	var recorded any // null when herdr-app named no space
-	if workspace != "" {
-		recorded = workspace
-	}
-	t.head.set("workspace", recorded)
-	if err := writeText(t.path, render(t.head, t.body)); err != nil {
 		return task{}, err
 	}
 	// A restarted task's old space goes only once the new one is recorded:
@@ -422,6 +421,10 @@ func launch(spaceHead header, t task) (string, error) {
 	if err != nil {
 		return "", err
 	}
+	if paused(t.head.text("step")) || len(t.head.list("asks")) > 0 {
+		opening, rest, _ := strings.Cut(prompt, "\n")
+		prompt = opening + "\nThis task is paused or waiting for an answer. Do not work or hand off until the person tells you to continue.\n" + rest
+	}
 	if err := makeWorktree(spaceHead, t); err != nil {
 		return "", err
 	}
@@ -480,7 +483,11 @@ func launch(spaceHead header, t task) (string, error) {
 	if _, err := hc(append([]string{"label", terminal, "herdr.task=" + t.id}, labels...)...); err != nil {
 		return workspace, err
 	}
-	if err := deliver(terminal, prompt, t.id); err != nil {
+	if separate {
+		if err := awaitStagePrompt(terminal); err != nil {
+			return workspace, err
+		}
+	} else if err := deliver(terminal, prompt, t.id); err != nil {
 		return workspace, err
 	}
 	reply, err = hcJSON("get", terminal)
@@ -490,10 +497,19 @@ func launch(spaceHead header, t task) (string, error) {
 	if reply["state"] != "live" {
 		return workspace, refuse("%s: the worker exited right after launch", t.id)
 	}
+	if len(t.head.list("asks")) > 0 {
+		if _, err := update(t.id, func(cur *task) error {
+			if cur.head.text("status") == "working" && len(cur.head.list("asks")) > 0 {
+				cur.head.set("status", "needs")
+			}
+			return nil
+		}); err != nil {
+			return workspace, err
+		}
+	}
 	if workspace != "" {
 		openTaskTabs(t, workspace)
 	}
-
 	return workspace, nil
 }
 
@@ -553,8 +569,32 @@ func launchPrompt(t task, role roleDef, launchID string) (string, []string, erro
 // unless the worker got far enough to ask something. Closing is best effort:
 // the space may already be gone.
 func release(before task, previous, workspace string) error {
+	separate, err := taskSeparate(before)
+	if err != nil {
+		return err
+	}
 	if workspace != "" {
-		_, _ = herdrApp("space.close", map[string]any{"id": workspace, "confirmed": true})
+		_, err := herdrApp("space.close", map[string]any{"id": workspace, "confirmed": true})
+		if separate && err != nil {
+			return err
+		}
+	}
+	if separate {
+		wf, err := workflowForTask(before)
+		if err != nil {
+			return err
+		}
+		stage := before.head.text("stage")
+		if stage == "" {
+			stage = wf.steps[0]
+		}
+		live, err := liveTerminals("herdr.task="+before.id, "herdr.stage="+stage)
+		if err != nil {
+			return err
+		}
+		if len(live) > 0 {
+			return refuse("%s: failed launch still has terminal(s) %s; close them before retrying", before.id, strings.Join(live, ", "))
+		}
 	}
 	unlock, err := lock()
 	if err != nil {
@@ -565,7 +605,7 @@ func release(before task, previous, workspace string) error {
 	if err != nil {
 		return err
 	}
-	if t.head.text("status") != "working" || len(t.head.list("asks")) > 0 {
+	if t.head.text("status") != "working" {
 		return nil
 	}
 	for _, key := range []string{"workspace", "role", "stage", "launch_id", "handoff_claim"} {

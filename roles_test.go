@@ -201,7 +201,13 @@ func TestSingleAndSeparateWorkflows(t *testing.T) {
 	os.WriteFile(filepath.Join(worktree, "change.txt"), []byte("built\n"), 0o644)
 	f.gitAt(worktree, "add", ".")
 	f.gitAt(worktree, "-c", "user.name=Test", "-c", "user.email=test@example.com", "commit", "-qm", "built")
-	os.WriteFile(filepath.Join(f.state, "review.md"), []byte("---\nblocker: 0\nmajor: 0\nminor: 0\n---\nClean.\n"), 0o644)
+	factReport := func(text string) {
+		t.Helper()
+		if err := os.WriteFile(filepath.Join(f.state, "review.md"), []byte(text), 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+	factReport("---\nblocker: 0\nmajor: 1\nminor: 0\n---\nMajor: add a verification note.\n")
 	build := filepath.Join(f.state, "build.md")
 	os.WriteFile(build, []byte("built it\n"), 0o644)
 	f.writeConfig("---\nrounds: 0\n---\n")
@@ -216,7 +222,63 @@ func TestSingleAndSeparateWorkflows(t *testing.T) {
 	if got := f.refused("handoff", id2, "--stage", "builder", "--launch", builderLaunch, "--file", build); !strings.Contains(got, "already completed") {
 		t.Errorf("repeated final handoff: %s", got)
 	}
+	if got := f.refused("ready", id2); !strings.Contains(got, "findings to fix") {
+		t.Errorf("blocking review allowed ready: %s", got)
+	}
+	// Lose the builder terminal and relaunch the saved stage, not planning.
+	f.fact("ls.json", map[string]any{"terminals": []any{}})
+	f.setStatus(id2, "todo")
+	f.ok("start", id2)
+	if got := f.header(id2); got["stage"] != "builder" || got["launch_id"] == builderLaunch {
+		t.Fatalf("wrong restart state: %v", got)
+	}
+	launchCalls := f.calls("app.log")
+	var restarted string
+	for _, call := range launchCalls {
+		if isLaunch(call) {
+			restarted = call[2]
+		}
+	}
+	for _, want := range []string{"the plan", "The final handoff is already recorded", id2 + ".review-1.md"} {
+		if !strings.Contains(restarted, want) {
+			t.Errorf("restart missing %q: %s", want, restarted)
+		}
+	}
+	f.gitAt(worktree, "-c", "user.name=Test", "-c", "user.email=[EMAIL]", "commit", "--allow-empty", "-qm", "addressed review")
+	factReport("---\nblocker: 0\nmajor: 0\nminor: 0\n---\nClean.\n")
+	f.ok("review", id2, "--again")
 	f.ok("ready", id2, "--summary", "Built and reviewed")
+}
+
+func TestSeparateStartDoesNotTypeIntoShell(t *testing.T) {
+	f := newFixture(t)
+	f.makeSpace("work")
+	path := filepath.Join(f.store, "workflows", "one.md")
+	if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(path, []byte("---\nsteps: [\"worker\"]\n---\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	id := f.addTask("Native launch", "--workflow", "one")
+	f.fact("ls.json", map[string]any{"terminals": []any{
+		shell("t9", map[string]any{"herdr.task": id, "herdr.stage": "worker"}),
+	}})
+	if got := f.refused("start", id); !strings.Contains(got, "already has a live worker") {
+		t.Fatalf("unrecorded live stage was not detected: %s", got)
+	}
+	f.fact("ls.json", map[string]any{"terminals": []any{}})
+	f.fact("get.json", map[string]any{"state": "live", "first_message": map[string]any{"sent": false, "reason": "agent exited"}})
+	if got := f.refused("start", id); !strings.Contains(got, "first message was not delivered") {
+		t.Fatalf("failed launch: %s", got)
+	}
+	if got := f.header(id); got["status"] != "todo" || got["stage"] != nil || len(f.sent("t9")) != 0 {
+		t.Fatalf("unsafe launch recovery: %v, sends %v", got, f.sent("t9"))
+	}
+	if err := os.Remove(filepath.Join(f.state, "get.json")); err != nil {
+		t.Fatal(err)
+	}
+	f.ok("start", id)
 }
 
 func TestTaskOperationExcludesReviewAndReady(t *testing.T) {

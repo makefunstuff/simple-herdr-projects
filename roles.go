@@ -337,11 +337,6 @@ func handoffCmd(raw []string) error {
 		return err
 	}
 	defer operation()
-	unlock, err := lock()
-	if err != nil {
-		return err
-	}
-	defer unlock()
 	t, err := loadTask(a.words[0])
 	if err != nil {
 		return err
@@ -349,8 +344,8 @@ func handoffCmd(raw []string) error {
 	if t.head.text("status") != "working" {
 		return refuse("%s is %s; only a working task takes a handoff", t.id, t.head.text("status"))
 	}
-	if paused(t.head.text("step")) {
-		return refuse("%s is paused; unpause it before handing off", t.id)
+	if paused(t.head.text("step")) || len(t.head.list("asks")) > 0 {
+		return refuse("%s is paused or waiting for an answer; resolve that before handing off", t.id)
 	}
 	if wantStage == "reviewer" {
 		return refuse("%s: reviewer is not a handoff step; the implementer hands off, then shp reviews", t.id)
@@ -418,20 +413,38 @@ func handoffCmd(raw []string) error {
 			return refuse("%s: successor already exists in %s; close it before retrying the handoff", t.id, strings.Join(live, ", "))
 		}
 	}
-	kept := filepath.Join(filepath.Dir(t.path), fmt.Sprintf("%s.handoff-%s.md", t.id, wantStage))
-	if err := writeText(kept, string(data)); err != nil {
-		return err
+	if next.name == "" {
+		next, err = reviewRole(t)
+		if err != nil {
+			return err
+		}
+		cfg, err := config()
+		if err != nil {
+			return err
+		}
+		if err := checkArgv(next.name, roleAgent(next.name, next, nil, cfg)); err != nil {
+			return err
+		}
 	}
 	token, err := newAskID()
 	if err != nil {
 		return err
 	}
-	t.head.set("handoff", filepath.Base(kept))
-	t.head.set("handoff_claim", wantStage+"@"+token)
-	if err := writeText(t.path, render(t.head, t.body)); err != nil {
+	if _, err := update(t.id, func(cur *task) error {
+		if cur.head.text("status") != "working" || paused(cur.head.text("step")) || len(cur.head.list("asks")) > 0 ||
+			cur.head.text("stage") != wantStage || cur.head.text("launch_id") != launchID {
+			return refuse("%s changed while preparing the handoff; check its status and try again", t.id)
+		}
+		kept := filepath.Join(filepath.Dir(cur.path), fmt.Sprintf("%s.handoff-%s.md", cur.id, wantStage))
+		if err := writeText(kept, string(data)); err != nil {
+			return err
+		}
+		cur.head.set("handoff", filepath.Base(kept))
+		cur.head.set("handoff_claim", wantStage+"@"+token)
+		return nil
+	}); err != nil {
 		return err
 	}
-	unlock()
 	if err := advance(t.id, wf, index, token, a.bools["again"], next, argv); err != nil {
 		// Only the owning attempt clears its claim.
 		_, _ = update(t.id, func(cur *task) error {
@@ -458,7 +471,7 @@ func advance(id string, wf workflow, index int, token string, again bool, next r
 		return refuse("%s: the handoff claim for %q is no longer held; the advance was refused", id, wf.steps[index])
 	}
 	if index+1 >= len(wf.steps) || wf.steps[index+1] == "reviewer" {
-		return runReview(id, again, claim)
+		return runReview(id, again, claim, next)
 	}
 	return launchNext(id, wf, index+1, token, next, argv)
 }
@@ -571,6 +584,9 @@ func awaitStagePrompt(terminal string) error {
 		first, _ := reply["first_message"].(map[string]any)
 		if first["sent"] == true {
 			return nil
+		}
+		if reason, _ := first["reason"].(string); reason != "" {
+			return refuse("%s: first message was not delivered: %s", terminal, reason)
 		}
 		time.Sleep(time.Second)
 	}
