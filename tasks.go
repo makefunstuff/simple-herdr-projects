@@ -361,16 +361,8 @@ func agentFlag(a *args) ([]any, error) {
 	if !ok || !isStrings(words) {
 		return nil, refuse(`--agent is JSON like ["claude"]`)
 	}
-	clean := make([]string, len(words))
-	for i, w := range words {
-		word, ok := w.(string)
-		if !ok || strings.TrimSpace(word) == "" || strings.ContainsAny(word, "\x00\r\n") {
-			return nil, refuse(`--agent is JSON like ["claude"]`)
-		}
-		clean[i] = word
-	}
-	if len(clean) > 0 {
-		if err := checkArgv("agent", clean); err != nil {
+	if argv, _ := asStrings(words); len(argv) > 0 {
+		if err := checkArgv("agent", argv); err != nil {
 			return nil, err
 		}
 	}
@@ -967,6 +959,12 @@ func typeSafe(argv []string, folder string) error {
 	}
 	if !scriptRuntime(exe) {
 		return nil
+	}
+	// env -C moves the interpreter elsewhere: its script cannot be checked.
+	for _, word := range argv[:len(argv)-len(eff)] {
+		if word == "-C" || word == "--chdir" || strings.HasPrefix(word, "--chdir=") || strings.HasPrefix(word, "-C") && len(word) > 2 {
+			return refuse("shp does not type into %s run in another folder by env", exe)
+		}
 	}
 	rest := eff[1:]
 	switch {

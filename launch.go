@@ -541,7 +541,10 @@ func prepareLaunch(t task, spaceHead header) (workerLaunch, error) {
 				if saved := t.head.text("handoff_in"); saved != "" && saved != want {
 					return p, refuse("%s: saved input %q is not for stage %s", t.id, saved, wf.steps[index-1])
 				}
-				if _, err := readText(filepath.Join(filepath.Dir(t.path), want)); err != nil {
+				if regular, err := regularFile(filepath.Join(filepath.Dir(t.path), want)); err != nil || !regular {
+					if err == nil {
+						err = refuse("%s: its saved input %s is missing", t.id, want)
+					}
 					return p, err
 				}
 				previous = tilde(filepath.Join(filepath.Dir(t.path), want))

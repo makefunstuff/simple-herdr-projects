@@ -3397,29 +3397,29 @@ func TestReportDuringAFailingPollRecordsNoRound(t *testing.T) {
 	}
 }
 
-func TestDoneKeepsArgvOfALaterLaunch(t *testing.T) {
+func TestDoneAndAReopenDoNotRace(t *testing.T) {
 	f := newFixture(t)
 	f.makeSpace("work")
 	id := f.addTask("Done then reopened")
 	f.ok("start", id)
-	old := filepath.Join(f.store, "."+id+".launch-"+fmt.Sprint(f.header(id)["launch_id"])+".argv.json")
+	f.fact("ls.json", map[string]any{"terminals": []any{}})
 	f.fact("ls_slow", true)
 	finishing := f.startBackground("done", id)
-	time.Sleep(500 * time.Millisecond)
-	// Meanwhile the task is reopened and started: its launch writes argv.
-	later := filepath.Join(f.store, "."+id+".launch-abc123.argv.json")
-	if err := os.WriteFile(later, []byte(`["pi"]`), 0o600); err != nil {
-		t.Fatal(err)
-	}
+	time.Sleep(700 * time.Millisecond)
+	// Meanwhile neither a reopen nor a start can begin until its cleanup ends.
+	wantIn(t, f.refused("reopen", id), "in progress")
 	if got := f.waitBackground(finishing); got.code != 0 {
 		t.Fatalf("done: %+v", got)
 	}
-	if exists(old) {
-		t.Error("done kept the finished launch's argv")
+	f.unset("ls_slow")
+	f.ok("reopen", id) // starts it again
+	current := filepath.Join(f.store, "."+id+".launch-"+fmt.Sprint(f.header(id)["launch_id"])+".argv.json")
+	if !exists(current) {
+		t.Error("the reopened launch lost its argv")
 	}
-	if !exists(later) {
-		t.Error("done removed the argv of a launch made after it")
-	}
+	f.worker(id)
+	f.ok("ask", id, "Which?")
+	f.ok("say", id, "This")
 }
 
 func TestStandaloneRoleChangeTakesItsOwnStage(t *testing.T) {
@@ -3452,4 +3452,88 @@ func TestManualRecoveryNamedOnlyForOrdinaryTasks(t *testing.T) {
 	if strings.Contains(soloPrompts[0], "shp reviewed") {
 		t.Error("a role's prompt offers manual verdicts")
 	}
+}
+
+func TestHandoffDuringDoneLeavesNothing(t *testing.T) {
+	f, id, handoff := startPlanned(t)
+	f.fact("ls.json", map[string]any{"terminals": []any{}})
+	f.fact("ls_slow", true)
+	finishing := f.startBackground("done", id)
+	time.Sleep(700 * time.Millisecond)
+	f.refused(handoff...)
+	if got := f.waitBackground(finishing); got.code != 0 {
+		t.Fatalf("done: %+v", got)
+	}
+	if got := f.header(id); got["status"] != "done" {
+		t.Fatalf("status %v", got["status"])
+	}
+	if paths, _ := filepath.Glob(filepath.Join(f.store, "."+id+".launch-*.argv.json")); len(paths) != 0 {
+		t.Errorf("argv left behind: %v", paths)
+	}
+}
+
+func TestEnvChdirInterpreterIsNotTypedInto(t *testing.T) {
+	argv := []any{"env", "-C", "/dev", "python3", "tty"}
+	front := map[string]any{"pid": 2, "name": "python3", "argv": []any{"python3", "tty"}}
+	f := newFixture(t)
+	f.makeSpace("work")
+	f.writeConfig("---\nworker: [\"env\", \"-C\", \"/dev\", \"python3\", \"tty\"]\n---\n")
+	id := f.addTask("Chdir")
+	f.fact("get.json", map[string]any{"state": "live", "pid": 1, "first_message": map[string]any{"sent": false}, "foreground": front})
+	wantIn(t, f.refused("start", id), "another folder")
+	if len(f.sent("t9")) != 0 {
+		t.Errorf("the first message was typed: %v", f.sent("t9"))
+	}
+	f.fact("get.json", map[string]any{"state": "live", "pid": 1, "first_message": map[string]any{"sent": true}, "foreground": front})
+	f.ok("start", id)
+	f.worker(id)
+	f.ok("ask", id, "Which?")
+	f.setLaunchArgv(id, argv)
+	f.fact("get.json", map[string]any{"state": "live", "pid": 1, "foreground": front})
+	wantIn(t, f.refused("say", id, "print(1)"), "another folder")
+	if len(f.sent("t9")) != 0 || f.header(id)["status"] != "needs" {
+		t.Error("an answer was typed")
+	}
+}
+
+func TestAgentFlagKeepsBlankArguments(t *testing.T) {
+	f := newFixture(t)
+	f.makeSpace("work")
+	id := f.addTask("Blank arg", "--agent", `["pi","--prefix",""]`)
+	f.ok("start", id)
+	names, _ := f.agentLaunches(id)
+	if len(names) == 0 {
+		t.Fatal("no launch")
+	}
+	var payload struct{ Argv []string }
+	for _, call := range f.calls("app.log") {
+		if isLaunch(call) {
+			_ = json.Unmarshal([]byte(call[2]), &payload)
+		}
+	}
+	if !slices.Equal(payload.Argv, []string{"pi", "--prefix", ""}) {
+		t.Errorf("launch argv %q", payload.Argv)
+	}
+	f.refused("add", "Blank program", "--space", "work", "--agent", `["  ","x"]`)
+}
+
+func TestFIFOHandoffFilesAreRefused(t *testing.T) {
+	f, id, handoff := startPlanned(t)
+	fifo := filepath.Join(f.state, "pipe.md")
+	if err := syscall.Mkfifo(fifo, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	args := append(slices.Clone(handoff[:len(handoff)-1]), fifo)
+	wantIn(t, f.refused(args...), "is not a regular file")
+	f.ok(handoff...)
+	saved := filepath.Join(f.store, "spaces", "work", id+".handoff-planner.md")
+	if err := os.Remove(saved); err != nil {
+		t.Fatal(err)
+	}
+	if err := syscall.Mkfifo(saved, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	f.fact("ls.json", map[string]any{"terminals": []any{}})
+	f.setHeader(id, map[string]any{"status": "todo"})
+	wantIn(t, f.refused("start", id), "is not a regular file")
 }

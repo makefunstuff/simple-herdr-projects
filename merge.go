@@ -369,7 +369,6 @@ func doneCmd(raw []string) error {
 		return usage("done takes one task id")
 	}
 	id := a.words[0]
-	stale := launchArgvFiles(id)
 	t, err := update(id, func(cur *task) error {
 		switch status := cur.head.text("status"); status {
 		case "done":
@@ -383,8 +382,23 @@ func doneCmd(raw []string) error {
 	if err != nil {
 		return err
 	}
+	// A launch or handoff under way sees done and stands down. Wait for it,
+	// then clean up with no new one starting, unless the task was reopened.
+	routing, err := lockTaskFile(id, "routing", true)
+	if err != nil {
+		return err
+	}
+	defer routing()
+	current, err := loadTask(id)
+	if err != nil {
+		return err
+	}
+	if current.head.text("status") != "done" {
+		fmt.Printf("%s: done, then reopened; its agents stay\n", id)
+		return nil
+	}
 	killTerminals(id)
-	removeFiles(stale)
+	pruneLaunchArgv(id, "")
 	// Printed first: closing the space may end the shell this runs in.
 	fmt.Printf("%s: done; its branch and worktree are kept\n", id)
 	closeSpace(id, t.head.text("workspace"))

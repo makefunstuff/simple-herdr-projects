@@ -60,9 +60,10 @@ type roleDef struct {
 
 // loadRole resolves a role by name. explicit means the person named it, so a
 // missing custom role is an error rather than a silent fallback.
-// guideFile reports whether a role guide or workflow file exists. Only a
-// regular file will do: reading a FIFO would block under the store lock.
-func guideFile(path string) (bool, error) {
+// regularFile reports whether a guide, workflow or handoff file exists.
+// Only a regular file will do: reading a FIFO would block, maybe under the
+// store lock.
+func regularFile(path string) (bool, error) {
 	info, err := os.Stat(path)
 	if errors.Is(err, fs.ErrNotExist) {
 		return false, nil
@@ -81,7 +82,7 @@ func loadRole(name string, explicit bool) (roleDef, error) {
 		return roleDef{}, err
 	}
 	path := rolePath(name)
-	exists, err := guideFile(path)
+	exists, err := regularFile(path)
 	if err != nil {
 		return roleDef{}, err
 	}
@@ -117,7 +118,7 @@ func loadRole(name string, explicit bool) (roleDef, error) {
 	}
 	// hc metadata describes its own launcher, not shp's argv.
 	hcPath := filepath.Join(homeDir(), ".config", "herdr-core", "templates", name+".md")
-	exists, err = guideFile(hcPath)
+	exists, err = regularFile(hcPath)
 	if err != nil {
 		return roleDef{}, err
 	}
@@ -282,7 +283,7 @@ func loadWorkflow(name string) (workflow, error) {
 		return workflow{}, err
 	}
 	path := workflowPath(name)
-	exists, err := guideFile(path)
+	exists, err := regularFile(path)
 	if err != nil {
 		return workflow{}, err
 	}
@@ -516,6 +517,12 @@ func handoffCmd(raw []string) error {
 	}
 	if !taskID.MatchString(a.words[0]) {
 		return refuse("%s is not a task id", a.words[0])
+	}
+	if regular, err := regularFile(expand(file)); err != nil || !regular {
+		if err == nil {
+			err = refuse("%s does not exist", tilde(expand(file)))
+		}
+		return err
 	}
 	data, err := os.ReadFile(expand(file))
 	if err != nil {
