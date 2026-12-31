@@ -73,7 +73,7 @@ eq(board.subtitle({ status: "needs" }), "", "no asks key, nothing");
 func TestBoardNoticesOnce(t *testing.T) {
 	boardJS(t, `
 const need = board.notice({ id: "A-1", status: "needs", title: "Fix login", asks: [{ text: "Which port?" }], step: "Waiting" });
-eq(need.key, "/A-1:needs", "the key");
+eq(need.key, "/A-1:needs:Which port?", "the key names the open ask");
 eq(need.title, "A-1 needs you", "the title");
 eq(need.body, "Which port?", "the question");
 eq(need.level, "warning", "needs you is a warning");
@@ -83,6 +83,19 @@ eq(ready.title, "B-2 on mac is ready", "a remote title names its machine");
 eq(ready.body, "Done", "a ready task says its step");
 eq(ready.level, "success", "ready is a success");
 eq(board.notice({ id: "A-3", status: "working" }), null, "working does not toast");
+
+// A second open ask on a task still in needs is a new toast, and says the newest ask.
+const asked = board.fresh({}, null, [{ id: "A-1", status: "needs", title: "Fix", asks: [{ id: "q1", text: "Which port?" }] }]);
+eq(asked.notices.length, 1, "the first ask toasts");
+const same = board.fresh(asked.seen, null, [{ id: "A-1", status: "needs", title: "Fix", asks: [{ id: "q1", text: "Which port?" }] }]);
+eq(same.notices.length, 0, "the same ask does not toast again");
+const second = board.fresh(same.seen, null, [{ id: "A-1", status: "needs", title: "Fix", asks: [{ id: "q1", text: "Which port?" }, { id: "q2", text: "Which host?" }] }]);
+eq(second.notices.length, 1, "a second ask toasts");
+eq(second.notices[0].body, "Which host?", "and says the newest ask");
+const answered = board.fresh(second.seen, null, [{ id: "A-1", status: "needs", title: "Fix", asks: [{ id: "q2", text: "Which host?" }] }]);
+eq(answered.notices.length, 0, "answering one ask does not re-toast the other");
+const noAsks = board.fresh({}, null, [{ id: "A-1", status: "needs", title: "Fix", asks: [] }]);
+eq(noAsks.notices[0].key, "/A-1:needs", "no open asks keeps the plain key");
 
 const first = board.fresh({}, null, [{ id: "A-1", status: "ready", title: "Fix" }]);
 eq(first.notices.length, 1, "first sighting toasts");
