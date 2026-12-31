@@ -38,23 +38,31 @@ export function detail(task) {
 
 // subtitle is a row's second line: the open question, else the worker's step.
 export function subtitle(task) {
-  const ask = task.asks?.[0];
+  const ask = task.asks?.at(-1);
   if (task.status === "needs" && ask?.text) return String(ask.text);
   return task.step ? String(task.step) : "";
 }
 
-// notice is the one toast a task earns when it needs the person or is ready. A remote
-// task names its machine, as the chat does.
-export function notice(task) {
+// notices are the toasts a task earns when it needs the person or is ready: one per
+// open ask, so a new question toasts while answering one does not re-toast the rest.
+// A remote task names its machine, as the chat does.
+function noticesFor(task) {
   const status = String(task.status ?? "");
-  if (status !== "needs" && status !== "ready") return null;
+  if (status !== "needs" && status !== "ready") return [];
   const who = task.machine ? `${task.id} on ${task.machine}` : String(task.id);
-  return {
-    key: `${task.machine ?? ""}/${task.id}:${status}`,
+  const make = (key, body) => ({
+    key: `${task.machine ?? ""}/${task.id}:${key}`,
     title: `${who} ${status === "ready" ? "is ready" : "needs you"}`,
-    body: subtitle(task) || String(task.title ?? ""),
+    body,
     level: status === "ready" ? "success" : "warning",
-  };
+  });
+  if (status === "needs" && task.asks?.length)
+    return task.asks.map((ask) => make(`needs:${ask?.id ?? ask?.text ?? ""}`, String(ask?.text ?? "")));
+  return [make(status, subtitle(task) || String(task.title ?? ""))];
+}
+
+export function notice(task) {
+  return noticesFor(task)[0] ?? null;
 }
 
 // fresh takes one machine's new listing and returns the notices not seen before, and the
@@ -66,10 +74,10 @@ export function fresh(seen, machine, tasks) {
   const now = Object.fromEntries(Object.keys(seen).filter((key) => !key.startsWith(prefix)).map((key) => [key, true]));
   const notices = [];
   for (const task of tasks) {
-    const one = notice(task);
-    if (!one) continue;
-    now[one.key] = true;
-    if (!seen[one.key]) notices.push(one);
+    for (const one of noticesFor(task)) {
+      now[one.key] = true;
+      if (!seen[one.key]) notices.push(one);
+    }
   }
   return { notices, seen: now };
 }

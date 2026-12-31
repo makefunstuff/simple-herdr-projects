@@ -339,6 +339,9 @@ func launch(spaceHead header, t task) (string, error) {
 	}
 	argv := t.head.words("agent")
 	if len(argv) == 0 {
+		argv = spaceHead.words("worker")
+	}
+	if len(argv) == 0 {
 		cfg, err := config()
 		if err != nil {
 			return "", err
