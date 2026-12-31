@@ -190,9 +190,6 @@ func deliver(terminal, text, id string) (float64, bool, string, error) {
 					turn, _ := sent["turn"].(float64)
 					return turn, false, deliveryState(sent), nil // the prompt never started
 				}
-				if ft, ok := firstMessageTurn(sent); ok {
-					return ft, true, deliveryState(sent), nil
-				}
 				if st, ok := sent["turn"].(float64); ok {
 					return st, true, deliveryState(sent), nil
 				}
@@ -390,11 +387,11 @@ func launch(spaceHead header, t task) (string, error) {
 	}
 	reply, err = hcJSON("get", terminal) // the CLI may have exited during tab setup
 	if err != nil {
-		kill([]string{terminal})
+		killTerminals(t.id) // also remove any shells opened for this task's tabs
 		return workspace, err
 	}
 	if reply["state"] != "live" || bareShell(reply) {
-		kill([]string{terminal})
+		killTerminals(t.id)
 		return workspace, refuse("%s: the worker exited during launch", t.id)
 	}
 	return workspace, nil

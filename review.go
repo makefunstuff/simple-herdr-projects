@@ -202,8 +202,8 @@ func awaitReport(terminal, report string, baseline float64, known bool, delivery
 		// A settled status that has not advanced the turn counts toward a
 		// bounded startup grace, then the review is refused.
 		settled := state == "idle" || state == "done" || state == "blocked" || state == "error"
-		startupIdle := state == "idle" && turn == 0 // a never-started reviewer
-		if settled && !isFile(report) && (state == delivery || !known) && !(known && state == "idle") && turn <= baseline {
+		startupIdle := state == "idle" && turn <= baseline // persistent idle, including a known delivery turn
+		if settled && !isFile(report) && (state == delivery || !known) && turn <= baseline {
 			if state == lastState {
 				idleStreak++
 			} else {
@@ -211,7 +211,7 @@ func awaitReport(terminal, report string, baseline float64, known bool, delivery
 			}
 			limit := 3
 			if startupIdle {
-				limit = 12 // a slow start gets more time, then the review is refused
+				limit = 4 // a slow start gets more time, then the review is refused
 			}
 			if idleStreak >= limit {
 				return "", refuse("the reviewer in %s stayed %s without writing %s; no round recorded", terminal, state, report)
@@ -344,18 +344,11 @@ func reviewerWait(terminal, timeout string, baseline float64, delivery string, f
 			return true, "", 0, nil
 		case "status":
 			state, _ := waited["status"].(string)
-			if state == "" {
-				state, _ = waited["state"].(string)
-			}
-			if state == "done" || state == "blocked" || state == "error" {
-				turn, _ := waited["turn"].(float64)
-				if !fresh && state == delivery && turn <= baseline {
-					break // startup status predating delivery
-				}
-				return true, state, turn, nil
-			}
-			if state == "idle" {
-				if turn, _ := waited["turn"].(float64); turn > baseline {
+			turn, _ := waited["turn"].(float64)
+			if state != "" {
+				// Apply the same completion rule as a get observation.
+				synthetic := map[string]any{"state": "live", "status": map[string]any{"state": state}, "turn": turn}
+				if ended(synthetic) {
 					return true, state, turn, nil
 				}
 			}
