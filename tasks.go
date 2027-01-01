@@ -1118,8 +1118,8 @@ func (a agent) runsIn(reply map[string]any) bool {
 	if !hasArgv {
 		if resumedSession != "" {
 			status, _ := reply["status"].(map[string]any)
-			cli := detectCLI(a.argv)
-			if expectedPID > 0 && foregroundPID(reply) == expectedPID && status["app"] == statusAppFor(cli) {
+			app := statusAppFor(detectCLI(eff))
+			if app != "" && expectedPID > 0 && foregroundPID(reply) == expectedPID && status["app"] == app {
 				return true
 			}
 			return false
@@ -1129,7 +1129,13 @@ func (a agent) runsIn(reply map[string]any) bool {
 		return !scriptRuntime(name)
 	}
 	// Pi rewrites its process title to just "pi", dropping its arguments.
-	if name == "pi" && program == "pi" && len(actual) == 1 && filepath.Base(actual[0]) == "pi" && resumedSession == "" {
+	if name == "pi" && program == "pi" && len(actual) == 1 && filepath.Base(actual[0]) == "pi" {
+		if resumedSession != "" {
+			// A resumed pi may have dropped --session from its title; the
+			// pinned PID and the app are the evidence.
+			status, _ := reply["status"].(map[string]any)
+			return expectedPID > 0 && foregroundPID(reply) == expectedPID && status["app"] == "pi"
+		}
 		return expectedPID == 0 || foregroundPID(reply) == expectedPID
 	}
 	restAt := 0
@@ -1359,8 +1365,13 @@ func sayCmd(raw []string) error {
 		return refuse("%s: %v. Then %s: the question stays open for shp say", id, err, restart)
 	}
 	expectedPID, _ := t.head.number("agent_pid")
+	resumed := t.head.text("resumed_session")
+	cli := detectCLI(argv)
+	if resumed != "" {
+		argv = resumeArgv(cli, argv)
+	}
 	who := agent{argv: argv, folder: expand(t.head.text("worktree")), promptHash: t.head.text("prompt_sha"),
-		resumedSession: t.head.text("resumed_session"), resumeFlag: resumeFlagFor(detectCLI(argv)),
+		resumedSession: resumed, resumeFlag: resumeFlagFor(cli),
 		legacyOpening: legacyOpening, legacySession: legacySession,
 		legacyPrompt: legacyPrompt, pid: expectedPID, program: t.head.text("agent_program")}
 	if !who.runsIn(reply) {

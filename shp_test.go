@@ -206,7 +206,9 @@ func fakeHC(state string, args []string) int {
 			fmt.Fprintln(os.Stderr, `{"error": {"kind": "blocked", "message": "blocked"}}`)
 			return 1
 		}
-		if !strings.HasPrefix(args[len(args)-1], "claude ") && exists(filepath.Join(state, "message_fails")) {
+		cmd := args[len(args)-1]
+		isAgentCmd := strings.HasPrefix(cmd, "claude ") || strings.HasPrefix(cmd, "pi ") || strings.HasPrefix(cmd, "agy ")
+		if !isAgentCmd && exists(filepath.Join(state, "message_fails")) {
 			fmt.Fprintln(os.Stderr, `{"error": {"kind": "blocked", "message": "blocked"}}`)
 			return 1
 		}
@@ -378,7 +380,10 @@ func fakeTerminal(state, address string) map[string]any {
 	}
 	if exists(filepath.Join(state, "pi-in-"+address)) {
 		front := map[string]any{"pid": 2, "name": "pi"}
-		if cmd, err := os.ReadFile(filepath.Join(state, "pi-cmd-"+address)); err == nil {
+		if exists(filepath.Join(state, "pi-title-rewrite-"+address)) {
+			// Pi rewrites its process title to just "pi", dropping arguments.
+			front["argv"] = []any{"pi"}
+		} else if cmd, err := os.ReadFile(filepath.Join(state, "pi-cmd-"+address)); err == nil {
 			words := strings.Fields(string(cmd))
 			argv := make([]any, len(words))
 			for i, w := range words {

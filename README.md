@@ -136,8 +136,8 @@ The argv shp resolves from a role, space or config is kept in a private file,
 not the task header, so `show` and `list` never print it. An explicit
 `--agent` argv is part of the task header and is visible: never put
 credentials in `--agent`. `shp say` sends an answer only to a confirmed
-running agent; if the terminal is a bare shell, run `shp resume` for a Claude
-agent, or for another agent restart the task as above. It types into an
+running agent; if the terminal is a bare shell, run `shp resume` for a
+claude, pi or agy agent, or for another agent restart the task as above. It types into an
 interpreter (`node`, `python3`, ...) only when the script comes right after
 it, as in `["node", "agent.js"]`: options there could make it read typed text
 as code, so put them in the environment instead: `["env",

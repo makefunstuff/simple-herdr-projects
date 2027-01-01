@@ -71,6 +71,19 @@ func resumeFlagFor(cli string) string {
 	return ""
 }
 
+// resumeArgv returns the argv actually typed on resume: agy drops a trailing
+// --prompt-interactive / -i, which expects a prompt argument that a bare
+// resume does not have.
+func resumeArgv(cli string, argv []string) []string {
+	out := slices.Clone(argv)
+	if cli == "agy" {
+		for len(out) > 0 && (out[len(out)-1] == "--prompt-interactive" || out[len(out)-1] == "-i") {
+			out = out[:len(out)-1]
+		}
+	}
+	return out
+}
+
 // restarted opens every message a resumed agent gets.
 const restarted = "The machine restarted and whatever ran here was killed."
 
@@ -129,7 +142,7 @@ func resumeCmd(raw []string) error {
 			continue
 		}
 		cli := detectCLI(tab.argv)
-		session, err := sessionForCLI(cli, tab.folder, tab.opening)
+		session, err := sessionForCLI(cli, tab)
 		if err != nil {
 			advice := "close the bare tab, set the task to todo and run shp start " + tab.who
 			if tab.ready {
@@ -157,7 +170,7 @@ func resumeCmd(raw []string) error {
 			fmt.Printf("%s: skipped, %s started in %s meanwhile\n", tab.who, program, tab.terminal)
 			continue
 		}
-		agentIn[tab.who] = tab.terminal // even if it fails from here, Claude may be up on its session
+		agentIn[tab.who] = tab.terminal // even if it fails from here, the agent may be up on its session
 		resumed[session] = tab.terminal
 		if err := resume(tab, session); err != nil {
 			fmt.Printf("%s: could not: %v\n", tab.who, err)
@@ -384,16 +397,16 @@ func foreground(reply map[string]any) string {
 	return "a program hc does not name"
 }
 
-// sessionForCLI finds the newest session of the given CLI for a folder whose
-// first prompt starts with opening.
-func sessionForCLI(cli, folder, opening string) (string, error) {
+// sessionForCLI finds the newest session of the given CLI for a tab whose
+// first prompt starts with the tab's opening.
+func sessionForCLI(cli string, tab agentTab) (string, error) {
 	switch cli {
 	case "claude":
-		return claudeSessionFor(folder, opening)
+		return claudeSessionFor(tab.folder, tab.opening)
 	case "pi":
-		return piSessionFor(folder, opening)
+		return piSessionFor(tab.folder, tab.opening)
 	case "agy":
-		return agySessionFor(folder, opening)
+		return agySessionFor(tab)
 	}
 	return "", refuse("its agent is not claude, pi or agy, which alone resume a session")
 }
@@ -431,12 +444,15 @@ func claudeSessionFor(folder, opening string) (string, error) {
 // message starts with opening. pi keeps sessions in
 // ~/.pi/agent/sessions/--<path with / as ->--/<id>.jsonl, named after the
 // folder's path with the leading / stripped. The first line of a session
-// records its cwd; the first user message holds the opening.
+// records its cwd; the first user message holds the opening. Returns the
+// .jsonl path (not the id) so pi never treats a symlinked folder as a
+// cross-project session and prompts to fork.
 func piSessionFor(folder, opening string) (string, error) {
 	real, err := resolveDir(folder)
 	if err != nil {
 		return "", err
 	}
+	seen := map[string]bool{}
 	var dirs []string
 	for _, path := range []string{real, folder} {
 		abs, err := filepath.Abs(expand(path))
@@ -444,7 +460,11 @@ func piSessionFor(folder, opening string) (string, error) {
 			continue
 		}
 		sanitized := strings.ReplaceAll(strings.TrimPrefix(abs, "/"), "/", "-")
-		dirs = append(dirs, filepath.Join(homeDir(), ".pi", "agent", "sessions", "--"+sanitized+"--"))
+		dir := filepath.Join(homeDir(), ".pi", "agent", "sessions", "--"+sanitized+"--")
+		if !seen[dir] {
+			seen[dir] = true
+			dirs = append(dirs, dir)
+		}
 	}
 	modified := map[string]time.Time{}
 	var paths []string
@@ -459,23 +479,22 @@ func piSessionFor(folder, opening string) (string, error) {
 	}
 	slices.SortFunc(paths, func(a, b string) int { return modified[b].Compare(modified[a]) })
 	for _, path := range paths {
-		id, prompt, err := piSessionHead(path)
+		prompt, err := piFirstPrompt(path)
 		if err != nil {
 			return "", err
 		}
 		if strings.HasPrefix(prompt, opening) {
-			return id, nil
+			return path, nil
 		}
 	}
 	return "", refuse("no pi session for %s starts with %q", tilde(folder), opening)
 }
 
-// piSessionHead reads a pi session's id from its first line and the text of
-// its first user message.
-func piSessionHead(path string) (id, prompt string, err error) {
+// piFirstPrompt is the text of the first user message in a pi session.
+func piFirstPrompt(path string) (string, error) {
 	file, err := os.Open(path)
 	if err != nil {
-		return "", "", wrap(path, err)
+		return "", wrap(path, err)
 	}
 	defer file.Close()
 	reader := bufio.NewReader(file)
@@ -483,34 +502,30 @@ func piSessionHead(path string) (id, prompt string, err error) {
 		line, err := reader.ReadBytes('\n')
 		var entry struct {
 			Type    string
-			ID      string
 			Message struct {
 				Role    string
 				Content json.RawMessage
 			}
 		}
-		if json.Unmarshal(line, &entry) == nil {
-			if entry.Type == "session" && entry.ID != "" && id == "" {
-				id = entry.ID
-			}
-			if entry.Type == "message" && entry.Message.Role == "user" {
-				return id, messageText(entry.Message.Content), nil
-			}
+		if json.Unmarshal(line, &entry) == nil && entry.Type == "message" && entry.Message.Role == "user" {
+			return messageText(entry.Message.Content), nil
 		}
 		if errors.Is(err, io.EOF) {
-			return id, "", nil
+			return "", nil
 		}
 		if err != nil {
-			return "", "", wrap(path, err)
+			return "", wrap(path, err)
 		}
 	}
 }
 
 // agySessionFor is the newest agy conversation whose first user request
-// contains opening. agy keeps every conversation under one brain directory,
-// ~/.gemini/antigravity-cli/brain/<id>/.system_generated/logs/transcript_full.jsonl,
-// so the folder does not narrow the search; the opening text does.
-func agySessionFor(folder, opening string) (string, error) {
+// starts with the tab's opening. agy keeps every conversation under one brain
+// directory, ~/.gemini/antigravity-cli/brain/<id>/.system_generated/logs/
+// transcript_full.jsonl, so the folder does not narrow the search; the opening
+// text does. A legacy opening ("You are the Assistant for" without a space
+// name) is ambiguous across spaces, so the space name must also appear.
+func agySessionFor(tab agentTab) (string, error) {
 	brain := filepath.Join(homeDir(), ".gemini", "antigravity-cli", "brain")
 	paths, _ := filepath.Glob(filepath.Join(brain, "*", ".system_generated", "logs", "transcript_full.jsonl"))
 	modified := map[string]time.Time{}
@@ -520,20 +535,32 @@ func agySessionFor(folder, opening string) (string, error) {
 		}
 	}
 	slices.SortFunc(paths, func(a, b string) int { return modified[b].Compare(modified[a]) })
+	spaceName := ""
+	if strings.HasPrefix(tab.who, "space ") && strings.HasSuffix(tab.who, "'s Assistant") {
+		spaceName = strings.TrimSuffix(strings.TrimPrefix(tab.who, "space "), "'s Assistant")
+	}
+	legacyOpening := tab.opening == "You are the Assistant for"
 	for _, path := range paths {
 		prompt, err := agyFirstPrompt(path)
 		if err != nil {
 			return "", err
 		}
-		if strings.Contains(prompt, opening) {
-			return filepath.Base(filepath.Dir(filepath.Dir(filepath.Dir(path)))), nil
+		if !strings.HasPrefix(prompt, tab.opening) {
+			continue
 		}
+		if legacyOpening && spaceName != "" && !strings.Contains(prompt, "the space "+spaceName+",") &&
+			!strings.Contains(prompt, "Your space is "+spaceName+" ") {
+			continue
+		}
+		return filepath.Base(filepath.Dir(filepath.Dir(filepath.Dir(path)))), nil
 	}
-	return "", refuse("no agy conversation contains %q", opening)
+	return "", refuse("no agy conversation starts with %q", tab.opening)
 }
 
 // agyFirstPrompt is the content of the first USER_INPUT line of an agy
-// transcript: line 0 holds step_index 0, source USER_EXPLICIT and the request.
+// transcript, with the <USER_REQUEST> wrapper stripped. Real transcripts may
+// start with a SYSTEM_MESSAGE before the first USER_INPUT, so scan until one
+// is found.
 func agyFirstPrompt(path string) (string, error) {
 	file, err := os.Open(path)
 	if err != nil {
@@ -541,20 +568,27 @@ func agyFirstPrompt(path string) (string, error) {
 	}
 	defer file.Close()
 	reader := bufio.NewReader(file)
-	line, err := reader.ReadBytes('\n')
-	if err != nil && !errors.Is(err, io.EOF) {
-		return "", wrap(path, err)
+	for {
+		line, err := reader.ReadBytes('\n')
+		var entry struct {
+			StepIndex int    `json:"step_index"`
+			Source    string `json:"source"`
+			Type      string `json:"type"`
+			Content   string `json:"content"`
+		}
+		if json.Unmarshal(line, &entry) == nil && entry.Type == "USER_INPUT" {
+			content := entry.Content
+			content = strings.TrimPrefix(content, "<USER_REQUEST>\n")
+			content = strings.TrimSuffix(content, "\n</USER_REQUEST>")
+			return content, nil
+		}
+		if errors.Is(err, io.EOF) {
+			return "", nil
+		}
+		if err != nil {
+			return "", wrap(path, err)
+		}
 	}
-	var entry struct {
-		StepIndex int    `json:"step_index"`
-		Source    string `json:"source"`
-		Type      string `json:"type"`
-		Content   string `json:"content"`
-	}
-	if json.Unmarshal(line, &entry) != nil || entry.Type != "USER_INPUT" {
-		return "", nil
-	}
-	return entry.Content, nil
 }
 
 // firstPrompt is the text of the first user message in a Claude transcript,
@@ -650,14 +684,7 @@ func resume(tab agentTab, session string) error {
 	if !bareShell(again) || againShell != shell || againPID != shellPID {
 		return refuse("%s changed before the resume command; not typing into it", tab.terminal)
 	}
-	argv := slices.Clone(tab.argv)
-	if cli == "agy" {
-		// --prompt-interactive / -i expects a prompt argument; on a bare
-		// resume there is none, so drop a trailing one.
-		for len(argv) > 0 && (argv[len(argv)-1] == "--prompt-interactive" || argv[len(argv)-1] == "-i") {
-			argv = argv[:len(argv)-1]
-		}
-	}
+	argv := resumeArgv(cli, tab.argv)
 	command := append(argv, resumeFlagFor(cli), session)
 	if _, err := hc("send", "--", tab.terminal, shellLine(command)); err != nil {
 		return err
@@ -738,11 +765,13 @@ func verifyResumedForeground(tab agentTab, session, cli string, startedBare bool
 		front, _ := reply["foreground"].(map[string]any)
 		status, _ := reply["status"].(map[string]any)
 		name, _ := front["name"].(string)
-		_, hasArgv := front["argv"]
-		// Older hc replies may omit argv; a verified shell-to-agent transition
-		// of our own typed command is positive evidence, from a real process
-		// other than the shell.
-		ok = !hasArgv && name == filepath.Base(tab.argv[0]) && status["app"] == app &&
+		rawArgv, hasArgv := front["argv"]
+		actual, _ := asStrings(rawArgv)
+		// Older hc replies may omit argv; pi may rewrite its title to just
+		// "pi". A verified shell-to-agent transition of our own typed command
+		// is positive evidence, from a real process other than the shell.
+		titleOnly := hasArgv && len(actual) == 1 && filepath.Base(actual[0]) == name
+		ok = (!hasArgv || titleOnly) && name == filepath.Base(tab.argv[0]) && status["app"] == app &&
 			foregroundPID(reply) > 0 && front["pid"] != reply["pid"]
 	}
 	if !ok {
