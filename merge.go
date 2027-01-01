@@ -560,9 +560,6 @@ func reopenDone(t task) error {
 	repo := expand(spaceHead.text("folder"))
 	branch := t.head.text("branch")
 	worktree := t.head.text("worktree")
-	prevBranch, prevWorktree, prevReviewed := branch, worktree, t.head.text("reviewed_commit")
-	created := !exists(expand(worktree))
-	fresh := false
 	if !exists(expand(worktree)) {
 		// A worktree folder deleted by hand is still registered until pruned.
 		_, _, _ = run("git", "-C", repo, "worktree", "prune")
@@ -572,8 +569,6 @@ func reopenDone(t task) error {
 			}
 		} else {
 			branch, worktree = freshPlace(repo, t)
-			fresh = true
-			created = true
 		}
 	}
 	_, err = update(t.id, func(cur *task) error {
@@ -590,19 +585,18 @@ func reopenDone(t task) error {
 	}
 	started, err := start(t.id, false)
 	if err != nil {
-		// A launch that fails leaves the task exactly as it was.
-		if created && exists(expand(worktree)) {
-			_, _, _ = run("git", "-C", repo, "worktree", "remove", "--force", expand(worktree))
-		}
-		if fresh {
-			_, _, _ = run("git", "-C", repo, "branch", "-D", branch)
+		// A launch that fails leaves the task done, as it was. A fresh
+		// checkout it made stays the task's, so a retry reuses it rather
+		// than leaving it behind for another.
+		restore := []string{"branch", "worktree", "reviewed_commit"}
+		if worktree != t.head.text("worktree") && exists(expand(worktree)) {
+			restore = []string{"reviewed_commit"}
 		}
 		_, _ = update(t.id, func(cur *task) error {
-			cur.head.set("status", "done")
-			cur.head.set("branch", prevBranch)
-			cur.head.set("worktree", prevWorktree)
-			cur.head.set("reviewed_commit", prevReviewed)
-			return nil
+			for _, key := range restore {
+				cur.head.set(key, t.head.val(key))
+			}
+			return move(cur, "todo", "done")
 		})
 		return err
 	}
