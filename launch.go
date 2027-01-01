@@ -204,8 +204,13 @@ func makeWorktree(spaceHead header, t task) error {
 	startRef := spaceHead.text("base")
 	if spaceHead.text("merge") == "pr" {
 		syncBase(repo, startRef)
+		// Use origin/<base> only when it exists and the local base can
+		// fast-forward to it: a stale remote ref (fetch failed) or a
+		// local base that is ahead must never be replaced silently.
 		if _, err := git("-C", repo, "rev-parse", "--verify", "--quiet", "refs/remotes/origin/"+startRef+"^{commit}"); err == nil {
-			startRef = "origin/" + startRef
+			if _, err := git("-C", repo, "merge-base", "--is-ancestor", startRef, "origin/"+startRef); err == nil {
+				startRef = "origin/" + startRef
+			}
 		}
 	}
 	if err := os.MkdirAll(filepath.Dir(worktree), 0o755); err != nil {

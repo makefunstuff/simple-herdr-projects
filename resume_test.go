@@ -455,7 +455,7 @@ func TestResumeAgy(t *testing.T) {
 		f := newFixture(t)
 		f.writeConfig(agyConfig)
 		f.makeSpace("work")
-		f.ok("space", "add", "other", "--folder", f.repo, "--prefix", "OTH")
+		f.makeSpaceLegacy("other", "OTH")
 		f.ok("space", "start", "work")
 		// Multiple agy conversations; the labelled opening picks the right one.
 		f.agyTranscript("conv-work", "You are the Assistant for the space work, working in it.", 2*time.Hour)

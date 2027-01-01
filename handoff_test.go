@@ -875,7 +875,7 @@ func TestAssistantResumeMatchesSpaceLabel(t *testing.T) {
 	f := newFixture(t)
 	f.writeConfig(claudeConfig)
 	f.makeSpace("work")
-	f.ok("space", "add", "other", "--folder", f.repo, "--prefix", "OTH")
+	f.makeSpaceLegacy("other", "OTH")
 	f.ok("space", "start", "work")
 	f.ok("space", "start", "other")
 	repo := f.repo
@@ -893,7 +893,7 @@ func TestAssistantResumeMatchesSpaceLabel(t *testing.T) {
 func TestAssistantStartUsesAndMatchesSpaceLabel(t *testing.T) {
 	f := newFixture(t)
 	f.makeSpace("work")
-	f.ok("space", "add", "other", "--folder", f.repo, "--prefix", "OTH")
+	f.makeSpaceLegacy("other", "OTH")
 	f.ok("space", "start", "work")
 	if !hasCall(f.calls("hc.log"), "label", "t20", "herdr.role=coordinator", "herdr.space_name=work") {
 		t.Errorf("Assistant was not labelled for its space: %v", f.calls("hc.log"))
@@ -917,7 +917,7 @@ func TestAmbiguousLegacyAssistantIsRefused(t *testing.T) {
 	f := newFixture(t)
 	f.writeConfig(claudeConfig)
 	f.makeSpace("work")
-	f.ok("space", "add", "other", "--folder", f.repo, "--prefix", "OTH")
+	f.makeSpaceLegacy("other", "OTH")
 	repo := f.repo
 	f.transcript(repo, "s-other", "You are the Assistant for the space other, working in "+repo+".", time.Hour)
 	f.transcript(repo, "s-work", "You are the Assistant for the space work, working in "+repo+".", 2*time.Hour)

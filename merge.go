@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"os"
+	"path/filepath"
 	"strconv"
 	"strings"
 )
@@ -61,7 +62,8 @@ func acceptCmd(raw []string) error {
 	if !a.bools["yes"] && !confirm(fmt.Sprintf("Merge %s, %q, into %s? [y/N] ", id, t.head.text("title"), spaceHead.text("base"))) {
 		return refuse("%s was not accepted", id)
 	}
-	for _, check := range spaceHead.list("checks") {
+	checks := spaceHead.list("checks")
+	for _, check := range checks {
 		argv, _ := asStrings(check)
 		if len(argv) == 0 {
 			continue
@@ -69,6 +71,37 @@ func acceptCmd(raw []string) error {
 		out, errOut, err := runIn(worktree, argv[0], argv[1:]...)
 		if err != nil {
 			return refuse("check %s failed; %s stays ready:\n%s", strings.Join(argv, " "), id, strings.TrimSpace(out+errOut))
+		}
+	}
+	// The worktree was clean before checks; any untracked files now are
+	// check artifacts. Move them to a unique sibling directory on the same
+	// filesystem, preserving nested paths, so cleanup can remove the
+	// worktree plainly without discarding user files added later.
+	if len(checks) > 0 {
+		out, err := git("-C", worktree, "ls-files", "-z", "--others", "--exclude-standard")
+		if err != nil {
+			return refuse("listing check artifacts: %v", err)
+		}
+		names := strings.Split(strings.TrimRight(out, "\x00"), "\x00")
+		if len(names) > 0 && names[0] != "" {
+			artifactDir, err := os.MkdirTemp(filepath.Dir(worktree), ".shp-artifacts-")
+			if err != nil {
+				return refuse("creating check artifact directory: %v", err)
+			}
+			for _, name := range names {
+				if name == "" {
+					continue
+				}
+				src := filepath.Join(worktree, name)
+				dst := filepath.Join(artifactDir, name)
+				if err := os.MkdirAll(filepath.Dir(dst), 0o755); err != nil {
+					return refuse("moving check artifact %s: %v", name, err)
+				}
+				if err := os.Rename(src, dst); err != nil {
+					return refuse("moving check artifact %s: %v", name, err)
+				}
+				fmt.Fprintf(os.Stderr, "shp: moved check artifact %s to %s\n", name, dst)
+			}
 		}
 	}
 	now, err := gitHead(worktree)
@@ -212,18 +245,10 @@ func cleanUp(t task, repo string, stale []string) {
 	}
 	worktree := expand(t.head.text("worktree"))
 	if exists(worktree) {
-		remove := []string{"-C", repo, "worktree", "remove", worktree}
-		if head, err := git("-C", worktree, "rev-parse", "HEAD"); err == nil && strings.TrimSpace(head) == t.head.text("reviewed_commit") {
-			// HEAD is the reviewed commit: the work is merged. Check only
-			// tracked modifications (not untracked check artifacts) before
-			// force-removing. There is a narrow race where an edit lands
-			// between this check and the remove; a normal remove is tried
-			// first so tracked edits are never discarded.
-			if st, err := git("-C", worktree, "status", "--porcelain", "--untracked-files=no"); err == nil && strings.TrimSpace(st) == "" {
-				remove = []string{"-C", repo, "worktree", "remove", "--force", worktree}
-			}
-		}
-		if _, err := git(remove...); err != nil {
+		// Plain remove only: untracked files (user files added while
+		// waiting on the PR, or unexpected check outputs) keep the
+		// worktree rather than being discarded by --force.
+		if _, err := git("-C", repo, "worktree", "remove", worktree); err != nil {
 			fmt.Fprintf(os.Stderr, "shp: %v; kept %s and its branch\n", err, tilde(worktree))
 			return
 		}
@@ -599,6 +624,7 @@ func reopenDone(t task) error {
 	repo := expand(spaceHead.text("folder"))
 	branch := t.head.text("branch")
 	worktree := t.head.text("worktree")
+	reattached := false
 	if !exists(expand(worktree)) {
 		// A worktree folder deleted by hand is still registered until pruned.
 		_, _, _ = run("git", "-C", repo, "worktree", "prune")
@@ -606,6 +632,7 @@ func reopenDone(t task) error {
 			if _, err := git("-C", repo, "worktree", "add", expand(worktree), branch); err != nil {
 				return err
 			}
+			reattached = true
 		} else {
 			branch, worktree = freshPlace(repo, t)
 		}
@@ -626,7 +653,13 @@ func reopenDone(t task) error {
 	if err != nil {
 		// A launch that fails leaves the task done, as it was. A fresh
 		// checkout it made stays the task's, so a retry reuses it rather
-		// than leaving it behind for another.
+		// than leaving it behind for another. A reattached checkout at
+		// the original location is rolled back when clean.
+		if reattached && exists(expand(worktree)) {
+			if st, err := git("-C", expand(worktree), "status", "--porcelain"); err == nil && strings.TrimSpace(st) == "" {
+				_, _, _ = run("git", "-C", repo, "worktree", "remove", "--force", expand(worktree))
+			}
+		}
 		restore := []string{"branch", "worktree", "reviewed_commit"}
 		if worktree != t.head.text("worktree") && exists(expand(worktree)) {
 			restore = []string{"reviewed_commit"}

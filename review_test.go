@@ -1536,6 +1536,57 @@ func TestSHP12Fixes(t *testing.T) {
 		}
 	})
 
+	t.Run("check artifacts with the same basename in different subdirectories are both moved", func(t *testing.T) {
+		f := newFixture(t)
+		f.makeSpace("work", "--checks", `[["sh", "-c", "mkdir -p a b && echo A > a/out.txt && echo B > b/out.txt"]]`)
+		id, worktree := f.readyTask("Search box")
+		f.ok("accept", id, "--yes")
+		wantField(t, f.header(id), "status", "done")
+		if exists(worktree) {
+			t.Error("worktree kept despite check artifacts")
+		}
+		// Find the artifact directory (sibling of the worktree).
+		parent := filepath.Dir(worktree)
+		matches, err := filepath.Glob(filepath.Join(parent, ".shp-artifacts-*"))
+		if err != nil || len(matches) == 0 {
+			t.Fatalf("no artifact directory found next to %s", worktree)
+		}
+		artifactDir := matches[0]
+		for _, tc := range []struct{ path, want string }{{"a/out.txt", "A\n"}, {"b/out.txt", "B\n"}} {
+			data, err := os.ReadFile(filepath.Join(artifactDir, tc.path))
+			if err != nil {
+				t.Errorf("artifact %s missing: %v", tc.path, err)
+				continue
+			}
+			if string(data) != tc.want {
+				t.Errorf("artifact %s = %q, want %q", tc.path, string(data), tc.want)
+			}
+		}
+	})
+
+	t.Run("a user file added while waiting on the PR survives cleanup", func(t *testing.T) {
+		f := newFixture(t)
+		f.prSpace()
+		id, worktree := f.readyTask("Search box")
+		f.ok("accept", id, "--yes")
+		// A user adds a file while the PR is open.
+		userFile := filepath.Join(worktree, "user-notes.txt")
+		if err := os.WriteFile(userFile, []byte("my notes"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		// The PR merges on GitHub.
+		f.fact("gh_view.json", map[string]any{"state": "MERGED", "mergeCommit": map[string]any{"oid": "abc1234"}})
+		f.ok("tick")
+		wantField(t, f.header(id), "status", "done")
+		// The worktree is kept because of the user's untracked file.
+		if !exists(worktree) {
+			t.Error("worktree removed despite user file")
+		}
+		if !exists(userFile) {
+			t.Error("user file was deleted")
+		}
+	})
+
 	t.Run("bad merge value in a space file is refused", func(t *testing.T) {
 		f := newFixture(t)
 		f.makeSpace("work")
