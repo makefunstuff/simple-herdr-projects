@@ -15,18 +15,60 @@ import (
 	"time"
 )
 
-// agentTab is a kept Assistant or worker terminal and how to bring its Claude
+// agentTab is a kept Assistant or worker terminal and how to bring its agent
 // session back.
 type agentTab struct {
 	who      string   // "space work's Assistant" or a task id
 	taskID   string   // the task, when this is a worker tab
 	launchID string   // the task launch this tab belongs to
 	terminal string   // its hc address
-	folder   string   // where its agent ran, so where Claude kept the session
+	folder   string   // where its agent ran, so where it kept the session
 	argv     []string // the role's argv
 	opening  string   // how the session's first prompt starts
 	ready    bool     // leave it awaiting acceptance if a session is missing
 	message  string   // what it is told once it is back
+}
+
+// detectCLI tells which supported agent CLI an argv runs, by its executable.
+func detectCLI(argv []string) string {
+	if len(argv) == 0 {
+		return ""
+	}
+	switch filepath.Base(argv[0]) {
+	case "claude":
+		return "claude"
+	case "pi":
+		return "pi"
+	case "agy":
+		return "agy"
+	}
+	return ""
+}
+
+// statusAppFor is the status.app value hc reports for a running CLI.
+func statusAppFor(cli string) string {
+	switch cli {
+	case "claude":
+		return "claude-code"
+	case "pi":
+		return "pi"
+	case "agy":
+		return "antigravity"
+	}
+	return ""
+}
+
+// resumeFlagFor is the flag that takes a session id on resume.
+func resumeFlagFor(cli string) string {
+	switch cli {
+	case "claude":
+		return "--resume"
+	case "pi":
+		return "--session"
+	case "agy":
+		return "--conversation"
+	}
+	return ""
 }
 
 // restarted opens every message a resumed agent gets.
@@ -37,7 +79,7 @@ var resumeStatuses = map[string]bool{"working": true, "needs": true, "ready": tr
 
 var nonAlnum = regexp.MustCompile(`[^A-Za-z0-9]`)
 
-// resumeCmd brings back the Claude session in every Assistant tab, and in every
+// resumeCmd brings back the agent session in every Assistant tab, and in every
 // working, needs or ready task's Chat tab, whose terminal is a bare shell again,
 // as herdr-core leaves kept terminals after a reboot or a lost login. A tab
 // with anything running in it is left alone, so it is safe to run any time.
@@ -55,7 +97,7 @@ func resumeCmd(raw []string) error {
 		return err
 	}
 	// Every tab of one Assistant or task maps to the same session, which can
-	// run in one tab only: note which already have Claude up before resuming.
+	// run in one tab only: note which already have their agent up before resuming.
 	agentIn := map[string]string{}
 	resumed := map[string]string{} // by session: two spaces can share a folder
 	var bare []agentTab
@@ -74,7 +116,9 @@ func resumeCmd(raw []string) error {
 		if program == "" {
 			program = "a program hc does not name"
 		}
-		if status, _ := reply["status"].(map[string]any); program == "claude" || status["app"] == "claude-code" {
+		cli := detectCLI(tab.argv)
+		app := statusAppFor(cli)
+		if status, _ := reply["status"].(map[string]any); program == cli || (app != "" && status["app"] == app) {
 			agentIn[tab.who] = tab.terminal
 		}
 		fmt.Printf("%s: skipped, %s runs in %s\n", tab.who, program, tab.terminal)
@@ -84,7 +128,8 @@ func resumeCmd(raw []string) error {
 			fmt.Printf("%s: skipped %s, its session already runs in %s\n", tab.who, tab.terminal, other)
 			continue
 		}
-		session, err := sessionFor(tab.folder, tab.opening)
+		cli := detectCLI(tab.argv)
+		session, err := sessionForCLI(cli, tab.folder, tab.opening)
 		if err != nil {
 			advice := "close the bare tab, set the task to todo and run shp start " + tab.who
 			if tab.ready {
@@ -339,10 +384,24 @@ func foreground(reply map[string]any) string {
 	return "a program hc does not name"
 }
 
-// sessionFor is the newest Claude session kept for a folder whose first
+// sessionForCLI finds the newest session of the given CLI for a folder whose
+// first prompt starts with opening.
+func sessionForCLI(cli, folder, opening string) (string, error) {
+	switch cli {
+	case "claude":
+		return claudeSessionFor(folder, opening)
+	case "pi":
+		return piSessionFor(folder, opening)
+	case "agy":
+		return agySessionFor(folder, opening)
+	}
+	return "", refuse("its agent is not claude, pi or agy, which alone resume a session")
+}
+
+// claudeSessionFor is the newest Claude session kept for a folder whose first
 // prompt starts with opening. Claude keeps a folder's sessions in
 // ~/.claude/projects/<the folder's path, each other character a dash>.
-func sessionFor(folder, opening string) (string, error) {
+func claudeSessionFor(folder, opening string) (string, error) {
 	real, err := resolveDir(folder)
 	if err != nil {
 		return "", err
@@ -366,6 +425,136 @@ func sessionFor(folder, opening string) (string, error) {
 		}
 	}
 	return "", refuse("no Claude session in %s starts with %q", tilde(dir), opening)
+}
+
+// piSessionFor is the newest pi session kept for a folder whose first user
+// message starts with opening. pi keeps sessions in
+// ~/.pi/agent/sessions/--<path with / as ->--/<id>.jsonl, named after the
+// folder's path with the leading / stripped. The first line of a session
+// records its cwd; the first user message holds the opening.
+func piSessionFor(folder, opening string) (string, error) {
+	real, err := resolveDir(folder)
+	if err != nil {
+		return "", err
+	}
+	var dirs []string
+	for _, path := range []string{real, folder} {
+		abs, err := filepath.Abs(expand(path))
+		if err != nil {
+			continue
+		}
+		sanitized := strings.ReplaceAll(strings.TrimPrefix(abs, "/"), "/", "-")
+		dirs = append(dirs, filepath.Join(homeDir(), ".pi", "agent", "sessions", "--"+sanitized+"--"))
+	}
+	modified := map[string]time.Time{}
+	var paths []string
+	for _, dir := range dirs {
+		found, _ := filepath.Glob(filepath.Join(dir, "*.jsonl"))
+		for _, path := range found {
+			if info, err := os.Stat(path); err == nil {
+				modified[path] = info.ModTime()
+				paths = append(paths, path)
+			}
+		}
+	}
+	slices.SortFunc(paths, func(a, b string) int { return modified[b].Compare(modified[a]) })
+	for _, path := range paths {
+		id, prompt, err := piSessionHead(path)
+		if err != nil {
+			return "", err
+		}
+		if strings.HasPrefix(prompt, opening) {
+			return id, nil
+		}
+	}
+	return "", refuse("no pi session for %s starts with %q", tilde(folder), opening)
+}
+
+// piSessionHead reads a pi session's id from its first line and the text of
+// its first user message.
+func piSessionHead(path string) (id, prompt string, err error) {
+	file, err := os.Open(path)
+	if err != nil {
+		return "", "", wrap(path, err)
+	}
+	defer file.Close()
+	reader := bufio.NewReader(file)
+	for {
+		line, err := reader.ReadBytes('\n')
+		var entry struct {
+			Type    string
+			ID      string
+			Message struct {
+				Role    string
+				Content json.RawMessage
+			}
+		}
+		if json.Unmarshal(line, &entry) == nil {
+			if entry.Type == "session" && entry.ID != "" && id == "" {
+				id = entry.ID
+			}
+			if entry.Type == "message" && entry.Message.Role == "user" {
+				return id, messageText(entry.Message.Content), nil
+			}
+		}
+		if errors.Is(err, io.EOF) {
+			return id, "", nil
+		}
+		if err != nil {
+			return "", "", wrap(path, err)
+		}
+	}
+}
+
+// agySessionFor is the newest agy conversation whose first user request
+// contains opening. agy keeps every conversation under one brain directory,
+// ~/.gemini/antigravity-cli/brain/<id>/.system_generated/logs/transcript_full.jsonl,
+// so the folder does not narrow the search; the opening text does.
+func agySessionFor(folder, opening string) (string, error) {
+	brain := filepath.Join(homeDir(), ".gemini", "antigravity-cli", "brain")
+	paths, _ := filepath.Glob(filepath.Join(brain, "*", ".system_generated", "logs", "transcript_full.jsonl"))
+	modified := map[string]time.Time{}
+	for _, path := range paths {
+		if info, err := os.Stat(path); err == nil {
+			modified[path] = info.ModTime()
+		}
+	}
+	slices.SortFunc(paths, func(a, b string) int { return modified[b].Compare(modified[a]) })
+	for _, path := range paths {
+		prompt, err := agyFirstPrompt(path)
+		if err != nil {
+			return "", err
+		}
+		if strings.Contains(prompt, opening) {
+			return filepath.Base(filepath.Dir(filepath.Dir(filepath.Dir(path)))), nil
+		}
+	}
+	return "", refuse("no agy conversation contains %q", opening)
+}
+
+// agyFirstPrompt is the content of the first USER_INPUT line of an agy
+// transcript: line 0 holds step_index 0, source USER_EXPLICIT and the request.
+func agyFirstPrompt(path string) (string, error) {
+	file, err := os.Open(path)
+	if err != nil {
+		return "", wrap(path, err)
+	}
+	defer file.Close()
+	reader := bufio.NewReader(file)
+	line, err := reader.ReadBytes('\n')
+	if err != nil && !errors.Is(err, io.EOF) {
+		return "", wrap(path, err)
+	}
+	var entry struct {
+		StepIndex int    `json:"step_index"`
+		Source    string `json:"source"`
+		Type      string `json:"type"`
+		Content   string `json:"content"`
+	}
+	if json.Unmarshal(line, &entry) != nil || entry.Type != "USER_INPUT" {
+		return "", nil
+	}
+	return entry.Content, nil
 }
 
 // firstPrompt is the text of the first user message in a Claude transcript,
@@ -411,13 +600,14 @@ func messageText(content json.RawMessage) string {
 	return ""
 }
 
-// resume types the role's command with --resume into a tab's shell, waits for
-// Claude to come up and tells it what happened.
+// resume types the role's command with its session flag into a tab's shell,
+// waits for the agent to come up and tells it what happened.
 func resume(tab agentTab, session string) error {
-	if len(tab.argv) == 0 || filepath.Base(tab.argv[0]) != "claude" {
-		return refuse("its agent is not claude, which alone resumes a session")
+	cli := detectCLI(tab.argv)
+	if cli == "" {
+		return refuse("its agent is not claude, pi or agy, which alone resume a session")
 	}
-	if !slices.ContainsFunc(tab.argv, func(arg string) bool { return arg == "--model" || strings.HasPrefix(arg, "--model=") }) {
+	if cli == "claude" && !slices.ContainsFunc(tab.argv, func(arg string) bool { return arg == "--model" || strings.HasPrefix(arg, "--model=") }) {
 		return refuse("its agent has no --model") // it would run on the default model
 	}
 	if tab.taskID != "" {
@@ -460,17 +650,29 @@ func resume(tab agentTab, session string) error {
 	if !bareShell(again) || againShell != shell || againPID != shellPID {
 		return refuse("%s changed before the resume command; not typing into it", tab.terminal)
 	}
-	command := append(slices.Clone(tab.argv), "--resume", session)
+	argv := slices.Clone(tab.argv)
+	if cli == "agy" {
+		// --prompt-interactive / -i expects a prompt argument; on a bare
+		// resume there is none, so drop a trailing one.
+		for len(argv) > 0 && (argv[len(argv)-1] == "--prompt-interactive" || argv[len(argv)-1] == "-i") {
+			argv = argv[:len(argv)-1]
+		}
+	}
+	command := append(argv, resumeFlagFor(cli), session)
 	if _, err := hc("send", "--", tab.terminal, shellLine(command)); err != nil {
 		return err
 	}
-	// From here Claude may be up, and a later run skips the tab: every error
-	// says the message is missing, for the person to send it.
-	if err := awaitClaude(tab.terminal); err != nil {
+	// From here the agent may be up, and a later run skips the tab: every
+	// error says the message is missing, for the person to send it.
+	app := statusAppFor(cli)
+	if err := awaitAgent(tab.terminal, app); err != nil {
 		return refuse("typed the resume of %s, but %v; it was not told of the restart", session, err)
 	}
 	_, _ = hcJSON("wait", tab.terminal, "--timeout", "60") // a resume still loading only delays the message
-	resumed, err := verifyResumedForeground(tab, session, true, 0)
+	// Verify against the argv actually typed, not the saved one.
+	effective := tab
+	effective.argv = argv
+	resumed, err := verifyResumedForeground(effective, session, cli, true, 0)
 	if err != nil {
 		return err
 	}
@@ -494,12 +696,12 @@ func resume(tab agentTab, session string) error {
 	}
 	// The last read before typing: the same session and process, and no
 	// dialog in front.
-	reply, err := verifyResumedForeground(tab, session, true, pid)
+	reply, err := verifyResumedForeground(effective, session, cli, true, pid)
 	if err != nil {
 		return err
 	}
-	if status, _ := reply["status"].(map[string]any); status["app"] != "claude-code" || status["state"] == "blocked" {
-		return refuse("it is back on %s, but Claude is gone or waits on a dialog; it was not told of the restart", session)
+	if status, _ := reply["status"].(map[string]any); status["app"] != app || status["state"] == "blocked" {
+		return refuse("it is back on %s, but the agent is gone or waits on a dialog; it was not told of the restart", session)
 	}
 	if _, err := hc("send", "--", tab.terminal, message); err != nil {
 		return refuse("it is back on %s, but was not told of the restart: %v", session, err)
@@ -522,7 +724,7 @@ func tabOwnsTask(tab agentTab, t task) error {
 // verifyResumedForeground reads the terminal and checks it runs the resumed
 // session: by argv, or, when hc omits argv after shp's own typed command, by
 // name and app. A nonzero pid must match too.
-func verifyResumedForeground(tab agentTab, session string, startedBare bool, pid int) (map[string]any, error) {
+func verifyResumedForeground(tab agentTab, session, cli string, startedBare bool, pid int) (map[string]any, error) {
 	reply, err := hcJSON("get", tab.terminal)
 	if err != nil {
 		return nil, err
@@ -530,16 +732,17 @@ func verifyResumedForeground(tab agentTab, session string, startedBare bool, pid
 	if pid > 0 && foregroundPID(reply) != pid {
 		return nil, refuse("%s is no longer running the resumed session; it was not told of the restart", tab.terminal)
 	}
-	ok := agent{argv: tab.argv, folder: tab.folder, resumedSession: session}.runsIn(reply)
+	app := statusAppFor(cli)
+	ok := agent{argv: tab.argv, folder: tab.folder, resumedSession: session, resumeFlag: resumeFlagFor(cli)}.runsIn(reply)
 	if !ok && startedBare && reply["state"] == "live" {
 		front, _ := reply["foreground"].(map[string]any)
 		status, _ := reply["status"].(map[string]any)
 		name, _ := front["name"].(string)
 		_, hasArgv := front["argv"]
-		// Older hc replies may omit argv; a verified shell-to-Claude transition
+		// Older hc replies may omit argv; a verified shell-to-agent transition
 		// of our own typed command is positive evidence, from a real process
 		// other than the shell.
-		ok = !hasArgv && name == filepath.Base(tab.argv[0]) && status["app"] == "claude-code" &&
+		ok = !hasArgv && name == filepath.Base(tab.argv[0]) && status["app"] == app &&
 			foregroundPID(reply) > 0 && front["pid"] != reply["pid"]
 	}
 	if !ok {
@@ -548,19 +751,19 @@ func verifyResumedForeground(tab agentTab, session string, startedBare bool, pid
 	return reply, nil
 }
 
-// awaitClaude waits up to a minute for a terminal to report Claude Code.
-func awaitClaude(terminal string) error {
+// awaitAgent waits up to a minute for a terminal to report the given app.
+func awaitAgent(terminal, app string) error {
 	for range 60 {
 		reply, err := hcJSON("get", terminal)
 		if err != nil {
 			return err
 		}
-		if status, _ := reply["status"].(map[string]any); status["app"] == "claude-code" {
+		if status, _ := reply["status"].(map[string]any); status["app"] == app {
 			return nil
 		}
 		time.Sleep(time.Second)
 	}
-	return refuse("claude did not come up within a minute")
+	return refuse("%s did not come up within a minute", app)
 }
 
 // plainWord is a word a shell reads as itself.
