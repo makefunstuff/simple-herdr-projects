@@ -219,8 +219,10 @@ func spaceAdd(raw []string) error {
 		return err
 	}
 	for _, s := range found {
-		if other, err := resolveDir(expand(s.head.text("folder"))); err == nil && other == folder {
-			return refuse("%s already has space %s", tilde(folder), s.name)
+		if raw := s.head.text("folder"); raw != "" {
+			if other, err := resolveDir(raw); err == nil && other == folder {
+				return refuse("%s already has space %s", tilde(folder), s.name)
+			}
 		}
 	}
 	used := map[string]bool{}

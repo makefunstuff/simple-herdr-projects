@@ -3,6 +3,7 @@ package main
 import (
 	"bufio"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -73,6 +74,13 @@ func acceptCmd(raw []string) error {
 			return refuse("check %s failed; %s stays ready:\n%s", strings.Join(argv, " "), id, strings.TrimSpace(out+errOut))
 		}
 	}
+	now, err := gitHead(worktree)
+	if err != nil {
+		return err
+	}
+	if now != head {
+		return backToWork(id)
+	}
 	// The worktree was clean before checks; any untracked files now are
 	// check artifacts. Move them to a unique sibling directory on the same
 	// filesystem, preserving nested paths, so cleanup can remove the
@@ -100,16 +108,9 @@ func acceptCmd(raw []string) error {
 				if err := os.Rename(src, dst); err != nil {
 					return refuse("moving check artifact %s: %v", name, err)
 				}
-				fmt.Fprintf(os.Stderr, "shp: moved check artifact %s to %s\n", name, dst)
+				fmt.Fprintf(os.Stderr, "shp: moved check artifact %s to %s\n", name, tilde(dst))
 			}
 		}
-	}
-	now, err := gitHead(worktree)
-	if err != nil {
-		return err
-	}
-	if now != head {
-		return backToWork(id)
 	}
 	if spaceHead.text("merge") == "pr" {
 		return openPR(t, spaceHead)
@@ -380,7 +381,8 @@ func followMerge(t task) error {
 		operation, err := lockTaskFile(t.id, "operation", false)
 		if err != nil {
 			// A busy lock means an accept is still in progress; leave it.
-			if _, isBusy := err.(busy); isBusy {
+			var b busy
+			if errors.As(err, &b) {
 				return nil
 			}
 			return err
@@ -418,7 +420,7 @@ func followMerge(t task) error {
 	case pr.MergeStateStatus == "CLEAN":
 		reviewed := t.head.text("reviewed_commit")
 		if pr.HeadRefOid != "" && reviewed != "" && pr.HeadRefOid != reviewed {
-			return backToReady(t.id, "its pull request has commits past its last review round; review them, then accept again")
+			return backToReady(t.id, "its pull request has commits past its last review round; reopen it, review them, then accept again")
 		}
 		args := []string{"pr", "merge", "--squash", url}
 		if reviewed != "" {
@@ -433,8 +435,9 @@ func followMerge(t task) error {
 }
 
 // syncBase best-effort fast-forwards the repo's local base from origin, so
-// new worktrees branch from what merged. It never fails its caller: offline
-// or a dirty checkout on another branch just leaves the local base as-is.
+// new worktrees branch from what merged. It always refreshes
+// refs/remotes/origin/<base> first, then fast-forwards the local base only
+// when the checkout is clean and on base. It never fails its caller.
 func syncBase(repo, base string) {
 	if base == "" || repo == "" {
 		return
@@ -442,17 +445,21 @@ func syncBase(repo, base string) {
 	if out, err := git("-C", repo, "remote", "get-url", "origin"); err != nil || strings.TrimSpace(out) == "" {
 		return
 	}
+	// Always refresh the remote-tracking ref first so makeWorktree can
+	// fall back to origin/<base> when the local base cannot be updated.
+	if _, err := git("-C", repo, "fetch", "origin", base); err != nil {
+		fmt.Fprintf(os.Stderr, "shp: %v; origin/%s not refreshed\n", err, base)
+		return
+	}
 	current, _ := git("-C", repo, "rev-parse", "--abbrev-ref", "HEAD")
 	if strings.TrimSpace(current) == base {
 		if st, err := git("-C", repo, "status", "--porcelain"); err == nil && strings.TrimSpace(st) == "" {
-			if _, err := git("-C", repo, "fetch", "origin", base); err == nil {
-				if _, err := git("-C", repo, "merge", "--ff-only", "FETCH_HEAD"); err != nil {
-					fmt.Fprintf(os.Stderr, "shp: %v; local %s not fast-forwarded\n", err, base)
-				}
-				return
+			if _, err := git("-C", repo, "merge", "--ff-only", "origin/"+base); err != nil {
+				fmt.Fprintf(os.Stderr, "shp: %v; local %s not fast-forwarded\n", err, base)
 			}
+			return
 		}
-		fmt.Fprintf(os.Stderr, "shp: local %s not fast-forwarded from origin (checkout busy)\n", base)
+		fmt.Fprintf(os.Stderr, "shp: local %s not fast-forwarded (checkout dirty)\n", base)
 		return
 	}
 	if _, err := git("-C", repo, "fetch", "origin", base+":"+base); err != nil {
@@ -571,7 +578,7 @@ func reopenReady(t task) error {
 	if err := clean(expand(t.head.text("worktree")), true); err != nil {
 		return fmt.Errorf("%w; commit or drop them first", err)
 	}
-	live, err := workerTerminal(t.id)
+	live, err := currentTerminal(t.id)
 	if err != nil {
 		return err
 	}
@@ -647,6 +654,11 @@ func reopenDone(t task) error {
 		return nil
 	})
 	if err != nil {
+		// The update failed after a reattached worktree was created:
+		// roll it back so it does not leak.
+		if reattached && exists(expand(worktree)) {
+			_, _, _ = run("git", "-C", repo, "worktree", "remove", expand(worktree))
+		}
 		return err
 	}
 	started, err := start(t.id, false)
@@ -654,11 +666,10 @@ func reopenDone(t task) error {
 		// A launch that fails leaves the task done, as it was. A fresh
 		// checkout it made stays the task's, so a retry reuses it rather
 		// than leaving it behind for another. A reattached checkout at
-		// the original location is rolled back when clean.
+		// the original location is rolled back with a plain remove:
+		// clean worktrees go, modified or untracked ones are kept.
 		if reattached && exists(expand(worktree)) {
-			if st, err := git("-C", expand(worktree), "status", "--porcelain"); err == nil && strings.TrimSpace(st) == "" {
-				_, _, _ = run("git", "-C", repo, "worktree", "remove", "--force", expand(worktree))
-			}
+			_, _, _ = run("git", "-C", repo, "worktree", "remove", expand(worktree))
 		}
 		restore := []string{"branch", "worktree", "reviewed_commit"}
 		if worktree != t.head.text("worktree") && exists(expand(worktree)) {

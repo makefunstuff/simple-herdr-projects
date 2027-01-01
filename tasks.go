@@ -155,14 +155,13 @@ func taskLine(h header) string {
 	text := fmt.Sprintf("%s  %s  %s", h.text("id"), h.text("status"), oneLine(h.text("title")))
 	var tail []string
 	progress, hasProgress := h.number("progress")
-	step := h.text("step")
+	step := oneLine(h.text("step"))
 	if hasProgress || step != "" {
 		part := ""
 		if hasProgress {
 			part = strconv.Itoa(progress) + "%"
 		}
 		if step != "" {
-			step = oneLine(step)
 			if part != "" {
 				part += " "
 			}

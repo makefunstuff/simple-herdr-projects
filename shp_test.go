@@ -788,7 +788,7 @@ func (f *fixture) makeSpace(name string, args ...string) {
 // space so resume treats them as sharing a workspace.
 func (f *fixture) makeSpaceLegacy(name, prefix string) {
 	f.t.Helper()
-	content := "---\nfolder: " + tilde(f.repo) + "\nprefix: " + prefix + "\nbase: main\nmerge: local\nnext: 1\nherdr_space: sp-repo\n---\n"
+	content := "---\nfolder: " + f.repo + "\nprefix: " + prefix + "\nbase: main\nmerge: local\nnext: 1\nherdr_space: sp-repo\n---\n"
 	path := filepath.Join(f.store, "spaces", name+".md")
 	if err := writeText(path, content); err != nil {
 		f.t.Fatal(err)

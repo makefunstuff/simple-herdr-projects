@@ -1515,10 +1515,9 @@ func TestSHP12Fixes(t *testing.T) {
 	t.Run("followMerge refuses a head past reviewed_commit", func(t *testing.T) {
 		f := newFixture(t)
 		f.prSpace()
-		id, worktree := f.readyTask("Search box")
+		id, _ := f.readyTask("Search box")
 		f.ok("accept", id, "--yes")
 		f.fact("gh_view.json", map[string]any{"state": "OPEN", "mergeable": "MERGEABLE", "mergeStateStatus": "CLEAN", "headRefOid": "deadbeef"})
-		_ = worktree
 		f.ok("tick")
 		head := f.header(id)
 		wantField(t, head, "status", "ready")
