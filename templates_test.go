@@ -21,20 +21,28 @@ func TestGuides(t *testing.T) {
 		}
 	}
 	write("worker", "---\nname: worker\ncommand: claude\n---\nWork {{id}} in {{space}}.\n")
-	got := fillGuide(guide("worker", workerGuide), "{{id}}", "APP-1", "{{space}}", "work")
+	r, err := loadRole("worker", true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	got := fillGuide(r.body, "{{id}}", "APP-1", "{{space}}", "work")
 	if got != "Work APP-1 in work.\n" {
 		t.Errorf("the edited worker guide is %q", got)
 	}
 	if err := os.Remove(filepath.Join(dir, "worker.md")); err != nil {
 		t.Fatal(err)
 	}
-	if guide("worker", workerGuide) != workerGuide {
+	if r, err := loadRole("worker", false); err != nil || r.body != workerGuide {
 		t.Error("a missing guide file did not fall back to the embedded guide")
 	}
 
 	write("assistant", "---\nname: assistant\ncommand: claude\n---\nGeneric guide.\n")
-	prompt := coordinatorPrompt("home", header{fields: []field{{"folder", "~"}}}, "~/.herdr/simple/spaces/home.md")
-	for _, want := range []string{"Generic guide.", "Your space is home at ~; its file is ~/.herdr/simple/spaces/home.md."} {
+	r, err = loadRole("assistant", false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	prompt := coordinatorPrompt("home", header{fields: []field{{"folder", "~"}}}, "~/.herdr/simple/spaces/home.md", r.body)
+	for _, want := range []string{"Generic guide.", "Read the space file ~/.herdr/simple/spaces/home.md"} {
 		if !strings.Contains(prompt, want) {
 			t.Errorf("the Assistant prompt lacks %q:\n%s", want, prompt)
 		}

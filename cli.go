@@ -3,6 +3,7 @@ package main
 import (
 	"bytes"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"os/exec"
 	"path/filepath"
@@ -160,6 +161,15 @@ func hcJSON(args ...string) (map[string]any, error) {
 	return reply, nil
 }
 
+// herdrError reports a herdr-app failure; structured means it answered with
+// an error object, so no work was started.
+type herdrError struct {
+	message    string
+	structured bool
+}
+
+func (e herdrError) Error() string { return e.message }
+
 // herdrApp asks herdr-app to do something and returns its reply.
 func herdrApp(command string, payload any) (map[string]any, error) {
 	data, err := json.Marshal(payload)
@@ -180,7 +190,14 @@ func herdrApp(command string, payload any) (map[string]any, error) {
 	if reported != nil {
 		message = fmt.Sprint(reported)
 	}
-	return nil, refuse("herdr-app %s: %s", command, message)
+	definite := reported != nil
+	if err != nil && reported == nil {
+		var exitErr *exec.ExitError
+		if !errors.As(err, &exitErr) {
+			definite = true // the launcher never ran
+		}
+	}
+	return reply, herdrError{message: fmt.Sprintf("herdr-app %s: %s", command, message), structured: definite}
 }
 
 // reason is the last useful line of a failed command's output.
@@ -300,16 +317,20 @@ func helpText(argv []string) string {
 		return importHelp
 	case "resume":
 		return resumeHelp
+	case "handoff":
+		return handoffHelp
+	case "retire":
+		return retireHelp
 	}
 	return mainHelp
 }
 
-const mainHelp = `usage: shp [-h] {config,space,add,list,show,start,tick,status,ask,say,review,reviewed,ready,accept,reopen,done,import,resume} ...
+const mainHelp = `usage: shp [-h] {config,space,add,list,show,start,tick,status,ask,say,review,reviewed,ready,accept,reopen,done,import,resume,handoff,retire} ...
 
 Spaces and tasks for coding agents on Herdr.
 
 positional arguments:
-  {config,space,add,list,show,start,tick,status,ask,say,review,reviewed,ready,accept,reopen,done,import,resume}
+  {config,space,add,list,show,start,tick,status,ask,say,review,reviewed,ready,accept,reopen,done,import,resume,handoff,retire}
     config              print the config file
     space               spaces are git repos
     add                 add a task
@@ -328,6 +349,8 @@ positional arguments:
     done                drop a task, keeping its branch and worktree
     import              copy Shepherdr 3.1's spaces, tasks and roles
     resume              bring back the Claude sessions a reboot ended
+    handoff             hand a separate-workflow step's output to the next agent
+    retire              a new step's agent ends the step before it
 
 options:
   -h, --help            show this help message and exit
@@ -369,8 +392,8 @@ options:
   --expect-folder FOLDER
                         refuse when the space is in another folder
 
-A set value wins over the global config for that role; clearing falls back
-to it. Only this space's file changes, under the store's lock. With no role
+A set value wins over the role file and the global config for that role;
+clearing falls back to the role file's agent, then the config. Only this space's file changes, under the store's lock. With no role
 flags it only prints the effective choices.
 `
 
@@ -401,7 +424,8 @@ options:
 `
 
 const addHelp = `usage: shp add [-h] [--space SPACE] [--brief BRIEF] [--status {todo,queued}]
-               [--parent PARENT] [--after AFTER] [--agent AGENT]
+               [--parent PARENT] [--after AFTER] [--agent AGENT] [--role ROLE]
+               [--workflow WORKFLOW]
                title
 
 positional arguments:
@@ -414,8 +438,17 @@ options:
   --status {todo,queued}
   --parent PARENT
   --after AFTER
-  --agent AGENT         argv JSON, e.g. ["claude"]; empty runs the space's
-                        worker, then the config's
+  --agent AGENT         the worker's argv JSON, e.g. ["claude"]; [] is the
+                        same as omitted. It never selects the reviewer and is
+                        not allowed with a separate workflow. Omitted: the
+                        built-in worker runs the space's worker, then
+                        roles/worker.md, then the config's; a named role runs
+                        its own agent, then the space's worker, then the
+                        config's
+  --role ROLE           a role from ~/.herdr/simple/roles/<ROLE>.md, or
+                        the built-in worker
+  --workflow WORKFLOW   a workflow from ~/.herdr/simple/workflows/<WORKFLOW>.md
+                        (steps + mode: single or separate); not with --role
 `
 
 const listHelp = `usage: shp list [-h] [--json] [--space SPACE]
@@ -451,7 +484,8 @@ options:
   -h, --help  show this help message and exit
 `
 
-const statusHelp = `usage: shp status [-h] [--progress PROGRESS] [--step STEP] [--left LEFT] id
+const statusHelp = `usage: shp status [-h] [--progress PROGRESS] [--step STEP] [--left LEFT]
+                  [--stage STAGE] [--launch LAUNCH] id
 
 positional arguments:
   id
@@ -461,16 +495,24 @@ options:
   --progress PROGRESS
   --step STEP
   --left LEFT
+  --stage STAGE        the step a single-worker workflow is on (needs --launch)
+  --launch LAUNCH      the launch id from the agent's prompt; a report from
+                       another launch is refused as stale, and so is one
+                       while the task is paused
 `
 
-const askHelp = `usage: shp ask [-h] id text
+const askHelp = `usage: shp ask [-h] [--launch LAUNCH] id text
 
 positional arguments:
   id
   text
 
 options:
-  -h, --help  show this help message and exit
+  -h, --help       show this help message and exit
+  --launch LAUNCH  the launch id from the agent's prompt; a question from
+                   another launch is refused as stale. Required for a
+                   separate workflow's stages, e.g.
+                   shp ask WORK-1 --launch 1a2b3c "Which port?"
 `
 
 const sayHelp = `usage: shp say [-h] [--ask ASK] id text
@@ -552,6 +594,37 @@ workers are labelled so shp finds them.
 options:
   -h, --help  show this help message and exit
   --dry-run   print the report; write nothing
+`
+
+const handoffHelp = `usage: shp handoff [-h] [--again] --stage STAGE --launch LAUNCH --file FILE id
+
+Hands a separate-workflow step's output to the next agent: shp keeps the
+file beside the task and launches the next step, or the usual review when
+no step is left. Only the current stage may hand off, once.
+
+positional arguments:
+  id
+
+options:
+  -h, --help  show this help message and exit
+  --stage STAGE the current stage, as shp show reports it
+  --launch LAUNCH the launch id from the step's prompt
+  --again    a person's authorization for the final review past the limit
+  --file FILE the step's output
+`
+
+const retireHelp = `usage: shp retire [-h] id stage launch
+
+Ends the previous step's agent. A new step's agent runs it first, with the
+values in its prompt, and starts work only if it succeeds.
+
+positional arguments:
+  id
+  stage       the previous step
+  launch      the current launch id
+
+options:
+  -h, --help  show this help message and exit
 `
 
 const resumeHelp = `usage: shp resume [-h]

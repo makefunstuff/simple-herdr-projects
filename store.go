@@ -10,6 +10,7 @@ import (
 	"maps"
 	"os"
 	"path/filepath"
+	"regexp"
 	"slices"
 	"strconv"
 	"strings"
@@ -115,6 +116,72 @@ func lock() (func(), error) {
 		return nil, wrap(dir, err)
 	}
 	return func() { file.Close() }, nil
+}
+
+// taskOperation excludes launches, handoffs and verdict recording without
+// holding the store lock across terminal calls. A dead caller releases it.
+func taskOperation(id string) (func(), error) {
+	return lockTaskFile(id, "operation", false)
+}
+
+func lockTaskFile(id, kind string, wait bool) (func(), error) {
+	if !taskID.MatchString(id) {
+		return nil, refuse("%s is not a task id", id)
+	}
+	return lockStoreFile("."+id+"."+kind+".lock", id, wait)
+}
+
+// busy is a lock another shp holds: the operation is under way elsewhere.
+type busy struct{ error }
+
+// lockStoreFile holds an exclusive lock on a file in the store until the
+// returned func runs; without wait, a held lock is refused for what.
+func lockStoreFile(name, what string, wait bool) (func(), error) {
+	if err := os.MkdirAll(store(), 0o755); err != nil {
+		return nil, wrap(store(), err)
+	}
+	path := filepath.Join(store(), name)
+	file, err := os.OpenFile(path, os.O_CREATE|os.O_RDWR, 0o600)
+	if err != nil {
+		return nil, wrap(path, err)
+	}
+	flags := syscall.LOCK_EX
+	if !wait {
+		flags |= syscall.LOCK_NB
+	}
+	if err := syscall.Flock(int(file.Fd()), flags); err != nil {
+		file.Close()
+		if errors.Is(err, syscall.EWOULDBLOCK) {
+			return nil, busy{refuse("%s has a launch, handoff or review operation in progress", what)}
+		}
+		return nil, wrap(path, err)
+	}
+	return func() { file.Close() }, nil
+}
+
+// Private argv snapshots name files which never enter a task header, so show
+// and list cannot print credentials from config or role agents.
+func writeArgvFile(path string, argv []string) error {
+	data, err := json.Marshal(argv)
+	if err != nil {
+		return err
+	}
+	return writeText(path, string(data)+"\n")
+}
+
+func readArgvFile(path string) ([]string, bool, error) {
+	data, err := os.ReadFile(path)
+	if errors.Is(err, fs.ErrNotExist) {
+		return nil, false, nil
+	}
+	if err != nil {
+		return nil, false, wrap(path, err)
+	}
+	var argv []string
+	if err := json.Unmarshal(data, &argv); err != nil {
+		return nil, false, wrap(path, err)
+	}
+	return argv, true, nil
 }
 
 // header is a Markdown file's head: key/value fields in file order.
@@ -332,7 +399,7 @@ func config() (header, error) {
 		cfg.set(f.key, f.value)
 	}
 	for _, role := range []string{"coordinator", "worker", "reviewer"} {
-		if words, ok := asStrings(cfg.val(role)); !ok || len(words) == 0 {
+		if !validStoredArgv(cfg.val(role)) {
 			return cfg, refuse("%s: %s is an argv list", tilde(path), role)
 		}
 	}
@@ -415,6 +482,16 @@ type rule struct {
 	want string
 }
 
+var launchIDPattern = regexp.MustCompile(`^[0-9a-f]{6}$`)
+
+func isLaunchIDOrNil(value any) bool {
+	if value == nil {
+		return true
+	}
+	text, ok := value.(string)
+	return ok && launchIDPattern.MatchString(text)
+}
+
 var taskRules = []rule{
 	{"title", isString, "a string"},
 	{"branch", isStringOrNil, "a branch"},
@@ -435,6 +512,27 @@ var taskRules = []rule{
 	{"proof", isStringOrNil, "an id"},
 	{"pr", isStringOrNil, "a URL"},
 	{"merged", isStringOrNil, "a commit"},
+	{"role", isStringOrNil, "a role name"},
+	{"workflow", isStringOrNil, "a workflow name"},
+	{"stage", isStringOrNil, "a workflow stage"},
+	{"handoff", isStringOrNil, "a handoff file"},
+	{"launch_id", isLaunchIDOrNil, "a hex launch id"},
+	{"successor", isStringOrNil, "a terminal"},
+	{"successor_uncertain", isStringOrNil, "a message"},
+	{"previous_stage", isStringOrNil, "a role name"},
+	{"previous_launch", isLaunchIDOrNil, "a hex launch id"},
+	{"orphan", isStringOrNil, "a terminal"},
+	{"orphan_workspace", isStringOrNil, "a workspace"},
+	{"uncertain", isStringOrNil, "a message"},
+	{"pending_launch", isStringOrNil, "an id"},
+	{"prompt_sha", isStringOrNil, "a hash"},
+	{"resumed_session", isStringOrNil, "a session id"},
+	{"agent_pid", isIntOrNil, "a pid"},
+	{"agent_program", isStringOrNil, "a program name"},
+	{"reviewed", isStringOrNil, "a flag"},
+	{"workflow_steps", isStringsOrNil, "a list of role names"},
+	{"workflow_mode", isStringOrNil, "single or separate"},
+	{"handoff_in", isStringOrNil, "a handoff file"},
 }
 
 var spaceRules = []rule{
