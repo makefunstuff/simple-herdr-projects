@@ -35,11 +35,11 @@ func herdrSpaces() ([]herdrSpace, error) {
 	if err != nil {
 		return nil, refuse("herdr-app ls: %s", reason(errOut, out))
 	}
-	var listed struct{ Spaces []herdrSpace }
-	if err := json.Unmarshal([]byte(out), &listed); err != nil {
-		return nil, refuse("herdr-app ls printed no JSON")
+	var listed struct{ Spaces *[]herdrSpace }
+	if err := json.Unmarshal([]byte(out), &listed); err != nil || listed.Spaces == nil {
+		return nil, refuse("herdr-app ls printed no space list")
 	}
-	return listed.Spaces, nil
+	return *listed.Spaces, nil
 }
 
 // openSpace is the space with this id, or nil when it is not open.

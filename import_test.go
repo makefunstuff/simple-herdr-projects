@@ -275,11 +275,22 @@ func TestImport(t *testing.T) {
 		f.shepherdr(map[string]any{"app": app}, roleSettings)
 		f.liveOldWorker()
 		f.ok("import")
-		f.fact("ls.json", map[string]any{"terminals": []any{map[string]any{"address": "t5", "state": "live",
+		f.fact("ls.json", map[string]any{"terminals": []any{map[string]any{"address": "t5", "state": "live", "pid": 1, "foreground": map[string]any{"pid": 2, "name": "claude"},
 			"labels": map[string]any{"herdr.role": "worker", "herdr.task": "APP-2"}}}})
 		f.ok("say", "APP-2", "carry on")
 		if !hasCall(f.calls("hc.log"), "send", "--", "t5", "carry on") {
 			t.Errorf("say did not reach the adopted worker: %v", f.calls("hc.log"))
+		}
+		// Its whole invocation, model flags and all, from its launch record.
+		f.ok("ask", "APP-2", "Which?")
+		invocation := []any{"claude", "--model", "example", "Work on APP-2"}
+		f.fact("ls.json", map[string]any{"terminals": []any{map[string]any{"address": "t5", "state": "live", "pid": 1,
+			"argv":       append([]any{"/usr/bin/bash", "-ic", "x", "/usr/bin/bash"}, invocation...),
+			"foreground": map[string]any{"pid": 2, "name": "claude", "argv": invocation},
+			"labels":     map[string]any{"herdr.role": "worker", "herdr.task": "APP-2"}}}})
+		f.ok("say", "APP-2", "use the model")
+		if !hasCall(f.calls("hc.log"), "send", "--", "t5", "use the model") {
+			t.Errorf("say did not reach the adopted worker with model flags: %v", f.calls("hc.log"))
 		}
 		f.commit(worktree, "more.txt", "more\n")
 		f.report(0, 0, 0)

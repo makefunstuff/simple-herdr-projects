@@ -10,6 +10,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -98,18 +99,38 @@ func fakeHC(state string, args []string) int {
 			return 1
 		}
 		reply := fact(state, "get.json")
+		if exists(filepath.Join(state, "waited")) {
+			if late := fact(state, "get_after_wait.json"); late != nil {
+				reply = late
+			}
+		}
+		if exists(filepath.Join(state, "keyed")) {
+			if late := fact(state, "get_after_keys.json"); late != nil {
+				reply = late
+			}
+		}
+		// get_sequence.json: replies in turn, the last one repeating.
+		if sequence, ok := fact(state, "get_sequence.json").([]any); ok && len(sequence) > 0 {
+			reply = sequence[0]
+			if len(sequence) > 1 {
+				data, _ := json.Marshal(sequence[1:])
+				_ = os.WriteFile(filepath.Join(state, "get_sequence.json"), data, 0o644)
+			}
+		}
 		if reply == nil {
 			reply = fakeTerminal(state, args[len(args)-1])
 		}
 		printJSON(reply)
-	case "label":
-		if exists(filepath.Join(state, "label_fails")) {
+	case "read":
+		if exists(filepath.Join(state, "read_fails")) {
+			// The terminal moves on meanwhile: later gets see get_after_wait.json.
+			_ = os.WriteFile(filepath.Join(state, "waited"), nil, 0o644)
+			fmt.Fprintln(os.Stderr, "read failed")
 			return 1
 		}
-		fmt.Println("{}")
-	case "read":
 		fmt.Println("screen")
 	case "wait":
+		_ = os.WriteFile(filepath.Join(state, "waited"), nil, 0o644)
 		_ = os.WriteFile(filepath.Join(state, "wait_done"), nil, 0o644)
 		if code := writeReport(state); code != 0 {
 			return code
@@ -122,6 +143,9 @@ func fakeHC(state string, args []string) int {
 			printJSON(map[string]any{"ended": false, "reason": "timeout", "turn": 0, "children": []any{}})
 		}
 	case "ls":
+		if exists(filepath.Join(state, "ls_slow")) {
+			time.Sleep(2 * time.Second)
+		}
 		wanted := map[string]string{}
 		for i, arg := range args {
 			if arg == "--label" && i+1 < len(args) {
@@ -130,16 +154,53 @@ func fakeHC(state string, args []string) int {
 			}
 		}
 		terminals := []any{}
+		var all []any
 		if listed := fact(state, "ls.json"); listed != nil {
-			all, _ := listed.(map[string]any)["terminals"].([]any)
-			for _, item := range all {
-				terminal, _ := item.(map[string]any)
-				if matchesLabels(terminal, wanted) {
-					terminals = append(terminals, terminal)
-				}
+			all, _ = listed.(map[string]any)["terminals"].([]any)
+		}
+		all = append(all, labelledTerminals(state)...)
+		for _, item := range all {
+			terminal, _ := item.(map[string]any)
+			address, _ := terminal["address"].(string)
+			if matchesLabels(terminal, wanted) && !exists(filepath.Join(state, "killed-"+address)) {
+				terminals = append(terminals, map[string]any{"address": terminal["address"], "state": terminal["state"]})
 			}
 		}
 		printJSON(map[string]any{"terminals": terminals})
+	case "keys":
+		_ = os.WriteFile(filepath.Join(state, "keyed"), nil, 0o644)
+		fmt.Println("{}")
+	case "label":
+		if exists(filepath.Join(state, "label_fails")) {
+			fmt.Fprintln(os.Stderr, "no such terminal")
+			return 1
+		}
+		if exists(filepath.Join(state, "track_labels")) {
+			// hc ls and get then list the terminal with its labels.
+			labels := map[string]any{}
+			for _, pair := range args[2:] {
+				key, value, _ := strings.Cut(pair, "=")
+				labels[key] = value
+			}
+			if strings.HasPrefix(fmt.Sprint(labels["herdr.role"]), "coordinator") {
+				labels["herdr.space"] = "sp-repo"
+			}
+			data, _ := json.Marshal(map[string]any{"address": args[1], "state": "live", "labels": labels})
+			_ = os.WriteFile(filepath.Join(state, "labelled-"+args[1]), data, 0o644)
+		}
+		fmt.Println("{}")
+	case "kill":
+		if exists(filepath.Join(state, "kill_fails")) {
+			fmt.Fprintln(os.Stderr, "terminal could not be stopped")
+			return 1
+		}
+		if exists(filepath.Join(state, "track_kills")) {
+			_ = os.WriteFile(filepath.Join(state, "killed-"+args[1]), nil, 0o644)
+		}
+		if exists(filepath.Join(state, "report_on_kill")) {
+			writeReport(state) // the reviewer publishes as it is stopped
+		}
+		fmt.Println("{}")
 	case "send":
 		if exists(filepath.Join(state, "send_fails")) {
 			fmt.Fprintln(os.Stderr, `{"error": {"kind": "blocked", "message": "blocked"}}`)
@@ -150,7 +211,9 @@ func fakeHC(state string, args []string) int {
 			return 1
 		}
 		if strings.HasPrefix(args[len(args)-1], "claude ") {
-			_ = os.WriteFile(filepath.Join(state, "claude-in-"+args[len(args)-2]), nil, 0o644)
+			address := args[len(args)-2]
+			_ = os.WriteFile(filepath.Join(state, "claude-in-"+address), nil, 0o644)
+			_ = os.WriteFile(filepath.Join(state, "claude-cmd-"+address), []byte(args[len(args)-1]), 0o644)
 		}
 		fmt.Println("{}")
 	default:
@@ -161,20 +224,154 @@ func fakeHC(state string, args []string) int {
 
 // fakeTerminal is what hc get says of a terminal: its ls.json entry, if it
 // has one, running Claude once a claude command was sent to it.
+// labelledTerminals are the terminals the fake hc label recorded.
+func labelledTerminals(state string) []any {
+	var terminals []any
+	paths, _ := filepath.Glob(filepath.Join(state, "labelled-*"))
+	for _, path := range paths {
+		var terminal map[string]any
+		data, _ := os.ReadFile(path)
+		if json.Unmarshal(data, &terminal) == nil {
+			terminals = append(terminals, terminal)
+		}
+	}
+	return terminals
+}
+
 func fakeTerminal(state, address string) map[string]any {
-	reply := map[string]any{"state": "live", "first_message": map[string]any{"sent": true}}
+	reply := map[string]any{"state": "live"}
+	if argv, _ := fact(state, "argv-"+address).([]any); len(argv) > 0 {
+		launched := slices.Clone(argv)
+		data, _ := os.ReadFile(filepath.Join(state, "tasks-"+address))
+		for _, line := range strings.Split(strings.TrimSpace(string(data)), "\n") {
+			var task []string
+			if json.Unmarshal([]byte(line), &task) == nil && len(task) == 1 {
+				launched = append(launched, task[0])
+			}
+		}
+		reply["argv"] = launched
+		words, _ := asStrings(argv)
+		words = fakeEffectiveArgv(words)
+		if exists(filepath.Join(state, "node_then_pi")) && len(launched) > len(argv) {
+			// pi, a node script: node and its script first, then its own title.
+			seen := filepath.Join(state, "node-seen-"+address)
+			if exists(seen) {
+				words = []string{"pi"}
+			} else if script, err := exec.LookPath("pi"); err == nil {
+				words = []string{"node", script, fmt.Sprint(launched[len(launched)-1])}
+			}
+			_ = os.WriteFile(seen, nil, 0o644)
+		}
+		if exists(filepath.Join(state, "wrapper_execs_pi")) && len(launched) > len(argv) {
+			// A wrapper script that ran exec pi "$@".
+			words = []string{"pi", fmt.Sprint(launched[len(launched)-1])}
+		}
+		if exists(filepath.Join(state, "title_rewrite")) && len(words) > 0 {
+			// After the first read the agent shows only its own name, as Pi does.
+			seen := filepath.Join(state, "title-seen-"+address)
+			if exists(seen) {
+				words = words[:1]
+			}
+			_ = os.WriteFile(seen, nil, 0o644)
+		}
+		if len(words) > 0 {
+			reply["pid"] = 1
+			reply["foreground"] = map[string]any{"pid": 2, "name": filepath.Base(words[0]), "argv": words}
+		}
+	}
+	if address == "t10" && exists(filepath.Join(state, "reviewer_shell")) {
+		reply["state"] = "live"
+		reply["pid"] = 1
+		reply["foreground"] = map[string]any{"pid": 1, "name": "bash"}
+		if exists(filepath.Join(state, "reviewer_acked")) {
+			reply["first_message"] = map[string]any{"sent": true}
+		}
+	}
+	if address == "t10" && exists(filepath.Join(state, "reviewer_ack_lost")) {
+		// The first read shows a delivered reviewer; later ones a failed message.
+		seen := filepath.Join(state, "reviewer-read")
+		if exists(seen) {
+			reply["first_message"] = map[string]any{"sent": false}
+		}
+		_ = os.WriteFile(seen, nil, 0o644)
+	}
+	if address == "t10" && exists(filepath.Join(state, "reviewer_then_empty")) {
+		// The first read shows the reviewer; later ones an empty reply.
+		seen := filepath.Join(state, "reviewer-read")
+		if exists(seen) {
+			return map[string]any{}
+		}
+		_ = os.WriteFile(seen, nil, 0o644)
+	}
+	if address == "t10" && exists(filepath.Join(state, "reviewer_fail_then_quiet")) {
+		// Delivered; then finished with a failed message as the report lands;
+		// then finished with no record of the failure.
+		reads := filepath.Join(state, "reviewer-reads")
+		data, _ := os.ReadFile(reads)
+		_ = os.WriteFile(reads, append(data, '.'), 0o644)
+		switch {
+		case len(data) == 1:
+			writeReport(state)
+			return map[string]any{"state": "finished", "first_message": map[string]any{"sent": false}}
+		case len(data) > 1:
+			return map[string]any{"state": "finished"}
+		}
+	}
+	if address == "t10" && exists(filepath.Join(state, "reviewer_exited")) {
+		reply["state"] = "finished"
+	}
 	listed, _ := fact(state, "ls.json").(map[string]any)
 	all, _ := listed["terminals"].([]any)
-	for _, item := range all {
+	for _, item := range append(labelledTerminals(state), all...) {
 		if terminal, _ := item.(map[string]any); terminal["address"] == address {
 			for key, value := range terminal {
 				reply[key] = value
 			}
 		}
 	}
-	if exists(filepath.Join(state, "claude-in-"+address)) {
-		reply["foreground"] = map[string]any{"pid": 2, "name": "claude"}
-		reply["status"] = map[string]any{"app": "claude-code"}
+	slowClaude := exists(filepath.Join(state, "claude_slow")) && !exists(filepath.Join(state, "claude-ready"))
+	if exists(filepath.Join(state, "claude-in-"+address)) && !slowClaude {
+		if exitAt, ok := fact(state, "claude_exits_at").(float64); ok {
+			countPath := filepath.Join(state, "claude-gets-"+address)
+			data, _ := os.ReadFile(countPath)
+			count := len(data) + 1
+			_ = os.WriteFile(countPath, append(data, '.'), 0o644)
+			if float64(count) >= exitAt {
+				_ = os.Remove(filepath.Join(state, "claude-in-"+address))
+			}
+		}
+	}
+	if exists(filepath.Join(state, "claude-in-"+address)) && !slowClaude {
+		if exists(filepath.Join(state, "claude_conflict")) {
+			reply["foreground"] = map[string]any{"pid": 2, "name": "nu"}
+		} else {
+			front := map[string]any{"pid": 2, "name": "claude"}
+			// claude_pid.json: an older hc's reply, with no argv and this pid.
+			if pid, ok := fact(state, "claude_pid.json").(map[string]any); ok {
+				front["pid"] = pid["pid"]
+				reply["foreground"] = front
+			} else if cmd, err := os.ReadFile(filepath.Join(state, "claude-cmd-"+address)); err == nil {
+				words := strings.Fields(string(cmd))
+				argv := make([]any, len(words))
+				for i, w := range words {
+					argv[i] = w
+				}
+				front["argv"] = argv
+			}
+			reply["foreground"] = front
+		}
+		status := map[string]any{"app": "claude-code"}
+		if exists(filepath.Join(state, "claude_blocked")) {
+			status["state"] = "blocked"
+		}
+		reply["status"] = status
+	}
+	if exists(filepath.Join(state, "null_ack")) {
+		reply["first_message"] = nil
+	}
+	if address == "t11" && exists(filepath.Join(state, "successor_exits")) {
+		reply["state"] = "finished"
+		reply["first_message"] = map[string]any{"sent": false}
 	}
 	// Unless a fixture scripts a status, a completed default report means done.
 	explicit := false
@@ -213,7 +410,12 @@ func fakeApp(state string, args []string) int {
 	if args[0] == "ls" {
 		listed := fact(state, "spaces.json")
 		if listed == nil {
-			listed = map[string]any{"spaces": []any{map[string]any{"id": "sp-test"}}}
+			// A task's space is open until closed.
+			spaces := []any{}
+			if !exists(filepath.Join(state, "closed-sp-test")) {
+				spaces = append(spaces, map[string]any{"id": "sp-test"})
+			}
+			listed = map[string]any{"spaces": spaces}
 		}
 		printJSON(listed)
 		return 0
@@ -224,8 +426,19 @@ func fakeApp(state string, args []string) int {
 	}
 	switch {
 	case args[1] == "tab.new" && strings.Contains(args[2], `"name":"Assistant"`):
-		fmt.Println(`{"space": "sp-repo", "tab": "tb-assistant", "terminal": "t20"}`)
+		if exists(filepath.Join(state, "app_slow")) {
+			time.Sleep(time.Second)
+		}
+		address := "t20"
+		if exists(filepath.Join(state, "assistant_started")) {
+			address = "t21"
+		} else {
+			_ = os.WriteFile(filepath.Join(state, "assistant_started"), nil, 0o644)
+		}
+		fakeLaunch(state, address, args[2])
+		printJSON(map[string]any{"space": "sp-repo", "tab": "tb-assistant", "terminal": address})
 	case args[1] == "tab.new" && strings.Contains(args[2], `"name":"Review"`):
+		fakeLaunch(state, "t10", args[2])
 		return fakeReviewer(state, args[2])
 	case args[1] == "tab.new" && exists(filepath.Join(state, "tabs_fail")):
 		fmt.Println(`{"error": "no such space"}`)
@@ -241,11 +454,61 @@ func fakeApp(state string, args []string) int {
 		} else {
 			fmt.Printf("{\"space\": \"sp-test\", \"tab\": \"tb-%s\", \"terminal\": \"t-%s\"}\n", named.Name, named.Name)
 		}
+	case args[1] == "tab.new":
+		if exists(filepath.Join(state, "tab_missing_terminal")) {
+			fmt.Println(`{"space": "sp-test"}`)
+		} else if exists(filepath.Join(state, "tab_error_with_terminal")) {
+			fmt.Println(`{"space": "sp-test", "terminal": "t11", "error": "partial tab"}`)
+			return 1
+		} else {
+			// Each successor agent gets its own terminal: t11, then t12, ...
+			address := "t11"
+			if strings.Contains(args[2], `"argv"`) {
+				counter := filepath.Join(state, "step-tabs")
+				data, _ := os.ReadFile(counter)
+				_ = os.WriteFile(counter, append(data, '.'), 0o644)
+				address = fmt.Sprintf("t%d", 11+len(data))
+			}
+			fakeLaunch(state, address, args[2])
+			reply := map[string]any{"space": "sp-test", "tab": "tb-step", "terminal": address}
+			if exists(filepath.Join(state, "launch_acked")) {
+				reply["first_message"] = map[string]any{"sent": true}
+			}
+			printJSON(reply)
+		}
 	case args[1] == "space.new" && strings.Contains(args[2], `"argv"`):
+		_ = os.Remove(filepath.Join(state, "closed-sp-test")) // a new launch opens it again
+		fakeLaunch(state, "t9", args[2])
 		if exists(filepath.Join(state, "app_slow")) {
 			time.Sleep(2 * time.Second)
 		}
-		fmt.Println(`{"space": "sp-test", "tab": "tb-test", "terminal": "t9"}`)
+		if exists(filepath.Join(state, "lost_reply")) {
+			fmt.Println("garbled reply")
+			return 0
+		}
+		if exists(filepath.Join(state, "lost_reply_error")) {
+			fmt.Println("garbled error reply")
+			return 1
+		}
+		if exists(filepath.Join(state, "error_with_terminal")) {
+			fmt.Println(`{"space": "sp-test", "terminal": "t9", "error": "partial failure"}`)
+			return 1
+		}
+		if exists(filepath.Join(state, "workspace_only_error")) {
+			fmt.Println(`{"space": "sp-test", "error": "partial workspace"}`)
+			return 1
+		}
+		if exists(filepath.Join(state, "loud_failure")) {
+			fmt.Fprintln(os.Stderr, "herdr-app: TOKEN=placeholder")
+			return 1
+		}
+		if exists(filepath.Join(state, "missing_workspace")) {
+			fmt.Println(`{"tab": "tb-test", "terminal": "t9"}`)
+		} else if exists(filepath.Join(state, "launch_acked")) {
+			fmt.Println(`{"space": "sp-test", "tab": "tb-test", "terminal": "t9", "first_message": {"sent": true}}`)
+		} else {
+			fmt.Println(`{"space": "sp-test", "tab": "tb-test", "terminal": "t9"}`)
+		}
 	case args[1] == "space.new":
 		fmt.Println(`{"space": "sp-repo", "tab": "tb-repo", "terminal": "t1"}`)
 	case args[1] == "space.close":
@@ -257,10 +520,69 @@ func fakeApp(state string, args []string) int {
 	return 0
 }
 
-// fakeClose notes a space closed while its folder was still there.
+// fakeLaunch notes the argv an agent's tab runs and its task, for hc get to
+// report: like herdr-app, the task is the agent's last argument.
+func fakeLaunch(state, address, payload string) {
+	var tab struct {
+		Argv []string
+		Task string
+	}
+	if json.Unmarshal([]byte(payload), &tab) == nil && tab.Task != "" {
+		data, _ := json.Marshal(tab.Argv)
+		_ = os.WriteFile(filepath.Join(state, "argv-"+address), data, 0o644)
+		if !exists(filepath.Join(state, "promptless")) {
+			// Tests launch several agents into the same fake address.
+			logCall(filepath.Join(state, "tasks-"+address), []string{tab.Task})
+		}
+	}
+}
+
+// fakeEffectiveArgv simulates env running the command after its options.
+func fakeEffectiveArgv(words []string) []string {
+	if len(words) == 0 || filepath.Base(words[0]) != "env" {
+		return words
+	}
+	words = words[1:]
+	afterDD := false
+	for len(words) > 0 {
+		arg := words[0]
+		if arg == "--" {
+			words = words[1:]
+			afterDD = true
+			continue
+		}
+		if afterDD {
+			if strings.Contains(arg, "=") && !strings.HasPrefix(arg, "-") {
+				words = words[1:]
+				continue
+			}
+			return words
+		}
+		if arg == "-u" || arg == "--unset" || arg == "-C" || arg == "--chdir" {
+			if len(words) < 2 {
+				return nil
+			}
+			words = words[2:]
+			continue
+		}
+		if strings.Contains(arg, "=") && !strings.HasPrefix(arg, "-") {
+			words = words[1:]
+			continue
+		}
+		if strings.HasPrefix(arg, "-") {
+			words = words[1:]
+			continue
+		}
+		return words
+	}
+	return nil
+}
+
+// fakeClose notes a space closed, and whether its folder was still there.
 func fakeClose(state, payload string) {
 	var closing struct{ ID string }
 	_ = json.Unmarshal([]byte(payload), &closing)
+	_ = os.WriteFile(filepath.Join(state, "closed-"+closing.ID), nil, 0o644)
 	listed, _ := fact(state, "spaces.json").(map[string]any)
 	spaces, _ := listed["spaces"].([]any)
 	for _, item := range spaces {
@@ -500,8 +822,9 @@ func (f *fixture) writeConfig(text string) {
 
 func (f *fixture) worker(id string) {
 	f.fact("ls.json", map[string]any{"terminals": []any{map[string]any{
-		"address": "t9", "state": "live", "created_ms": 1,
-		"labels": map[string]any{"herdr.role": "worker", "herdr.task": id},
+		"address": "t9", "state": "live", "created_ms": 1, "pid": 1,
+		"foreground": map[string]any{"pid": 2, "name": "pi"},
+		"labels":     map[string]any{"herdr.role": "worker", "herdr.task": id},
 	}}})
 }
 
@@ -527,6 +850,23 @@ func TestSpaceStart(t *testing.T) {
 		if !hasCall(f.calls("hc.log"), "label", "t20", "herdr.role=coordinator") {
 			t.Errorf("the Assistant was not labelled: %v", f.calls("hc.log"))
 		}
+	})
+
+	t.Run("an Assistant without its brief is stopped and can be started again", func(t *testing.T) {
+		f := newFixture(t)
+		f.makeSpace("work")
+		f.fact("get.json", map[string]any{"state": "live", "pid": 1,
+			"foreground": map[string]any{"pid": 1, "name": "bash"}, "first_message": map[string]any{"sent": false}})
+		if got := f.refused("space", "start", "work"); !strings.Contains(got, "first message was not sent") {
+			t.Fatalf("failed Assistant launch: %s", got)
+		}
+		if !hasCall(f.calls("hc.log"), "kill", "t20") || len(f.sent("t20")) != 0 {
+			t.Fatal("Assistant was not stopped safely")
+		}
+		if err := os.Remove(filepath.Join(f.state, "get.json")); err != nil {
+			t.Fatal(err)
+		}
+		f.ok("space", "start", "work")
 	})
 
 	t.Run("Assistant tab does not take focus; failed label or deliver kills it", func(t *testing.T) {
@@ -597,7 +937,7 @@ func TestSpaceStart(t *testing.T) {
 		}}})
 		out := f.ok("space", "start")
 		wantIn(t, out, "space home: its Assistant is in t20")
-		wantIn(t, out, "space my-app: its Assistant is in t20")
+		wantIn(t, out, "space my-app: its Assistant is in t21")
 	})
 }
 
@@ -1116,6 +1456,28 @@ worktree: %s
 		}
 	})
 
+	t.Run("done during a launch closes the unpublished workspace", func(t *testing.T) {
+		f := newFixture(t)
+		f.makeSpace("work")
+		id := f.addTask("Cancelled during launch")
+		f.fact("app_slow", true)
+		starting := f.startBackground("start", id)
+		deadline := time.Now().Add(time.Second)
+		for countLaunches(f.calls("app.log")) == 0 && time.Now().Before(deadline) {
+			time.Sleep(10 * time.Millisecond)
+		}
+		f.ok("done", id)
+		if got := f.waitBackground(starting); got.code != 1 || !strings.Contains(got.stderr, "changed during launch") {
+			t.Fatalf("start after cancellation: %+v", got)
+		}
+		if got := f.header(id); got["status"] != "done" || got["workspace"] != nil {
+			t.Errorf("cancelled launch was published: %v", got)
+		}
+		if !hasCall(f.calls("app.log"), "do", "space.close", `{"confirmed":true,"id":"sp-test"}`) {
+			t.Error("new workspace was not closed")
+		}
+	})
+
 	t.Run("two ticks do not start the same task twice", func(t *testing.T) {
 		f := newFixture(t)
 		f.makeSpace("work")
@@ -1309,53 +1671,46 @@ worktree: %s
 		}
 	})
 
-	t.Run("a first message that did not go in is read then retried", func(t *testing.T) {
+	t.Run("a late first message is checked without a raw send", func(t *testing.T) {
 		f := newFixture(t)
 		f.makeSpace("work")
 		id := f.addTask("Add a search box")
 		f.fact("get.json", map[string]any{"state": "live", "first_message": map[string]any{"sent": false, "reason": "timeout"}})
+		f.fact("get_after_wait.json", map[string]any{"state": "live", "pid": 1,
+			"foreground":    map[string]any{"pid": 2, "name": "pi", "argv": []any{"pi"}},
+			"first_message": map[string]any{"sent": true}})
 		f.ok("start", id)
-		calls := f.calls("hc.log")
-		var sendIndex = -1
-		for i, call := range calls {
-			if call[0] == "send" {
-				if sendIndex >= 0 {
-					t.Fatalf("more than one send")
-				}
-				sendIndex = i
-				if call[1] != "--" || call[2] != "t9" {
-					t.Errorf("send %v", call)
-				}
-				taskFile := strings.Replace(f.taskPath(id), f.home, "~", 1)
-				if !strings.Contains(call[3], taskFile) {
-					t.Errorf("send text %q lacks %q", call[3], taskFile)
-				}
-			}
+		if calls := f.calls("hc.log"); !hasCall(calls, "read", "t9") || !hasCall(calls, "wait", "t9", "--timeout", "1") {
+			t.Errorf("first-message checks: %v", calls)
 		}
-		if sendIndex < 0 {
-			t.Fatalf("no send in %v", calls)
-		}
-		if !hasCall(calls[:sendIndex], "read") {
-			t.Error("no read before the send")
-		}
-		if !hasCall(calls[:sendIndex], "get") {
-			t.Error("no get before the send")
-		}
-		if status := f.header(id)["status"]; status != "working" {
-			t.Errorf("status %v", status)
+		if got := f.sent("t9"); len(got) > 0 {
+			t.Errorf("unexpected terminal send: %v", got)
 		}
 	})
 
-	t.Run("a null first message is not resent", func(t *testing.T) {
+	t.Run("a null acknowledgement is no record", func(t *testing.T) {
 		f := newFixture(t)
 		f.makeSpace("work")
+		// With the agent in front and the prompt in its launch, it is delivered.
+		f.fact("null_ack", true)
+		delivered := f.addTask("Delivered")
+		f.ok("start", delivered)
+		if got := f.sent("t9"); len(got) > 0 {
+			t.Errorf("unexpected terminal send: %v", got)
+		}
+		f.unset("null_ack")
 		id := f.addTask("Add a search box")
 		f.fact("get.json", map[string]any{"state": "live", "first_message": nil})
-		f.ok("start", id)
+		if got := f.refused("start", id); !strings.Contains(got, "no evidence") {
+			t.Errorf("%q", got)
+		}
 		for _, call := range f.calls("hc.log") {
 			if call[0] == "send" {
 				t.Errorf("unexpected send %v", call)
 			}
+		}
+		if status := f.header(id)["status"]; status != "todo" {
+			t.Errorf("status %v", status)
 		}
 	})
 

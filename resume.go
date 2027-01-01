@@ -19,10 +19,13 @@ import (
 // session back.
 type agentTab struct {
 	who      string   // "space work's Assistant" or a task id
+	taskID   string   // the task, when this is a worker tab
+	launchID string   // the task launch this tab belongs to
 	terminal string   // its hc address
 	folder   string   // where its agent ran, so where Claude kept the session
 	argv     []string // the role's argv
 	opening  string   // how the session's first prompt starts
+	ready    bool     // leave it awaiting acceptance if a session is missing
 	message  string   // what it is told once it is back
 }
 
@@ -63,10 +66,13 @@ func resumeCmd(raw []string) error {
 			failed = true
 			continue
 		}
-		program := foreground(reply)
-		if program == "" {
+		if bareShell(reply) {
 			bare = append(bare, tab)
 			continue
+		}
+		program := foreground(reply)
+		if program == "" {
+			program = "a program hc does not name"
 		}
 		if status, _ := reply["status"].(map[string]any); program == "claude" || status["app"] == "claude-code" {
 			agentIn[tab.who] = tab.terminal
@@ -80,7 +86,14 @@ func resumeCmd(raw []string) error {
 		}
 		session, err := sessionFor(tab.folder, tab.opening)
 		if err != nil {
-			fmt.Printf("%s: could not: %v\n", tab.who, err)
+			advice := "close the bare tab, set the task to todo and run shp start " + tab.who
+			if tab.ready {
+				advice = "leave this ready task awaiting acceptance; run shp reopen " + tab.who + " only if it needs more work"
+			} else if strings.HasPrefix(tab.who, "space ") {
+				name := strings.TrimSuffix(strings.TrimPrefix(tab.who, "space "), "'s Assistant")
+				advice = "close the bare Assistant tab and run shp space start " + name
+			}
+			fmt.Printf("%s: could not: %v; %s\n", tab.who, err, advice)
 			failed = true
 			continue
 		}
@@ -118,34 +131,81 @@ func resumeCmd(raw []string) error {
 // of the tasks that resume, by the labels shp gave them. A task that should
 // resume but has no terminal is named, and failed reports it.
 func agentTabs() (tabs []agentTab, failed bool, err error) {
-	cfg, err := config()
-	if err != nil {
-		return nil, false, err
-	}
 	found, err := spaces()
 	if err != nil {
 		return nil, false, err
+	}
+	folderCount := map[string]int{}
+	workspaceCount := map[string]int{}
+	for _, s := range found {
+		folderCount[expand(s.head.text("folder"))]++
+		if workspace := s.head.text("herdr_space"); workspace != "" {
+			workspaceCount[workspace]++
+		}
 	}
 	for _, s := range found {
 		workspace := s.head.text("herdr_space")
 		if workspace == "" {
 			continue
 		}
-		alive, err := liveTerminals("herdr.role=coordinator", "herdr.space="+workspace)
+		if why := assistantUnsettled(s.name); why != "" {
+			fmt.Printf("space %s's Assistant: could not: %s\n", s.name, why)
+			failed = true
+			continue
+		}
+		labelled, legacy, err := coordinatorTerminals(workspace, s.name)
 		if err != nil {
 			return nil, false, err
 		}
-		argv := s.head.words("coordinator")
-		if len(argv) == 0 {
-			argv = cfg.words("coordinator")
+		newAssistant := true
+		alive := labelled
+		if len(alive) == 0 && len(legacy) > 0 {
+			if workspaceCount[workspace] > 1 {
+				fmt.Printf("space %s's Assistant: could not: its terminal in %s has no space label and is ambiguous; run shp space start %s after closing it\n", s.name, workspace, s.name)
+				failed = true
+				continue
+			}
+			alive, newAssistant = legacy, false
+		}
+		if len(alive) == 0 {
+			continue
+		}
+		folder := expand(s.head.text("folder"))
+		argv, ok, err := readArgvFile(assistantArgvPath(s.name))
+		if err != nil {
+			fmt.Printf("space %s's Assistant: could not: %v\n", s.name, err)
+			failed = true
+			continue
+		}
+		opening := "You are the Assistant for" // legacy sessions, when unambiguous
+		if ok || newAssistant || folderCount[folder] > 1 {
+			opening = "You are the Assistant for the space " + s.name + ","
+		}
+		if !ok {
+			if newAssistant {
+				fmt.Printf("space %s's Assistant: could not: its labelled terminal %s has no saved argv; close it and run shp space start %s\n", s.name, alive[0], s.name)
+				failed = true
+				continue
+			}
+			// Legacy Assistant: its space override or the coordinator config.
+			argv = s.head.words("coordinator")
+			if len(argv) == 0 {
+				cfg, err := config()
+				if err != nil {
+					fmt.Printf("space %s's Assistant: could not: %v\n", s.name, err)
+					failed = true
+					continue
+				}
+				argv = cfg.words("coordinator")
+			}
 		}
 		for _, terminal := range alive {
 			tabs = append(tabs, agentTab{
 				who:      "space " + s.name + "'s Assistant",
 				terminal: terminal,
-				folder:   expand(s.head.text("folder")),
+				folder:   folder,
 				argv:     argv,
-				opening:  "You are the Assistant for", // the start of every Assistant guide shp has given
+				opening:  opening,
 				message:  fmt.Sprintf("%s Check your space with shp list --space %s and re-run what was in flight.", restarted, s.name),
 			})
 		}
@@ -160,7 +220,29 @@ func agentTabs() (tabs []agentTab, failed bool, err error) {
 		if !resumeStatuses[status] {
 			continue
 		}
-		alive, err := liveTerminals("herdr.role=worker", "herdr.task="+t.id)
+		labels := []string{"herdr.role=worker", "herdr.task=" + t.id}
+		opening := "You are the worker for task " + t.id + " "
+		if launch := t.head.text("launch_id"); launch != "" {
+			opening = workerOpening(t, launch)
+		}
+		separate, err := taskSeparate(t)
+		if err != nil {
+			fmt.Printf("%s: could not: %v\n", t.id, err)
+			failed = true
+			continue
+		}
+		if separate && t.head.text("stage") != "" {
+			labels = []string{"herdr.stage=" + t.head.text("stage"), "herdr.task=" + t.id}
+			if launch := t.head.text("launch_id"); launch != "" {
+				labels = append(labels, "herdr.launch="+launch)
+			}
+			if launch := t.head.text("launch_id"); launch != "" {
+				opening = stageOpening(t, t.head.text("stage"), launch)
+			} else {
+				opening = "You are the " + t.head.text("stage") + " for task " + t.id + " "
+			}
+		}
+		alive, err := liveTerminals(labels...)
 		if err != nil {
 			return nil, false, err
 		}
@@ -169,45 +251,79 @@ func agentTabs() (tabs []agentTab, failed bool, err error) {
 			failed = true
 			continue
 		}
-		argv := t.head.words("agent")
-		if len(argv) == 0 {
-			// The space's worker is the next choice: a space that will not
-			// read must not quietly fall back to the global worker, which
-			// could run the wrong agent. Skip this task and say so.
-			_, spaceHead, _, err := loadSpace(t.space)
-			if err != nil {
-				fmt.Printf("%s: could not: its space %s will not read: %v\n", t.id, t.space, err)
-				failed = true
-				continue
-			}
-			argv = spaceHead.words("worker")
+		if err := launchConfirmed(t); err != nil {
+			fmt.Printf("%s: could not: %v\n", t.id, err)
+			failed = true
+			continue
 		}
-		if len(argv) == 0 {
-			argv = cfg.words("worker")
+		// A space that will not read is the person's to fix before anything
+		// is typed into its workers.
+		if _, _, _, err := loadSpace(t.space); err != nil {
+			fmt.Printf("%s: could not: its space %s will not read: %v\n", t.id, t.space, err)
+			failed = true
+			continue
 		}
-		message := fmt.Sprintf("%s Check task %s with shp show %s and re-run what was in flight.", restarted, t.id, t.id)
-		if status != "working" || paused(t.head.text("step")) {
-			message = fmt.Sprintf("%s Task %s waits for the person: stay paused and do nothing.", restarted, t.id)
+		argv, err := taskArgv(t)
+		if err != nil {
+			fmt.Printf("%s: could not: %v\n", t.id, err)
+			failed = true
+			continue
 		}
 		for _, terminal := range alive {
 			tabs = append(tabs, agentTab{
 				who:      t.id,
+				taskID:   t.id,
+				launchID: t.head.text("launch_id"),
+				ready:    status == "ready",
 				terminal: terminal,
 				folder:   expand(t.head.text("worktree")),
 				argv:     argv,
-				opening:  "You are the worker for task " + t.id + " ", // the worker guide's first words
-				message:  message,
+				opening:  opening, // the current stage guide's first words
+				message:  resumeMessage(t),
 			})
 		}
 	}
 	return tabs, failed, nil
 }
 
-// bareShell reports whether only the shell itself is in front, as after
-// the agent wrapped in bash -ic exits: a live terminal, no agent.
+// resumeMessage is what a resumed task's agent is told, from its latest state.
+func resumeMessage(t task) string {
+	if t.head.text("status") != "working" || paused(t.head.text("step")) || len(t.head.list("asks")) > 0 {
+		return fmt.Sprintf("%s Task %s waits for the person: stay paused and do nothing.", restarted, t.id)
+	}
+	return fmt.Sprintf("%s Check task %s with shp show %s and re-run what was in flight.", restarted, t.id, t.id)
+}
+
+// bareShell reports a live terminal whose own process is a recognized shell.
 func bareShell(reply map[string]any) bool {
+	if reply["state"] != "live" {
+		return false
+	}
 	front, _ := reply["foreground"].(map[string]any)
-	return front != nil && front["pid"] != nil && front["pid"] == reply["pid"]
+	if front == nil {
+		return false
+	}
+	name, _ := front["name"].(string)
+	pid := foregroundPID(reply)
+	shellPID, _ := front["pid"].(float64)
+	termPID, _ := reply["pid"].(float64)
+	return shellProgram(name) && pid > 0 && shellPID == termPID && shellPID > 0
+}
+
+// shellIdentity is the name and PID of the program in a terminal's front.
+func shellIdentity(reply map[string]any) (string, int) {
+	front, _ := reply["foreground"].(map[string]any)
+	name, _ := front["name"].(string)
+	return name, foregroundPID(reply)
+}
+
+// posixShell reports a shell that reads shellLine's quoting as argv.
+func posixShell(name string) bool {
+	switch filepath.Base(name) {
+	case "bash", "sh", "dash", "zsh", "ksh", "ash", "mksh", "yash":
+		return true
+	}
+	return false
 }
 
 // foreground is the program running in a terminal's shell, empty only when
@@ -299,14 +415,50 @@ func messageText(content json.RawMessage) string {
 // Claude to come up and tells it what happened.
 func resume(tab agentTab, session string) error {
 	if len(tab.argv) == 0 || filepath.Base(tab.argv[0]) != "claude" {
-		return refuse("its argv %q is not claude, which alone resumes a session", tab.argv)
+		return refuse("its agent is not claude, which alone resumes a session")
 	}
 	if !slices.ContainsFunc(tab.argv, func(arg string) bool { return arg == "--model" || strings.HasPrefix(arg, "--model=") }) {
-		return refuse("its argv %q has no --model", tab.argv) // it would run on the default model
+		return refuse("its agent has no --model") // it would run on the default model
+	}
+	if tab.taskID != "" {
+		// Held throughout, so no handoff, ask or pause changes the task's
+		// owner or state between these checks and the restart message.
+		unlock, err := lockTaskFile(tab.taskID, "routing", true)
+		if err != nil {
+			return err
+		}
+		defer unlock()
+		current, err := loadTask(tab.taskID)
+		if err != nil {
+			return err
+		}
+		if err := tabOwnsTask(tab, current); err != nil {
+			return err
+		}
+		owner, err := currentTerminal(tab.taskID)
+		if err != nil || owner != tab.terminal {
+			return refuse("%s is not task %s's one current terminal; not resuming into it", tab.terminal, tab.taskID)
+		}
+	}
+	beforeResume, err := hcJSON("get", tab.terminal)
+	if err != nil {
+		return refuse("could not check %s before resuming: %v", tab.terminal, err)
+	}
+	shell, shellPID := shellIdentity(beforeResume)
+	if !bareShell(beforeResume) || !posixShell(shell) {
+		return refuse("%s is not a bare POSIX shell; not resuming into it", tab.terminal)
 	}
 	// A half-typed line would prefix the command, so clear it first.
 	if _, err := hc("keys", tab.terminal, "ctrl+e", "ctrl+u"); err != nil {
 		return err
+	}
+	again, err := hcJSON("get", tab.terminal)
+	if err != nil {
+		return refuse("could not recheck %s before resuming: %v", tab.terminal, err)
+	}
+	againShell, againPID := shellIdentity(again)
+	if !bareShell(again) || againShell != shell || againPID != shellPID {
+		return refuse("%s changed before the resume command; not typing into it", tab.terminal)
 	}
 	command := append(slices.Clone(tab.argv), "--resume", session)
 	if _, err := hc("send", "--", tab.terminal, shellLine(command)); err != nil {
@@ -318,17 +470,82 @@ func resume(tab agentTab, session string) error {
 		return refuse("typed the resume of %s, but %v; it was not told of the restart", session, err)
 	}
 	_, _ = hcJSON("wait", tab.terminal, "--timeout", "60") // a resume still loading only delays the message
-	reply, err := hcJSON("get", tab.terminal)
+	resumed, err := verifyResumedForeground(tab, session, true, 0)
 	if err != nil {
-		return refuse("typed the resume of %s, but %v; it was not told of the restart", session, err)
+		return err
+	}
+	pid := foregroundPID(resumed)
+	message := tab.message
+	if tab.taskID != "" {
+		// Record the resumed owner before anything else can fail, so answers
+		// reach it once a startup dialog is cleared.
+		if _, err := update(tab.taskID, func(cur *task) error {
+			if err := tabOwnsTask(tab, *cur); err != nil {
+				return err
+			}
+			message = resumeMessage(*cur)
+			cur.head.set("resumed_session", session)
+			name, _ := shellIdentity(resumed)
+			setAgent(&cur.head, pid, name)
+			return nil
+		}); err != nil {
+			return refuse("it is back on %s, but its session could not be recorded: %v", session, err)
+		}
+	}
+	// The last read before typing: the same session and process, and no
+	// dialog in front.
+	reply, err := verifyResumedForeground(tab, session, true, pid)
+	if err != nil {
+		return err
 	}
 	if status, _ := reply["status"].(map[string]any); status["app"] != "claude-code" || status["state"] == "blocked" {
-		return refuse("typed the resume of %s, but Claude is gone or waits on a dialog; it was not told of the restart", session)
+		return refuse("it is back on %s, but Claude is gone or waits on a dialog; it was not told of the restart", session)
 	}
-	if _, err := hc("send", "--", tab.terminal, tab.message); err != nil {
+	if _, err := hc("send", "--", tab.terminal, message); err != nil {
 		return refuse("it is back on %s, but was not told of the restart: %v", session, err)
 	}
 	return nil
+}
+
+// tabOwnsTask checks a resumed tab still belongs to its task's current launch
+// and that the task still resumes.
+func tabOwnsTask(tab agentTab, t task) error {
+	if tab.launchID != "" && t.head.text("launch_id") != tab.launchID {
+		return refuse("task %s changed owner; %s was not resumed", tab.taskID, tab.terminal)
+	}
+	if !resumeStatuses[t.head.text("status")] {
+		return refuse("task %s is now %s; %s was not resumed", tab.taskID, t.head.text("status"), tab.terminal)
+	}
+	return launchConfirmed(t)
+}
+
+// verifyResumedForeground reads the terminal and checks it runs the resumed
+// session: by argv, or, when hc omits argv after shp's own typed command, by
+// name and app. A nonzero pid must match too.
+func verifyResumedForeground(tab agentTab, session string, startedBare bool, pid int) (map[string]any, error) {
+	reply, err := hcJSON("get", tab.terminal)
+	if err != nil {
+		return nil, err
+	}
+	if pid > 0 && foregroundPID(reply) != pid {
+		return nil, refuse("%s is no longer running the resumed session; it was not told of the restart", tab.terminal)
+	}
+	ok := agent{argv: tab.argv, folder: tab.folder, resumedSession: session}.runsIn(reply)
+	if !ok && startedBare && reply["state"] == "live" {
+		front, _ := reply["foreground"].(map[string]any)
+		status, _ := reply["status"].(map[string]any)
+		name, _ := front["name"].(string)
+		_, hasArgv := front["argv"]
+		// Older hc replies may omit argv; a verified shell-to-Claude transition
+		// of our own typed command is positive evidence, from a real process
+		// other than the shell.
+		ok = !hasArgv && name == filepath.Base(tab.argv[0]) && status["app"] == "claude-code" &&
+			foregroundPID(reply) > 0 && front["pid"] != reply["pid"]
+	}
+	if !ok {
+		return nil, refuse("typed the resume of %s, but %s is not running the resumed session; it was not told of the restart", session, tab.terminal)
+	}
+	return reply, nil
 }
 
 // awaitClaude waits up to a minute for a terminal to report Claude Code.

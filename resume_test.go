@@ -60,6 +60,34 @@ func (f *fixture) sent(terminal string) []string {
 	return texts
 }
 
+func TestResumeMatchesWorkflowLaunch(t *testing.T) {
+	f := newFixture(t)
+	f.writeConfig(claudeConfig)
+	f.makeSpace("work")
+	path := filepath.Join(f.store, "workflows", "one.md")
+	if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(path, []byte("---\nsteps: [\"worker\"]\n---\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	id := f.addTask("Restarted workflow", "--workflow", "one")
+	f.ok("start", id)
+	launch := f.header(id)["launch_id"].(string)
+	f.fact("ls.json", map[string]any{"terminals": []any{
+		shell("t9", map[string]any{"herdr.stage": "worker", "herdr.task": id, "herdr.launch": launch}),
+	}})
+	opening := "You are the worker for task " + id + " in space work. Launch: "
+	worktree := f.worktree(id)
+	f.transcript(worktree, "s-old", opening+"old.\n", time.Minute)
+	failed := f.shp("", "resume")
+	if failed.code != 1 || !strings.Contains(failed.stdout, "no Claude session") || len(f.sent("t9")) != 0 {
+		t.Fatalf("resume without a matching launch: %+v, sends %v", failed, f.sent("t9"))
+	}
+	f.transcript(worktree, "s-current", opening+launch+".\n", time.Hour)
+	wantIn(t, f.ok("resume"), "resumed session s-current in t9")
+}
+
 func TestResume(t *testing.T) {
 	t.Run("brings back a bare Assistant and worker on their sessions", func(t *testing.T) {
 		f := newFixture(t)
@@ -174,8 +202,7 @@ worker: ["claude", "--model", "opus"]
 		if got.code != 1 {
 			t.Fatalf("resume exited %d, not 1: %s", got.code, got.stderr)
 		}
-		wantIn(t, got.stdout, "space work's Assistant: could not: its argv")
-		wantIn(t, got.stdout, "has no --model")
+		wantIn(t, got.stdout, "space work's Assistant: could not: its agent has no --model")
 		wantIn(t, got.stdout, lost+": could not: it is working but has no live worker terminal")
 		wantIn(t, got.stdout, unknown+": could not: no Claude session in")
 		if sent := append(f.sent("t5"), f.sent("t6")...); len(sent) > 0 {
@@ -203,4 +230,27 @@ worker: ["claude", "--model", "opus"]
 			t.Errorf("resumed a second tab on one session: %q", sent)
 		}
 	})
+}
+
+func TestResumeDoesNotPrintArgvSecrets(t *testing.T) {
+	f := newFixture(t)
+	f.writeConfig("---\nworker: [\"env\", \"TOKEN=placeholder\", \"claude\", \"--model\", \"example\"]\n---\n")
+	f.makeSpace("work")
+	id := f.addTask("Secret argv")
+	f.setStatus(id, "working")
+	worktree := f.worktree(id)
+	if err := os.MkdirAll(worktree, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	f.transcript(worktree, "s-worker", "You are the worker for task "+id+" in space work.", time.Hour)
+	f.fact("ls.json", map[string]any{"terminals": []any{
+		shell("t6", map[string]any{"herdr.role": "worker", "herdr.task": id}),
+	}})
+	got := f.shp("", "resume")
+	if got.code != 1 || !strings.Contains(got.stdout, "its agent") {
+		t.Fatalf("resume: %+v", got)
+	}
+	if strings.Contains(got.stdout, "placeholder") || strings.Contains(got.stdout, "TOKEN") {
+		t.Errorf("resume printed the agent's arguments: %s", got.stdout)
+	}
 }

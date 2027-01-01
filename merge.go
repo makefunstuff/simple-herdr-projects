@@ -76,11 +76,12 @@ func acceptCmd(raw []string) error {
 	if spaceHead.text("merge") == "pr" {
 		return openPR(t, spaceHead)
 	}
+	stale := launchArgvFiles(id)
 	merged, err := mergeLocal(t, spaceHead)
 	if err != nil {
 		return err
 	}
-	cleanUp(merged, expand(spaceHead.text("folder")))
+	cleanUp(merged, expand(spaceHead.text("folder")), stale)
 	return nil
 }
 
@@ -193,8 +194,9 @@ func stillAccepted(t task, reviewed string) error {
 // cleanUp ends a merged task's terminals, removes its worktree and branch,
 // then closes its space; whatever will not go is kept and named. The space
 // goes last: an accept run from its Terminal tab ends with it.
-func cleanUp(t task, repo string) {
+func cleanUp(t task, repo string, stale []string) {
 	killTerminals(t.id)
+	removeFiles(stale)
 	defer closeSpace(t.id, t.head.text("workspace"))
 	// A branch on just the reviewed commit is merged, even by a squash git
 	// cannot see; one with newer commits goes only if git agrees.
@@ -324,6 +326,7 @@ func followMerge(t task) error {
 
 // finishPR marks a task whose pull request merged as done and cleans up after it.
 func finishPR(t task, repo, merged string) error {
+	stale := launchArgvFiles(t.id)
 	t, err := update(t.id, func(cur *task) error {
 		if err := move(cur, "merging", "done"); err != nil {
 			return err
@@ -337,7 +340,7 @@ func finishPR(t task, repo, merged string) error {
 		return err
 	}
 	fmt.Printf("%s: merged as %.7s\n", t.id, merged)
-	cleanUp(t, repo)
+	cleanUp(t, repo, stale)
 	return nil
 }
 
@@ -379,7 +382,23 @@ func doneCmd(raw []string) error {
 	if err != nil {
 		return err
 	}
+	// A launch or handoff under way sees done and stands down. Wait for it,
+	// then clean up with no new one starting, unless the task was reopened.
+	routing, err := lockTaskFile(id, "routing", true)
+	if err != nil {
+		return err
+	}
+	defer routing()
+	current, err := loadTask(id)
+	if err != nil {
+		return err
+	}
+	if current.head.text("status") != "done" {
+		fmt.Printf("%s: done, then reopened; its agents stay\n", id)
+		return nil
+	}
 	killTerminals(id)
+	pruneLaunchArgv(id, "")
 	// Printed first: closing the space may end the shell this runs in.
 	fmt.Printf("%s: done; its branch and worktree are kept\n", id)
 	closeSpace(id, t.head.text("workspace"))
@@ -438,6 +457,10 @@ func reopenDone(t task) error {
 	if err := needRepo(t.space, spaceHead); err != nil {
 		return err
 	}
+	// Its role or workflow must still launch before git or the task changes.
+	if _, err := prepareLaunch(t, spaceHead); err != nil {
+		return err
+	}
 	repo := expand(spaceHead.text("folder"))
 	branch := t.head.text("branch")
 	worktree := t.head.text("worktree")
@@ -466,8 +489,19 @@ func reopenDone(t task) error {
 	}
 	started, err := start(t.id, false)
 	if err != nil {
-		// A launch that fails leaves the task done, as it was.
-		_, _ = update(t.id, func(cur *task) error { return move(cur, "todo", "done") })
+		// A launch that fails leaves the task done, as it was. A fresh
+		// checkout it made stays the task's, so a retry reuses it rather
+		// than leaving it behind for another.
+		restore := []string{"branch", "worktree", "reviewed_commit"}
+		if worktree != t.head.text("worktree") && exists(expand(worktree)) {
+			restore = []string{"reviewed_commit"}
+		}
+		_, _ = update(t.id, func(cur *task) error {
+			for _, key := range restore {
+				cur.head.set(key, t.head.val(key))
+			}
+			return move(cur, "todo", "done")
+		})
 		return err
 	}
 	fmt.Println(taskLine(started.head))

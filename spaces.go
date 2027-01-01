@@ -58,6 +58,9 @@ func spaces() ([]space, error) {
 
 // readSpaceFile reads a space's header and body without checking its fields.
 func readSpaceFile(name string) (string, header, string, error) {
+	if !spaceName.MatchString(name) {
+		return "", header{}, "", refuse("invalid space name %q", name)
+	}
 	path := spacePath(name)
 	if !isFile(path) {
 		return "", header{}, "", refuse("there is no space %s", name)
@@ -332,12 +335,18 @@ func spaceConfigure(raw []string) error {
 	if err != nil {
 		return err
 	}
+	choices, err := spaceRoleChoices(head, cfg)
+	if err != nil {
+		return err
+	}
 	if update {
 		if err := writeText(path, render(head, body)); err != nil {
 			return err
 		}
 	}
-	printSpaceRoles(name, head, cfg)
+	for _, c := range choices {
+		fmt.Printf("%s %s: %s (%s)\n", name, c.key, shellLine(c.argv), c.source)
+	}
 	return nil
 }
 
@@ -418,17 +427,35 @@ func removeField(h *header, key string) {
 	h.fields = slices.DeleteFunc(h.fields, func(f field) bool { return f.key == key })
 }
 
-// printSpaceRoles shows a space's effective role argv over cfg.
-func printSpaceRoles(name string, head, cfg header) {
-	for _, role := range []string{"coordinator", "worker", "reviewer"} {
-		argv := head.words(role)
-		source := "space"
-		if len(argv) == 0 {
-			argv = cfg.words(role)
-			source = "config"
+// roleChoice is the argv a launch would use for one of a space's roles, and
+// where it comes from: the space, the global role file or the config.
+type roleChoice struct {
+	key, source string
+	argv        []string
+}
+
+// spaceRoleChoices resolves each role as a launch would and checks its argv.
+func spaceRoleChoices(head, cfg header) ([]roleChoice, error) {
+	var choices []roleChoice
+	for _, setting := range []struct{ key, role string }{{"coordinator", "assistant"}, {"worker", "worker"}, {"reviewer", "reviewer"}} {
+		r, err := loadRole(setting.role, false)
+		if err != nil {
+			return nil, err
 		}
-		fmt.Printf("%s %s: %s (%s)\n", name, role, shellLine(argv), source)
+		argv := roleAgent(setting.role, r, nil, head, cfg)
+		if err := checkArgv(setting.role, argv); err != nil {
+			return nil, err
+		}
+		source := "config"
+		switch {
+		case len(head.words(setting.key)) > 0:
+			source = "space"
+		case len(r.agent) > 0:
+			source = "roles/" + setting.role + ".md"
+		}
+		choices = append(choices, roleChoice{key: setting.key, source: source, argv: argv})
 	}
+	return choices, nil
 }
 
 // resolveDir makes a path absolute and follows symlinks as far as it can.

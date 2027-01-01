@@ -6,10 +6,21 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"regexp"
 	"strings"
 	"testing"
 	"time"
 )
+
+var reportPath = regexp.MustCompile(`\S*shp-review-\S+\.md`)
+
+// reviewerAt is a live reviewer's hc reply as a fixture scripts it, with the
+// agent in front of its shell, as hc always reports one.
+func reviewerAt(reply map[string]any) map[string]any {
+	reply["pid"] = 1
+	reply["foreground"] = map[string]any{"pid": 2, "name": "pi"}
+	return reply
+}
 
 // fakeReviewer opens a Review tab and records where its report goes. Launch
 // only creates an explicitly staged partial file; complete reports land on waits.
@@ -19,13 +30,7 @@ func fakeReviewer(state, payload string) int {
 		return 2
 	}
 	task, _ := args["task"].(string)
-	path := ""
-	if i := strings.Index(task, "Write your report to "); i >= 0 {
-		rest := task[i+len("Write your report to "):]
-		if end := strings.Index(rest, ": first a header"); end >= 0 {
-			path = rest[:end]
-		}
-	}
+	path := reportPath.FindString(task) // the report, not its temporary file
 	if path == "" {
 		return 1
 	}
@@ -43,6 +48,10 @@ func fakeReviewer(state, payload string) int {
 	}
 	var launch string
 	switch {
+	case exists(filepath.Join(state, "review_at_launch")): // a reviewer that is done at once
+		if report, err := os.ReadFile(filepath.Join(state, "review.md")); err == nil {
+			launch = string(report)
+		}
 	case exists(filepath.Join(state, "review_header_staged")):
 		launch = "---\nblocker: 1\n"
 	case exists(filepath.Join(state, "review_header_then_body")):
@@ -55,7 +64,11 @@ func fakeReviewer(state, payload string) int {
 			return 1
 		}
 	}
-	printJSON(map[string]any{"space": args["space"], "tab": "tb-review", "terminal": "t10"})
+	reply := map[string]any{"space": args["space"], "tab": "tb-review", "terminal": "t10"}
+	if exists(filepath.Join(state, "review_launch_unsent")) {
+		reply["first_message"] = map[string]any{"sent": false, "reason": "timeout"}
+	}
+	printJSON(reply)
 	return 0
 }
 
@@ -375,7 +388,7 @@ func TestReview(t *testing.T) {
 	t.Run("a reviewer back at a bare shell or settled without a report fails", func(t *testing.T) {
 		for _, get := range []map[string]any{
 			{"state": "live", "pid": 1, "foreground": map[string]any{"pid": 1, "name": "bash"}, "first_message": map[string]any{"sent": true}},
-			{"state": "live", "status": map[string]any{"state": "done"}, "turn": 1, "first_message": map[string]any{"sent": true}},
+			reviewerAt(map[string]any{"state": "live", "status": map[string]any{"state": "done"}, "turn": 1, "first_message": map[string]any{"sent": true}}),
 		} {
 			f := newFixture(t)
 			f.makeSpace("work")
@@ -555,7 +568,7 @@ func TestReview(t *testing.T) {
 		id, _ := f.working("Search box")
 		f.report(0, 0, 0)
 		f.fact("wait_exit", true)
-		f.fact("get.json", map[string]any{"state": "live", "status": map[string]any{"state": "working"}, "first_message": map[string]any{"sent": true}})
+		f.fact("get.json", reviewerAt(map[string]any{"state": "live", "status": map[string]any{"state": "working"}, "first_message": map[string]any{"sent": true}}))
 		wantIn(t, f.refused("review", id), "ended without writing")
 	})
 
@@ -586,7 +599,7 @@ func TestReview(t *testing.T) {
 		f.report(1, 0, 0)
 		f.fact("review_header_then_body", true)
 		f.fact("review_header_slow", true)
-		f.fact("get.json", map[string]any{"state": "live", "first_message": map[string]any{"sent": true}})
+		f.fact("get.json", reviewerAt(map[string]any{"state": "live", "first_message": map[string]any{"sent": true}}))
 		f.ok("review", id)
 		waits := 0
 		for _, call := range f.calls("hc.log") {
@@ -630,7 +643,7 @@ func TestReview(t *testing.T) {
 		f.fact("review_late", true)
 		f.fact("wait_exit_report", true)
 		f.fact("get_fails_after_wait", true)
-		f.fact("get.json", map[string]any{"state": "live", "status": map[string]any{"state": "working"}, "first_message": map[string]any{"sent": true}})
+		f.fact("get.json", reviewerAt(map[string]any{"state": "live", "status": map[string]any{"state": "working"}, "first_message": map[string]any{"sent": true}}))
 		f.ok("review", id)
 		wantField(t, f.header(id), "review", 1)
 	})
@@ -642,7 +655,7 @@ func TestReview(t *testing.T) {
 		f.report(0, 0, 0)
 		f.fact("review_late", true)
 		f.fact("wait_exit_report", true)
-		f.fact("get.json", map[string]any{"state": "live", "status": map[string]any{"state": "working"}, "first_message": map[string]any{"sent": true}})
+		f.fact("get.json", reviewerAt(map[string]any{"state": "live", "status": map[string]any{"state": "working"}, "first_message": map[string]any{"sent": true}}))
 		f.ok("review", id)
 		wantField(t, f.header(id), "review", 1)
 	})
@@ -692,7 +705,7 @@ func TestReview(t *testing.T) {
 		f.fact("wait_status_done", true)
 		f.fact("get_fails_after_wait", true)
 		f.fact("get_unavailable", true)
-		f.fact("get.json", map[string]any{"state": "live", "status": map[string]any{"state": "idle"}, "turn": 0, "first_message": map[string]any{"sent": true}})
+		f.fact("get.json", reviewerAt(map[string]any{"state": "live", "status": map[string]any{"state": "idle"}, "turn": 0, "first_message": map[string]any{"sent": true}}))
 		f.ok("review", id)
 		wantField(t, f.header(id), "review", 1)
 	})
@@ -801,7 +814,7 @@ func TestReview(t *testing.T) {
 		id, _ := f.working("Search box")
 		f.report(0, 0, 0)
 		f.fact("review_never", true)
-		f.fact("get.json", map[string]any{"state": "live", "status": map[string]any{"state": "idle"}, "turn": 1, "first_message": map[string]any{"sent": true}})
+		f.fact("get.json", reviewerAt(map[string]any{"state": "live", "status": map[string]any{"state": "idle"}, "turn": 1, "first_message": map[string]any{"sent": true}}))
 		wantIn(t, f.refused("review", id), "without writing")
 	})
 
@@ -812,7 +825,7 @@ func TestReview(t *testing.T) {
 		f.report(0, 0, 0)
 		f.fact("review_late", true)
 		f.fact("get_fails_after_wait", true)
-		f.fact("get.json", map[string]any{"state": "live", "status": map[string]any{"state": "working"}, "first_message": map[string]any{"sent": true}})
+		f.fact("get.json", reviewerAt(map[string]any{"state": "live", "status": map[string]any{"state": "working"}, "first_message": map[string]any{"sent": true}}))
 		f.ok("review", id)
 		wantField(t, f.header(id), "review", 1)
 	})
@@ -892,7 +905,7 @@ func TestReview(t *testing.T) {
 		f.fact("review_late", true)
 		f.fact("get_fails_after_wait", true)
 		f.fact("get_unavailable", true)
-		f.fact("get.json", map[string]any{"state": "live", "status": map[string]any{"state": "working"}, "first_message": map[string]any{"sent": true}})
+		f.fact("get.json", reviewerAt(map[string]any{"state": "live", "status": map[string]any{"state": "working"}, "first_message": map[string]any{"sent": true}}))
 		wantIn(t, f.refused("review", id), "unavailable")
 		if _, ok := f.header(id)["review"]; ok {
 			t.Error("a round was recorded")
@@ -938,7 +951,7 @@ func TestReview(t *testing.T) {
 		id, _ := f.working("Search box")
 		f.report(1, 0, 0)
 		f.fact("review_never", true)
-		f.fact("get.json", map[string]any{"state": "live", "status": map[string]any{"state": "blocked"}, "turn": 1, "first_message": map[string]any{"sent": true}})
+		f.fact("get.json", reviewerAt(map[string]any{"state": "live", "status": map[string]any{"state": "blocked"}, "turn": 1, "first_message": map[string]any{"sent": true}}))
 		wantIn(t, f.refused("review", id), "without writing")
 		_ = os.Remove(filepath.Join(f.state, "review_never"))
 		firstPath, _ := os.ReadFile(filepath.Join(f.state, "report_path"))
