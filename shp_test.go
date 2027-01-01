@@ -206,7 +206,9 @@ func fakeHC(state string, args []string) int {
 			fmt.Fprintln(os.Stderr, `{"error": {"kind": "blocked", "message": "blocked"}}`)
 			return 1
 		}
-		if !strings.HasPrefix(args[len(args)-1], "claude ") && exists(filepath.Join(state, "message_fails")) {
+		cmd := args[len(args)-1]
+		isAgentCmd := strings.HasPrefix(cmd, "claude ") || strings.HasPrefix(cmd, "pi ") || strings.HasPrefix(cmd, "agy ")
+		if !isAgentCmd && exists(filepath.Join(state, "message_fails")) {
 			fmt.Fprintln(os.Stderr, `{"error": {"kind": "blocked", "message": "blocked"}}`)
 			return 1
 		}
@@ -214,6 +216,16 @@ func fakeHC(state string, args []string) int {
 			address := args[len(args)-2]
 			_ = os.WriteFile(filepath.Join(state, "claude-in-"+address), nil, 0o644)
 			_ = os.WriteFile(filepath.Join(state, "claude-cmd-"+address), []byte(args[len(args)-1]), 0o644)
+		}
+		if strings.HasPrefix(args[len(args)-1], "pi ") {
+			address := args[len(args)-2]
+			_ = os.WriteFile(filepath.Join(state, "pi-in-"+address), nil, 0o644)
+			_ = os.WriteFile(filepath.Join(state, "pi-cmd-"+address), []byte(args[len(args)-1]), 0o644)
+		}
+		if strings.HasPrefix(args[len(args)-1], "agy ") {
+			address := args[len(args)-2]
+			_ = os.WriteFile(filepath.Join(state, "agy-in-"+address), nil, 0o644)
+			_ = os.WriteFile(filepath.Join(state, "agy-cmd-"+address), []byte(args[len(args)-1]), 0o644)
 		}
 		fmt.Println("{}")
 	default:
@@ -365,6 +377,35 @@ func fakeTerminal(state, address string) map[string]any {
 			status["state"] = "blocked"
 		}
 		reply["status"] = status
+	}
+	if exists(filepath.Join(state, "pi-in-"+address)) {
+		front := map[string]any{"pid": 2, "name": "pi"}
+		if exists(filepath.Join(state, "pi-title-rewrite-"+address)) {
+			// Pi rewrites its process title to just "pi", dropping arguments.
+			front["argv"] = []any{"pi"}
+		} else if cmd, err := os.ReadFile(filepath.Join(state, "pi-cmd-"+address)); err == nil {
+			words := strings.Fields(string(cmd))
+			argv := make([]any, len(words))
+			for i, w := range words {
+				argv[i] = w
+			}
+			front["argv"] = argv
+		}
+		reply["foreground"] = front
+		reply["status"] = map[string]any{"app": "pi"}
+	}
+	if exists(filepath.Join(state, "agy-in-"+address)) {
+		front := map[string]any{"pid": 2, "name": "agy"}
+		if cmd, err := os.ReadFile(filepath.Join(state, "agy-cmd-"+address)); err == nil {
+			words := strings.Fields(string(cmd))
+			argv := make([]any, len(words))
+			for i, w := range words {
+				argv[i] = w
+			}
+			front["argv"] = argv
+		}
+		reply["foreground"] = front
+		reply["status"] = map[string]any{"app": "antigravity"}
 	}
 	if exists(filepath.Join(state, "null_ack")) {
 		reply["first_message"] = nil

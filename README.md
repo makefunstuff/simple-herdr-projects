@@ -30,7 +30,7 @@ go test ./...
 
 ## After a reboot
 
-herdr-core brings kept terminals back as plain shells. `shp resume` types the role's `claude ... --resume <session>` into each Assistant tab, and each Chat tab of a working, needs or ready task, that is a bare shell again, then tells the agent the machine restarted. A working task whose step starts with `PAUSED:` or `STOPPED:` is told to stay paused, like one that needs you or is ready. A session is found by its first prompt, which must start like shp's guides ("You are the Assistant for", "You are the worker for task <ID> "); after a `/clear` the older session is the one found. It prints one line per tab and leaves running agents alone, so it is safe to run any time. To run it after every boot (at 1, 3 and 10 minutes, in case herdr-core is slow to bring its terminals back):
+herdr-core brings kept terminals back as plain shells. `shp resume` types the role's resume command into each Assistant tab, and each Chat tab of a working, needs or ready task, that is a bare shell again, then tells the agent the machine restarted. A working task whose step starts with `PAUSED:` or `STOPPED:` is told to stay paused, like one that needs you or is ready. A session is found by its first prompt, which must start like shp's guides ("You are the Assistant for", "You are the worker for task <ID> "); after a `/clear` the older session is the one found. It supports `claude` (`--resume <session>`), `pi` (`--session <path>`) and `agy` (`--conversation <id>`), waiting for each one's status app (`claude-code`, `pi`, `antigravity`). It prints one line per tab and leaves running agents alone, so it is safe to run any time. To run it after every boot (at 1, 3 and 10 minutes, in case herdr-core is slow to bring its terminals back):
 
 ```
 cp systemd/shp-resume.* ~/.config/systemd/user/
@@ -136,8 +136,8 @@ The argv shp resolves from a role, space or config is kept in a private file,
 not the task header, so `show` and `list` never print it. An explicit
 `--agent` argv is part of the task header and is visible: never put
 credentials in `--agent`. `shp say` sends an answer only to a confirmed
-running agent; if the terminal is a bare shell, run `shp resume` for a Claude
-agent, or for another agent restart the task as above. It types into an
+running agent; if the terminal is a bare shell, run `shp resume` for a
+claude, pi or agy agent, or for another agent restart the task as above. It types into an
 interpreter (`node`, `python3`, ...) only when the script comes right after
 it, as in `["node", "agent.js"]`: options there could make it read typed text
 as code, so put them in the environment instead: `["env",

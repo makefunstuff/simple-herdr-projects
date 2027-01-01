@@ -1064,6 +1064,7 @@ type agent struct {
 	folder         string
 	promptHash     string
 	resumedSession string
+	resumeFlag     string // the flag that takes resumedSession; default "--resume"
 	legacyOpening  string
 	legacyPrompt   string
 	program        string // the foreground name seen at delivery, when known
@@ -1075,6 +1076,10 @@ type agent struct {
 func (a agent) runsIn(reply map[string]any) bool {
 	argv, promptHash, resumedSession, legacyOpening, legacySession, expectedPID :=
 		a.argv, a.promptHash, a.resumedSession, a.legacyOpening, a.legacySession, a.pid
+	resumeFlag := a.resumeFlag
+	if resumeFlag == "" {
+		resumeFlag = "--resume"
+	}
 	front, _ := reply["foreground"].(map[string]any)
 	program, _ := front["name"].(string)
 	if reply["state"] != "live" || foregroundPID(reply) == 0 || front["pid"] == reply["pid"] || program == "" || len(argv) == 0 {
@@ -1113,7 +1118,8 @@ func (a agent) runsIn(reply map[string]any) bool {
 	if !hasArgv {
 		if resumedSession != "" {
 			status, _ := reply["status"].(map[string]any)
-			if expectedPID > 0 && foregroundPID(reply) == expectedPID && status["app"] == "claude-code" && name == "claude" {
+			app := statusAppFor(detectCLI(eff))
+			if app != "" && expectedPID > 0 && foregroundPID(reply) == expectedPID && status["app"] == app {
 				return true
 			}
 			return false
@@ -1123,7 +1129,13 @@ func (a agent) runsIn(reply map[string]any) bool {
 		return !scriptRuntime(name)
 	}
 	// Pi rewrites its process title to just "pi", dropping its arguments.
-	if name == "pi" && program == "pi" && len(actual) == 1 && filepath.Base(actual[0]) == "pi" && resumedSession == "" {
+	if name == "pi" && program == "pi" && len(actual) == 1 && filepath.Base(actual[0]) == "pi" {
+		if resumedSession != "" {
+			// A resumed pi may have dropped --session from its title; the
+			// pinned PID and the app are the evidence.
+			status, _ := reply["status"].(map[string]any)
+			return expectedPID > 0 && foregroundPID(reply) == expectedPID && status["app"] == "pi"
+		}
 		return expectedPID == 0 || foregroundPID(reply) == expectedPID
 	}
 	restAt := 0
@@ -1142,10 +1154,10 @@ func (a agent) runsIn(reply map[string]any) bool {
 	}
 	rest := actual[restAt:]
 	if resumedSession != "" {
-		if len(rest) == 2 && rest[0] == "--resume" && rest[1] == resumedSession {
+		if len(rest) == 2 && rest[0] == resumeFlag && rest[1] == resumedSession {
 			return true
 		}
-		return len(rest) == 3 && rest[0] == "--resume" && rest[1] == resumedSession &&
+		return len(rest) == 3 && rest[0] == resumeFlag && rest[1] == resumedSession &&
 			promptHash != "" && textHash(rest[2]) == promptHash
 	}
 	switch {
@@ -1157,9 +1169,9 @@ func (a agent) runsIn(reply map[string]any) bool {
 		return true
 	case len(rest) == 1 && a.legacyPrompt != "" && rest[0] == a.legacyPrompt:
 		return true
-	case len(rest) == 2 && rest[0] == "--resume":
+	case len(rest) == 2 && rest[0] == resumeFlag:
 		return legacySession != "" && rest[1] == legacySession
-	case len(rest) == 3 && rest[0] == "--resume":
+	case len(rest) == 3 && rest[0] == resumeFlag:
 		return legacySession != "" && rest[1] == legacySession &&
 			(promptHash != "" && textHash(rest[2]) == promptHash ||
 				legacyOpening != "" && strings.HasPrefix(rest[2], legacyOpening))
@@ -1323,7 +1335,7 @@ func sayCmd(raw []string) error {
 	if legacy {
 		legacyOpening = "You are the worker for task " + id + " "
 		if eff, err := unwrapEnv(argv); err == nil && filepath.Base(eff[0]) == "claude" {
-			if session, err := sessionFor(expand(t.head.text("worktree")), legacyOpening); err == nil {
+			if session, err := claudeSessionFor(expand(t.head.text("worktree")), legacyOpening); err == nil {
 				legacySession = session
 			}
 		}
@@ -1353,8 +1365,14 @@ func sayCmd(raw []string) error {
 		return refuse("%s: %v. Then %s: the question stays open for shp say", id, err, restart)
 	}
 	expectedPID, _ := t.head.number("agent_pid")
+	resumed := t.head.text("resumed_session")
+	cli := detectCLI(argv)
+	if resumed != "" {
+		argv = resumeArgv(cli, argv)
+	}
 	who := agent{argv: argv, folder: expand(t.head.text("worktree")), promptHash: t.head.text("prompt_sha"),
-		resumedSession: t.head.text("resumed_session"), legacyOpening: legacyOpening, legacySession: legacySession,
+		resumedSession: resumed, resumeFlag: resumeFlagFor(cli),
+		legacyOpening: legacyOpening, legacySession: legacySession,
 		legacyPrompt: legacyPrompt, pid: expectedPID, program: t.head.text("agent_program")}
 	if !who.runsIn(reply) {
 		return refuse("%s has no confirmed agent running in %s; run shp resume or restart the task before sending an answer", id, terminal)

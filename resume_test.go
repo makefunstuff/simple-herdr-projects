@@ -40,6 +40,58 @@ func (f *fixture) transcript(folder, session, prompt string, age time.Duration) 
 	}
 }
 
+// piTranscript writes a pi session for a folder whose first user message is
+// prompt, aged so later ones are newer.
+func (f *fixture) piTranscript(folder, session, prompt string, age time.Duration) {
+	f.t.Helper()
+	real, err := filepath.EvalSymlinks(folder)
+	if err != nil {
+		real = folder
+	}
+	abs, err := filepath.Abs(real)
+	if err != nil {
+		abs = real
+	}
+	sanitized := strings.ReplaceAll(strings.TrimPrefix(abs, "/"), "/", "-")
+	dir := filepath.Join(f.home, ".pi", "agent", "sessions", "--"+sanitized+"--")
+	if err := os.MkdirAll(dir, 0o755); err != nil {
+		f.t.Fatal(err)
+	}
+	head, _ := json.Marshal(map[string]any{"type": "session", "version": 3, "id": session, "cwd": abs})
+	msg, _ := json.Marshal(map[string]any{"type": "message", "message": map[string]any{"role": "user", "content": prompt}})
+	text := string(head) + "\n" + string(msg) + "\n"
+	path := filepath.Join(dir, session+".jsonl")
+	if err := os.WriteFile(path, []byte(text), 0o644); err != nil {
+		f.t.Fatal(err)
+	}
+	when := time.Now().Add(-age)
+	if err := os.Chtimes(path, when, when); err != nil {
+		f.t.Fatal(err)
+	}
+}
+
+// agyTranscript writes an agy conversation transcript whose first user
+// request contains prompt, aged so later ones are newer.
+func (f *fixture) agyTranscript(id, prompt string, age time.Duration) {
+	f.t.Helper()
+	dir := filepath.Join(f.home, ".gemini", "antigravity-cli", "brain", id, ".system_generated", "logs")
+	if err := os.MkdirAll(dir, 0o755); err != nil {
+		f.t.Fatal(err)
+	}
+	entry, _ := json.Marshal(map[string]any{
+		"step_index": 0, "source": "USER_EXPLICIT", "type": "USER_INPUT",
+		"content": "<USER_REQUEST>\n" + prompt + "\n</USER_REQUEST>",
+	})
+	path := filepath.Join(dir, "transcript_full.jsonl")
+	if err := os.WriteFile(path, append(entry, '\n'), 0o644); err != nil {
+		f.t.Fatal(err)
+	}
+	when := time.Now().Add(-age)
+	if err := os.Chtimes(path, when, when); err != nil {
+		f.t.Fatal(err)
+	}
+}
+
 // shell is a kept terminal with labels and nothing but its shell running.
 func shell(address string, labels map[string]any) map[string]any {
 	return map[string]any{
@@ -253,4 +305,280 @@ func TestResumeDoesNotPrintArgvSecrets(t *testing.T) {
 	if strings.Contains(got.stdout, "placeholder") || strings.Contains(got.stdout, "TOKEN") {
 		t.Errorf("resume printed the agent's arguments: %s", got.stdout)
 	}
+}
+
+const piConfig = `---
+coordinator: ["pi", "--model", "muse-glimmer-1.5"]
+worker: ["pi", "--provider", "basalt", "--model", "muse-glimmer-1.5"]
+---
+`
+
+const agyConfig = `---
+coordinator: ["agy", "--model", "gemini-4-neon-high", "--mode", "auto", "--prompt-interactive"]
+worker: ["agy", "--model", "gemini-4-neon-high", "--mode", "auto"]
+---
+`
+
+func TestResumePi(t *testing.T) {
+	t.Run("brings back a bare pi Assistant and worker on their sessions", func(t *testing.T) {
+		f := newFixture(t)
+		f.writeConfig(piConfig)
+		f.makeSpace("work")
+		id := f.addTask("fix it with pi")
+		f.setStatus(id, "working")
+		worktree := f.worktree(id)
+		if err := os.MkdirAll(worktree, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		f.piTranscript(f.repo, "p-assistant", "You are the Assistant for the space work, working in it.", 2*time.Hour)
+		f.piTranscript(f.repo, "p-other", "what does this repo do?", time.Minute)
+		f.piTranscript(worktree, "p-worker", "You are the worker for task "+id+" in space work.", time.Hour)
+		f.fact("ls.json", map[string]any{"terminals": []any{
+			shell("t5", map[string]any{"herdr.role": "coordinator", "herdr.space": "sp-repo"}),
+			shell("t6", map[string]any{"herdr.role": "worker", "herdr.task": id}),
+		}})
+
+		out := f.ok("resume")
+		wantIn(t, out, "space work's Assistant: resumed session")
+		wantIn(t, out, "p-assistant.jsonl")
+		wantIn(t, out, id+": resumed session")
+		wantIn(t, out, "p-worker.jsonl")
+		got := f.sent("t5")
+		if len(got) != 2 || !strings.HasPrefix(got[0], "pi --model muse-glimmer-1.5 --session ") ||
+			!strings.HasSuffix(got[0], "p-assistant.jsonl") {
+			t.Fatalf("typed into the Assistant: %q", got)
+		}
+		wantIn(t, got[1], "The machine restarted")
+		got = f.sent("t6")
+		if len(got) != 2 || !strings.HasPrefix(got[0], "pi --provider basalt --model muse-glimmer-1.5 --session ") ||
+			!strings.HasSuffix(got[0], "p-worker.jsonl") {
+			t.Fatalf("typed into the worker: %q", got)
+		}
+		wantIn(t, got[1], "re-run what was in flight")
+	})
+
+	t.Run("leaves running pi agents alone", func(t *testing.T) {
+		f := newFixture(t)
+		f.writeConfig(piConfig)
+		f.makeSpace("work")
+		f.piTranscript(f.repo, "p-assistant", "You are the Assistant for the space work.", time.Hour)
+		running := shell("t5", map[string]any{"herdr.role": "coordinator", "herdr.space": "sp-repo"})
+		running["foreground"] = map[string]any{"pid": 2, "name": "pi", "argv": []any{"pi", "--model", "muse-glimmer-1.5"}}
+		running["status"] = map[string]any{"app": "pi"}
+		f.fact("ls.json", map[string]any{"terminals": []any{
+			running,
+			shell("t7", map[string]any{"herdr.role": "coordinator", "herdr.space": "sp-repo"}),
+		}})
+
+		out := f.ok("resume")
+		wantIn(t, out, "space work's Assistant: skipped, pi runs in t5")
+		wantIn(t, out, "space work's Assistant: skipped t7, its session already runs in t5")
+		if sent := f.sent("t5"); len(sent) > 0 {
+			t.Errorf("typed into a running pi Assistant: %q", sent)
+		}
+		if sent := f.sent("t7"); len(sent) > 0 {
+			t.Errorf("resumed a second tab on one session: %q", sent)
+		}
+	})
+}
+
+func TestResumeAgy(t *testing.T) {
+	t.Run("brings back a bare agy Assistant on its conversation", func(t *testing.T) {
+		f := newFixture(t)
+		f.writeConfig(agyConfig)
+		f.makeSpace("work")
+		f.agyTranscript("conv-assistant", "You are the Assistant for the space work, working in it.", 2*time.Hour)
+		f.agyTranscript("conv-other", "what does this repo do?", time.Minute)
+		f.fact("ls.json", map[string]any{"terminals": []any{
+			shell("t5", map[string]any{"herdr.role": "coordinator", "herdr.space": "sp-repo"}),
+		}})
+
+		out := f.ok("resume")
+		wantIn(t, out, "space work's Assistant: resumed session conv-assistant in t5")
+		got := f.sent("t5")
+		// --prompt-interactive is stripped; --conversation takes the id.
+		if len(got) != 2 || got[0] != "agy --model gemini-4-neon-high --mode auto --conversation conv-assistant" {
+			t.Fatalf("typed into the Assistant: %q", got)
+		}
+		wantIn(t, got[1], "The machine restarted")
+	})
+
+	t.Run("brings back a bare agy worker on its conversation", func(t *testing.T) {
+		f := newFixture(t)
+		f.writeConfig(agyConfig)
+		f.makeSpace("work")
+		id := f.addTask("fix it with agy")
+		f.setStatus(id, "working")
+		worktree := f.worktree(id)
+		if err := os.MkdirAll(worktree, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		f.agyTranscript("conv-worker", "You are the worker for task "+id+" in space work.", time.Hour)
+		f.fact("ls.json", map[string]any{"terminals": []any{
+			shell("t6", map[string]any{"herdr.role": "worker", "herdr.task": id}),
+		}})
+
+		out := f.ok("resume")
+		wantIn(t, out, id+": resumed session conv-worker in t6")
+		got := f.sent("t6")
+		if len(got) != 2 || got[0] != "agy --model gemini-4-neon-high --mode auto --conversation conv-worker" {
+			t.Fatalf("typed into the worker: %q", got)
+		}
+		wantIn(t, got[1], "re-run what was in flight")
+	})
+
+	t.Run("leaves running agy agents alone", func(t *testing.T) {
+		f := newFixture(t)
+		f.writeConfig(agyConfig)
+		f.makeSpace("work")
+		f.agyTranscript("conv-assistant", "You are the Assistant for the space work.", time.Hour)
+		running := shell("t5", map[string]any{"herdr.role": "coordinator", "herdr.space": "sp-repo"})
+		running["foreground"] = map[string]any{"pid": 2, "name": "agy", "argv": []any{"agy", "--model", "gemini-4-neon-high"}}
+		running["status"] = map[string]any{"app": "antigravity"}
+		f.fact("ls.json", map[string]any{"terminals": []any{
+			running,
+			shell("t7", map[string]any{"herdr.role": "coordinator", "herdr.space": "sp-repo"}),
+		}})
+
+		out := f.ok("resume")
+		wantIn(t, out, "space work's Assistant: skipped, agy runs in t5")
+		wantIn(t, out, "space work's Assistant: skipped t7, its session already runs in t5")
+		if sent := f.sent("t5"); len(sent) > 0 {
+			t.Errorf("typed into a running agy Assistant: %q", sent)
+		}
+		if sent := f.sent("t7"); len(sent) > 0 {
+			t.Errorf("resumed a second tab on one session: %q", sent)
+		}
+	})
+
+	t.Run("matches the right conversation by opening text", func(t *testing.T) {
+		f := newFixture(t)
+		f.writeConfig(agyConfig)
+		f.makeSpace("work")
+		f.ok("space", "add", "other", "--folder", f.repo, "--prefix", "OTH")
+		f.ok("space", "start", "work")
+		// Multiple agy conversations; the labelled opening picks the right one.
+		f.agyTranscript("conv-work", "You are the Assistant for the space work, working in it.", 2*time.Hour)
+		f.agyTranscript("conv-other", "You are the Assistant for the space other, working in it.", time.Hour)
+		f.agyTranscript("conv-personal", "what does this repo do?", time.Minute)
+		f.fact("ls.json", map[string]any{"terminals": []any{
+			shell("t5", map[string]any{"herdr.role": "coordinator", "herdr.space": "sp-repo", "herdr.space_name": "work"}),
+		}})
+
+		out := f.ok("resume")
+		// The work space's Assistant should match conv-work, not the newer ones.
+		wantIn(t, out, "space work's Assistant: resumed session conv-work in t5")
+	})
+}
+
+func TestResumePiTitleRewrite(t *testing.T) {
+	t.Run("resumes pi even when it rewrites its title to just pi", func(t *testing.T) {
+		f := newFixture(t)
+		f.writeConfig(piConfig)
+		f.makeSpace("work")
+		id := f.addTask("fix it with pi")
+		f.setStatus(id, "working")
+		worktree := f.worktree(id)
+		if err := os.MkdirAll(worktree, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		f.piTranscript(worktree, "p-worker", "You are the worker for task "+id+" in space work.", time.Hour)
+		f.fact("ls.json", map[string]any{"terminals": []any{
+			shell("t6", map[string]any{"herdr.role": "worker", "herdr.task": id}),
+		}})
+		// After the resume command is sent, pi rewrites its title to just "pi".
+		f.fact("pi-title-rewrite-t6", true)
+
+		out := f.ok("resume")
+		wantIn(t, out, id+": resumed session")
+		wantIn(t, out, "p-worker.jsonl")
+		// shp say should also work: the title-rewrite branch in runsIn handles
+		// the resumedSession case via PID and app checks.
+		f.ok("say", id, "continue please")
+		sent := f.sent("t6")
+		if len(sent) < 2 || !strings.Contains(sent[len(sent)-1], "continue please") {
+			t.Errorf("say message was not delivered: %q", sent)
+		}
+	})
+}
+
+func TestResumeAgyResumeThenSay(t *testing.T) {
+	t.Run("shp say works after resuming an agy worker with --prompt-interactive", func(t *testing.T) {
+		f := newFixture(t)
+		// Worker argv ends with --prompt-interactive so resumeArgv stripping is exercised.
+		f.writeConfig(`---
+coordinator: ["agy", "--model", "gemini-4-neon-high", "--mode", "auto", "--prompt-interactive"]
+worker: ["agy", "--model", "gemini-4-neon-high", "--mode", "auto", "--prompt-interactive"]
+---
+`)
+		f.makeSpace("work")
+		id := f.addTask("fix it with agy")
+		f.setStatus(id, "working")
+		worktree := f.worktree(id)
+		if err := os.MkdirAll(worktree, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		f.agyTranscript("conv-worker", "You are the worker for task "+id+" in space work.", time.Hour)
+		f.fact("ls.json", map[string]any{"terminals": []any{
+			shell("t6", map[string]any{"herdr.role": "worker", "herdr.task": id}),
+		}})
+
+		f.ok("resume")
+		// The fake hc set agy-in-t6 and agy-cmd-t6 when resume sent the command.
+		// shp say should now work: the argv matching uses the stripped argv.
+		f.ok("say", id, "continue please")
+		// Verify the say message was delivered.
+		sent := f.sent("t6")
+		if len(sent) < 2 || !strings.Contains(sent[len(sent)-1], "continue please") {
+			t.Errorf("say message was not delivered: %q", sent)
+		}
+	})
+}
+
+func TestAgyFirstPromptSkipsSystemMessage(t *testing.T) {
+	t.Run("agy transcript starting with SYSTEM_MESSAGE still finds USER_INPUT", func(t *testing.T) {
+		f := newFixture(t)
+		f.writeConfig(agyConfig)
+		f.makeSpace("work")
+		// Write a transcript with SYSTEM_MESSAGE at line 0.
+		dir := filepath.Join(f.home, ".gemini", "antigravity-cli", "brain", "conv-sys", ".system_generated", "logs")
+		if err := os.MkdirAll(dir, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		sysMsg, _ := json.Marshal(map[string]any{"step_index": 0, "type": "SYSTEM_MESSAGE", "content": "system prompt"})
+		userMsg, _ := json.Marshal(map[string]any{
+			"step_index": 1, "source": "USER_EXPLICIT", "type": "USER_INPUT",
+			"content": "<USER_REQUEST>\nYou are the Assistant for the space work, working in it.\n</USER_REQUEST>",
+		})
+		path := filepath.Join(dir, "transcript_full.jsonl")
+		content := append([]byte(string(sysMsg)+"\n"), append(userMsg, '\n')...)
+		if err := os.WriteFile(path, content, 0o644); err != nil {
+			t.Fatal(err)
+		}
+		f.fact("ls.json", map[string]any{"terminals": []any{
+			shell("t5", map[string]any{"herdr.role": "coordinator", "herdr.space": "sp-repo"}),
+		}})
+
+		out := f.ok("resume")
+		wantIn(t, out, "space work's Assistant: resumed session conv-sys in t5")
+	})
+}
+
+func TestAgySessionForRejectsMidPromptQuote(t *testing.T) {
+	t.Run("a newer conversation quoting the opening mid-prompt is not matched", func(t *testing.T) {
+		f := newFixture(t)
+		f.writeConfig(agyConfig)
+		f.makeSpace("work")
+		// The right conversation (older).
+		f.agyTranscript("conv-right", "You are the Assistant for the space work, working in it.", 2*time.Hour)
+		// A newer conversation that quotes the opening mid-prompt.
+		f.agyTranscript("conv-hijack", "Can you help me? The guide says \"You are the Assistant for the space work,\" but I need something else.", time.Minute)
+		f.fact("ls.json", map[string]any{"terminals": []any{
+			shell("t5", map[string]any{"herdr.role": "coordinator", "herdr.space": "sp-repo"}),
+		}})
+
+		out := f.ok("resume")
+		// HasPrefix should match conv-right, not conv-hijack.
+		wantIn(t, out, "space work's Assistant: resumed session conv-right in t5")
+	})
 }
