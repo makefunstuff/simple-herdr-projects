@@ -492,13 +492,25 @@ func TestResumePiTitleRewrite(t *testing.T) {
 		out := f.ok("resume")
 		wantIn(t, out, id+": resumed session")
 		wantIn(t, out, "p-worker.jsonl")
+		// shp say should also work: the title-rewrite branch in runsIn handles
+		// the resumedSession case via PID and app checks.
+		f.ok("say", id, "continue please")
+		sent := f.sent("t6")
+		if len(sent) < 2 || !strings.Contains(sent[len(sent)-1], "continue please") {
+			t.Errorf("say message was not delivered: %q", sent)
+		}
 	})
 }
 
 func TestResumeAgyResumeThenSay(t *testing.T) {
 	t.Run("shp say works after resuming an agy worker with --prompt-interactive", func(t *testing.T) {
 		f := newFixture(t)
-		f.writeConfig(agyConfig)
+		// Worker argv ends with --prompt-interactive so resumeArgv stripping is exercised.
+		f.writeConfig(`---
+coordinator: ["agy", "--model", "gemini-4-neon-high", "--mode", "auto", "--prompt-interactive"]
+worker: ["agy", "--model", "gemini-4-neon-high", "--mode", "auto", "--prompt-interactive"]
+---
+`)
 		f.makeSpace("work")
 		id := f.addTask("fix it with agy")
 		f.setStatus(id, "working")
@@ -512,16 +524,14 @@ func TestResumeAgyResumeThenSay(t *testing.T) {
 		}})
 
 		f.ok("resume")
-		// Now shp say should work: the argv matching uses the stripped argv.
-		// Simulate the agent being up by writing the fake hc state files.
-		if err := os.WriteFile(filepath.Join(f.state, "agy-in-t6"), nil, 0o644); err != nil {
-			t.Fatal(err)
-		}
-		cmd := "agy --model gemini-4-neon-high --mode auto --conversation conv-worker"
-		if err := os.WriteFile(filepath.Join(f.state, "agy-cmd-t6"), []byte(cmd), 0o644); err != nil {
-			t.Fatal(err)
-		}
+		// The fake hc set agy-in-t6 and agy-cmd-t6 when resume sent the command.
+		// shp say should now work: the argv matching uses the stripped argv.
 		f.ok("say", id, "continue please")
+		// Verify the say message was delivered.
+		sent := f.sent("t6")
+		if len(sent) < 2 || !strings.Contains(sent[len(sent)-1], "continue please") {
+			t.Errorf("say message was not delivered: %q", sent)
+		}
 	})
 }
 
@@ -541,10 +551,8 @@ func TestAgyFirstPromptSkipsSystemMessage(t *testing.T) {
 			"content": "<USER_REQUEST>\nYou are the Assistant for the space work, working in it.\n</USER_REQUEST>",
 		})
 		path := filepath.Join(dir, "transcript_full.jsonl")
-		if err := os.WriteFile(path, append(sysMsg, '\n'), 0o644); err != nil {
-			t.Fatal(err)
-		}
-		if err := os.WriteFile(path, append([]byte(string(sysMsg)+"\n"), append(userMsg, '\n')...), 0o644); err != nil {
+		content := append([]byte(string(sysMsg)+"\n"), append(userMsg, '\n')...)
+		if err := os.WriteFile(path, content, 0o644); err != nil {
 			t.Fatal(err)
 		}
 		f.fact("ls.json", map[string]any{"terminals": []any{

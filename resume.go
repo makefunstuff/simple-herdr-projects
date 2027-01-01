@@ -770,7 +770,7 @@ func verifyResumedForeground(tab agentTab, session, cli string, startedBare bool
 		// Older hc replies may omit argv; pi may rewrite its title to just
 		// "pi". A verified shell-to-agent transition of our own typed command
 		// is positive evidence, from a real process other than the shell.
-		titleOnly := hasArgv && len(actual) == 1 && filepath.Base(actual[0]) == name
+		titleOnly := cli == "pi" && hasArgv && len(actual) == 1 && filepath.Base(actual[0]) == "pi"
 		ok = (!hasArgv || titleOnly) && name == filepath.Base(tab.argv[0]) && status["app"] == app &&
 			foregroundPID(reply) > 0 && front["pid"] != reply["pid"]
 	}
