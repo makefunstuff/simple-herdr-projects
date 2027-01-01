@@ -1350,8 +1350,9 @@ func TestPullRequest(t *testing.T) {
 		f.fact("gh_view.json", map[string]any{"state": "OPEN", "mergeable": "MERGEABLE", "mergeStateStatus": "CLEAN"})
 		f.ok("tick")
 		calls := f.calls("gh.log")
-		if !hasCall(calls[len(calls)-1:], "pr", "merge", "--squash", "https://github.com/example/app/pull/7") {
-			t.Errorf("no merge: %v", calls)
+		reviewed := fmt.Sprint(f.header(id)["reviewed_commit"])
+		if !hasCall(calls[len(calls)-1:], "pr", "merge", "--squash", "--match-head-commit", reviewed, "https://github.com/example/app/pull/7") {
+			t.Errorf("no merge with head commit match: %v", calls)
 		}
 	})
 }

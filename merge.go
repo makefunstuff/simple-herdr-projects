@@ -209,7 +209,10 @@ func cleanUp(t task, repo string, stale []string) {
 	if exists(worktree) {
 		remove := []string{"-C", repo, "worktree", "remove", worktree}
 		if head, err := git("-C", worktree, "rev-parse", "HEAD"); err == nil && strings.TrimSpace(head) == t.head.text("reviewed_commit") {
-			if st, err := git("-C", worktree, "status", "--porcelain", "--untracked-files=no"); err == nil && strings.TrimSpace(st) == "" {
+			// Force only when HEAD is the reviewed commit and the worktree
+			// has no tracked or untracked changes: check artifacts or user
+			// edits made after checks must survive.
+			if st, err := git("-C", worktree, "status", "--porcelain"); err == nil && strings.TrimSpace(st) == "" {
 				remove = []string{"-C", repo, "worktree", "remove", "--force", worktree}
 			}
 		}
@@ -302,7 +305,7 @@ func openPR(t task, spaceHead header) error {
 	if err := openPRTab(t); err != nil {
 		fmt.Fprintf(os.Stderr, "shp: %v; %s has no PR tab\n", err, t.id)
 	}
-	if _, _, err := runIn(worktree, "gh", "pr", "merge", "--auto", "--squash", url); err != nil {
+	if _, _, err := runIn(worktree, "gh", "pr", "merge", "--auto", "--squash", "--match-head-commit", reviewed, url); err != nil {
 		fmt.Printf("%s: merging through %s; tick merges it once its checks pass\n", t.id, url)
 		return nil
 	}
@@ -337,6 +340,11 @@ func followMerge(t task) error {
 	}
 	repo := expand(spaceHead.text("folder"))
 	url := t.head.text("pr")
+	if url == "" {
+		// An accept was interrupted after claiming merging but before a PR
+		// existed. Recover to ready so the person can accept again.
+		return backToReady(t.id, "its accept was interrupted before a pull request existed; accept it again")
+	}
 	out, errOut, err := runIn(repo, "gh", "pr", "view", url, "--json", "state,mergeable,mergeStateStatus,mergeCommit,headRefOid")
 	if err != nil {
 		return refuse("%s: gh pr view: %s", t.id, reason(errOut, out))
@@ -358,10 +366,15 @@ func followMerge(t task) error {
 		return backToReady(t.id, "its pull request conflicts with "+base+
 			"; reopen, merge "+base+" into its branch, commit and review again")
 	case pr.MergeStateStatus == "CLEAN":
-		if reviewed := t.head.text("reviewed_commit"); pr.HeadRefOid != "" && reviewed != "" && pr.HeadRefOid != reviewed {
+		reviewed := t.head.text("reviewed_commit")
+		if pr.HeadRefOid != "" && reviewed != "" && pr.HeadRefOid != reviewed {
 			return backToReady(t.id, "its pull request has commits past its last review round; review them, then accept again")
 		}
-		if _, errOut, err := runIn(repo, "gh", "pr", "merge", "--squash", url); err != nil {
+		args := []string{"pr", "merge", "--squash", url}
+		if reviewed != "" {
+			args = []string{"pr", "merge", "--squash", "--match-head-commit", reviewed, url}
+		}
+		if _, errOut, err := runIn(repo, "gh", args...); err != nil {
 			return refuse("%s: gh pr merge: %s", t.id, reason(errOut, out))
 		}
 	}
