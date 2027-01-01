@@ -18,6 +18,11 @@ func acceptCmd(raw []string) error {
 		return usage("accept takes one task id")
 	}
 	id := a.words[0]
+	operation, err := taskOperation(id)
+	if err != nil {
+		return err
+	}
+	defer operation()
 	t, err := loadTask(id)
 	if err != nil {
 		return err
@@ -209,10 +214,12 @@ func cleanUp(t task, repo string, stale []string) {
 	if exists(worktree) {
 		remove := []string{"-C", repo, "worktree", "remove", worktree}
 		if head, err := git("-C", worktree, "rev-parse", "HEAD"); err == nil && strings.TrimSpace(head) == t.head.text("reviewed_commit") {
-			// Force only when HEAD is the reviewed commit and the worktree
-			// has no tracked or untracked changes: check artifacts or user
-			// edits made after checks must survive.
-			if st, err := git("-C", worktree, "status", "--porcelain"); err == nil && strings.TrimSpace(st) == "" {
+			// HEAD is the reviewed commit: the work is merged. Check only
+			// tracked modifications (not untracked check artifacts) before
+			// force-removing. There is a narrow race where an edit lands
+			// between this check and the remove; a normal remove is tried
+			// first so tracked edits are never discarded.
+			if st, err := git("-C", worktree, "status", "--porcelain", "--untracked-files=no"); err == nil && strings.TrimSpace(st) == "" {
 				remove = []string{"-C", repo, "worktree", "remove", "--force", worktree}
 			}
 		}
@@ -247,6 +254,7 @@ func openPR(t task, spaceHead header) error {
 			return refuse("%s is merging in %s; one accept per space at a time", other, t.space)
 		}
 		cur.head.set("status", "merging")
+		cur.head.set("pr", "")
 		return nil
 	}); err != nil {
 		return err
@@ -341,8 +349,25 @@ func followMerge(t task) error {
 	repo := expand(spaceHead.text("folder"))
 	url := t.head.text("pr")
 	if url == "" {
-		// An accept was interrupted after claiming merging but before a PR
-		// existed. Recover to ready so the person can accept again.
+		// An accept may be in progress (claimed merging but no PR yet).
+		// Only recover if no accept owns the task: take the operation lock
+		// non-blockingly and reload under it.
+		operation, err := lockTaskFile(t.id, "operation", false)
+		if err != nil {
+			// A busy lock means an accept is still in progress; leave it.
+			if _, isBusy := err.(busy); isBusy {
+				return nil
+			}
+			return err
+		}
+		defer operation()
+		current, err := loadTask(t.id)
+		if err != nil {
+			return err
+		}
+		if current.head.text("status") != "merging" || current.head.text("pr") != "" {
+			return nil
+		}
 		return backToReady(t.id, "its accept was interrupted before a pull request existed; accept it again")
 	}
 	out, errOut, err := runIn(repo, "gh", "pr", "view", url, "--json", "state,mergeable,mergeStateStatus,mergeCommit,headRefOid")
@@ -374,8 +399,9 @@ func followMerge(t task) error {
 		if reviewed != "" {
 			args = []string{"pr", "merge", "--squash", "--match-head-commit", reviewed, url}
 		}
-		if _, errOut, err := runIn(repo, "gh", args...); err != nil {
-			return refuse("%s: gh pr merge: %s", t.id, reason(errOut, out))
+		mergeOut, mergeErrOut, err := runIn(repo, "gh", args...)
+		if err != nil {
+			return refuse("%s: gh pr merge: %s", t.id, reason(mergeErrOut, mergeOut))
 		}
 	}
 	return nil
