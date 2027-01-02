@@ -280,7 +280,7 @@ func openPR(t task, spaceHead header) error {
 			return refuse("%s is merging in %s; one accept per space at a time", other, t.space)
 		}
 		cur.head.set("status", "merging")
-		cur.head.set("pr", "")
+		cur.head.set("pr", nil)
 		return nil
 	}); err != nil {
 		return err
@@ -462,7 +462,7 @@ func syncBase(repo, base string) {
 		fmt.Fprintf(os.Stderr, "shp: local %s not fast-forwarded (checkout dirty)\n", base)
 		return
 	}
-	if _, err := git("-C", repo, "fetch", "origin", base+":"+base); err != nil {
+	if _, err := git("-C", repo, "fetch", ".", "refs/remotes/origin/"+base+":refs/heads/"+base); err != nil {
 		fmt.Fprintf(os.Stderr, "shp: %v; local %s not updated\n", err, base)
 	}
 }
@@ -663,24 +663,23 @@ func reopenDone(t task) error {
 	}
 	started, err := start(t.id, false)
 	if err != nil {
-		// A launch that fails leaves the task done, as it was. A fresh
-		// checkout it made stays the task's, so a retry reuses it rather
-		// than leaving it behind for another. A reattached checkout at
-		// the original location is rolled back with a plain remove:
-		// clean worktrees go, modified or untracked ones are kept.
-		if reattached && exists(expand(worktree)) {
-			_, _, _ = run("git", "-C", repo, "worktree", "remove", expand(worktree))
-		}
+		// A launch that fails leaves the task done, as it was. First
+		// roll back the task state; only remove the reattached worktree
+		// if that rollback succeeds. A fresh checkout it made stays the
+		// task's, so a retry reuses it rather than leaving it behind.
 		restore := []string{"branch", "worktree", "reviewed_commit"}
 		if worktree != t.head.text("worktree") && exists(expand(worktree)) {
 			restore = []string{"reviewed_commit"}
 		}
-		_, _ = update(t.id, func(cur *task) error {
+		_, rollbackErr := update(t.id, func(cur *task) error {
 			for _, key := range restore {
 				cur.head.set(key, t.head.val(key))
 			}
 			return move(cur, "todo", "done")
 		})
+		if rollbackErr == nil && reattached && exists(expand(worktree)) {
+			_, _, _ = run("git", "-C", repo, "worktree", "remove", expand(worktree))
+		}
 		return err
 	}
 	fmt.Println(taskLine(started.head))

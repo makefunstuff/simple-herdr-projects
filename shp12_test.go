@@ -3,6 +3,7 @@ package main
 import (
 	"fmt"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"strings"
 	"syscall"
@@ -64,12 +65,12 @@ func TestSHP12Validation(t *testing.T) {
 		origin := f.prSpace()
 		// Seed origin/main.
 		f.gitAt(f.repo, "push", "origin", "main")
-		// Put a sleeping check inside the space header (before closing ---).
+		// Put a sleeping check inside the space header by replacing the
+		// empty checks field.
 		spacePath := filepath.Join(f.store, "spaces", "work.md")
 		data, _ := os.ReadFile(spacePath)
 		text := string(data)
-		// Insert checks before the closing ---.
-		text = strings.Replace(text, "\n---\n", "\nchecks: [[\"sh\", \"-c\", \"sleep 0.2\"]]\n---\n", 1)
+		text = strings.Replace(text, "checks: []", `checks: [["sh", "-c", "sleep 0.2"]]`, 1)
 		if err := os.WriteFile(spacePath, []byte(text), 0o644); err != nil {
 			t.Fatal(err)
 		}
@@ -115,7 +116,7 @@ func TestSHP12Validation(t *testing.T) {
 		wantIn(t, fmt.Sprint(f.header(id)["step"]), "interrupted")
 	})
 
-	t.Run("makeWorktree: local base ahead of origin uses local", func(t *testing.T) {
+	t.Run("makeWorktree: local base ahead of origin uses local and no upstream", func(t *testing.T) {
 		f := newFixture(t)
 		f.prSpace()
 		// Push initial main to origin first.
@@ -129,6 +130,16 @@ func TestSHP12Validation(t *testing.T) {
 		head := f.gitAt(worktree, "rev-parse", "HEAD")
 		if head != localMain {
 			t.Errorf("worktree HEAD %s != local main %s", head, localMain)
+		}
+		// The task branch should have no upstream tracking.
+		branch := fmt.Sprint(f.header(id)["branch"])
+		cmd := exec.Command("git", "-C", f.repo, "for-each-ref", "--format=%(upstream)", "refs/heads/"+branch)
+		out, err := cmd.Output()
+		if err != nil {
+			t.Fatalf("for-each-ref failed: %v", err)
+		}
+		if strings.TrimSpace(string(out)) != "" {
+			t.Errorf("task branch %s has unexpected upstream: %s", branch, strings.TrimSpace(string(out)))
 		}
 	})
 
@@ -197,7 +208,7 @@ func TestSHP12Validation(t *testing.T) {
 		origin := f.prSpace()
 		// Push initial main.
 		f.gitAt(f.repo, "push", "origin", "HEAD:main")
-		id, worktree := f.readyTask("Search box")
+		id, _ := f.readyTask("Search box")
 		f.ok("accept", id, "--yes")
 		// Make the local repo dirty on main.
 		if err := os.WriteFile(filepath.Join(f.repo, "dirty.txt"), []byte("dirty"), 0o644); err != nil {
@@ -230,6 +241,38 @@ func TestSHP12Validation(t *testing.T) {
 		if head2 != originMain {
 			t.Errorf("new worktree HEAD %s != origin main %s", head2, originMain)
 		}
-		_ = worktree
+		// The second worktree's branch should have no upstream tracking.
+		branch2 := fmt.Sprint(f.header(id2)["branch"])
+		cmd := exec.Command("git", "-C", f.repo, "for-each-ref", "--format=%(upstream)", "refs/heads/"+branch2)
+		out, err := cmd.Output()
+		if err != nil {
+			t.Fatalf("for-each-ref failed: %v", err)
+		}
+		if strings.TrimSpace(string(out)) != "" {
+			t.Errorf("task branch %s has unexpected upstream: %s", branch2, strings.TrimSpace(string(out)))
+		}
+	})
+
+	t.Run("reattached worktree survives uncertain launch", func(t *testing.T) {
+		f := newFixture(t)
+		f.makeSpace("work")
+		id, worktree := f.working("Search box")
+		f.ok("done", id)
+		if err := os.RemoveAll(worktree); err != nil {
+			t.Fatal(err)
+		}
+		// Simulate an uncertain launch: herdr-app returns a garbled error.
+		f.fact("lost_reply_error", true)
+		wantIn(t, f.refused("reopen", id), "outcome is unknown")
+		// The task should be working with uncertain set.
+		head := f.header(id)
+		wantField(t, head, "status", "working")
+		if head["uncertain"] == nil {
+			t.Error("uncertain field not set")
+		}
+		// The reattached worktree should still be present.
+		if !exists(worktree) {
+			t.Error("reattached worktree was removed despite uncertain launch")
+		}
 	})
 }

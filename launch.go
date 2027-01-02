@@ -204,19 +204,23 @@ func makeWorktree(spaceHead header, t task) error {
 	startRef := spaceHead.text("base")
 	if spaceHead.text("merge") == "pr" {
 		syncBase(repo, startRef)
-		// Use origin/<base> only when it exists and the local base can
-		// fast-forward to it: a stale remote ref (fetch failed) or a
-		// local base that is ahead must never be replaced silently.
-		if _, err := git("-C", repo, "rev-parse", "--verify", "--quiet", "refs/remotes/origin/"+startRef+"^{commit}"); err == nil {
-			if _, err := git("-C", repo, "merge-base", "--is-ancestor", startRef, "origin/"+startRef); err == nil {
-				startRef = "origin/" + startRef
+		// Use the full remote ref only when it exists, differs from the
+		// local base, and the local base can fast-forward to it. This
+		// avoids --track on the new task branch.
+		remoteRef := "refs/remotes/origin/" + startRef
+		localHead, localErr := git("-C", repo, "rev-parse", "--verify", "--quiet", startRef+"^{commit}")
+		remoteHead, remoteErr := git("-C", repo, "rev-parse", "--verify", "--quiet", remoteRef+"^{commit}")
+		if localErr == nil && remoteErr == nil &&
+			strings.TrimSpace(localHead) != strings.TrimSpace(remoteHead) {
+			if _, err := git("-C", repo, "merge-base", "--is-ancestor", startRef, remoteRef); err == nil {
+				startRef = remoteRef
 			}
 		}
 	}
 	if err := os.MkdirAll(filepath.Dir(worktree), 0o755); err != nil {
 		return wrap(filepath.Dir(worktree), err)
 	}
-	_, err = git("-C", repo, "worktree", "add", "-b", branch, worktree, startRef)
+	_, err = git("-C", repo, "worktree", "add", "--no-track", "-b", branch, worktree, startRef)
 	return err
 }
 
