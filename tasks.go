@@ -147,11 +147,15 @@ func taskNumber(id string) int {
 }
 
 // taskLine is one row of shp list.
+func oneLine(s string) string {
+	return strings.Join(strings.Fields(s), " ")
+}
+
 func taskLine(h header) string {
-	text := fmt.Sprintf("%s  %s  %s", h.text("id"), h.text("status"), h.text("title"))
+	text := fmt.Sprintf("%s  %s  %s", h.text("id"), h.text("status"), oneLine(h.text("title")))
 	var tail []string
 	progress, hasProgress := h.number("progress")
-	step := h.text("step")
+	step := oneLine(h.text("step"))
 	if hasProgress || step != "" {
 		part := ""
 		if hasProgress {
@@ -170,11 +174,11 @@ func taskLine(h header) string {
 		for i, item := range asks {
 			ask, _ := item.(map[string]any)
 			text, _ := ask["text"].(string)
-			quoted[i] = `"` + text + `"`
+			quoted[i] = `"` + oneLine(text) + `"`
 		}
 		tail = append(tail, "asks: "+strings.Join(quoted, " / "))
 	}
-	if left := h.text("left"); left != "" {
+	if left := oneLine(h.text("left")); left != "" {
 		tail = append(tail, left+" left")
 	}
 	if len(tail) > 0 {
@@ -253,6 +257,9 @@ func addCmd(raw []string) error {
 	path, head, body, err := loadSpace(spaceName)
 	if err != nil {
 		return err
+	}
+	if status == "queued" && head.text("base") == "" {
+		return refuse("space %s is a folder, not a git repo: queued tasks need a base; use --status todo", spaceName)
 	}
 	// Resolve each guide this task will launch once, before anything is
 	// written, and check the argv each resolves to with the space's settings.
@@ -1282,6 +1289,9 @@ func sayCmd(raw []string) error {
 		return usage("say takes a task id and a message")
 	}
 	id, text := a.words[0], a.words[1]
+	if strings.TrimSpace(text) == "" {
+		return refuse("a message needs text")
+	}
 	operation, err := lockTaskFile(id, "routing", false)
 	if err != nil {
 		return err
@@ -1382,7 +1392,10 @@ func sayCmd(raw []string) error {
 	}
 	stdout, stderr, err := run("hc", "send", "--", terminal, text)
 	if err != nil {
-		return refuse("the message did not go in: %s; %s still needs you", reason(stderr, stdout), id)
+		if t.head.text("status") == "needs" {
+			return refuse("the message did not go in: %s; %s still needs you", reason(stderr, stdout), id)
+		}
+		return refuse("the message did not go in: %s; %s is still %s", reason(stderr, stdout), id, t.head.text("status"))
 	}
 
 	unlock, err := lock()

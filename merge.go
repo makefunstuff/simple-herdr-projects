@@ -3,8 +3,10 @@ package main
 import (
 	"bufio"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"os"
+	"path/filepath"
 	"strconv"
 	"strings"
 )
@@ -18,6 +20,11 @@ func acceptCmd(raw []string) error {
 		return usage("accept takes one task id")
 	}
 	id := a.words[0]
+	operation, err := taskOperation(id)
+	if err != nil {
+		return err
+	}
+	defer operation()
 	t, err := loadTask(id)
 	if err != nil {
 		return err
@@ -56,7 +63,8 @@ func acceptCmd(raw []string) error {
 	if !a.bools["yes"] && !confirm(fmt.Sprintf("Merge %s, %q, into %s? [y/N] ", id, t.head.text("title"), spaceHead.text("base"))) {
 		return refuse("%s was not accepted", id)
 	}
-	for _, check := range spaceHead.list("checks") {
+	checks := spaceHead.list("checks")
+	for _, check := range checks {
 		argv, _ := asStrings(check)
 		if len(argv) == 0 {
 			continue
@@ -72,6 +80,37 @@ func acceptCmd(raw []string) error {
 	}
 	if now != head {
 		return backToWork(id)
+	}
+	// The worktree was clean before checks; any untracked files now are
+	// check artifacts. Move them to a unique sibling directory on the same
+	// filesystem, preserving nested paths, so cleanup can remove the
+	// worktree plainly without discarding user files added later.
+	if len(checks) > 0 {
+		out, err := git("-C", worktree, "ls-files", "-z", "--others", "--exclude-standard")
+		if err != nil {
+			return refuse("listing check artifacts: %v", err)
+		}
+		names := strings.Split(strings.TrimRight(out, "\x00"), "\x00")
+		if len(names) > 0 && names[0] != "" {
+			artifactDir, err := os.MkdirTemp(filepath.Dir(worktree), ".shp-artifacts-")
+			if err != nil {
+				return refuse("creating check artifact directory: %v", err)
+			}
+			for _, name := range names {
+				if name == "" {
+					continue
+				}
+				src := filepath.Join(worktree, name)
+				dst := filepath.Join(artifactDir, name)
+				if err := os.MkdirAll(filepath.Dir(dst), 0o755); err != nil {
+					return refuse("moving check artifact %s: %v", name, err)
+				}
+				if err := os.Rename(src, dst); err != nil {
+					return refuse("moving check artifact %s: %v", name, err)
+				}
+				fmt.Fprintf(os.Stderr, "shp: moved check artifact %s to %s\n", name, tilde(dst))
+			}
+		}
 	}
 	if spaceHead.text("merge") == "pr" {
 		return openPR(t, spaceHead)
@@ -207,13 +246,18 @@ func cleanUp(t task, repo string, stale []string) {
 	}
 	worktree := expand(t.head.text("worktree"))
 	if exists(worktree) {
+		// Plain remove only: untracked files (user files added while
+		// waiting on the PR, or unexpected check outputs) keep the
+		// worktree rather than being discarded by --force.
 		if _, err := git("-C", repo, "worktree", "remove", worktree); err != nil {
 			fmt.Fprintf(os.Stderr, "shp: %v; kept %s and its branch\n", err, tilde(worktree))
 			return
 		}
 	}
-	if _, err := git("-C", repo, "branch", deleteFlag, t.head.text("branch")); err != nil {
-		fmt.Fprintf(os.Stderr, "shp: %v; kept branch %s\n", err, t.head.text("branch"))
+	if branch := t.head.text("branch"); branch != "" {
+		if _, err := git("-C", repo, "branch", deleteFlag, branch); err != nil {
+			fmt.Fprintf(os.Stderr, "shp: %v; kept branch %s\n", err, branch)
+		}
 	}
 }
 
@@ -224,7 +268,33 @@ func openPR(t task, spaceHead header) error {
 	worktree := expand(t.head.text("worktree"))
 	branch := t.head.text("branch")
 	reviewed := t.head.text("reviewed_commit")
+	// Claim merging under the lock before pushing, so a second accept in
+	// this space sees it and a reopened task is never pushed.
+	if _, err := update(t.id, func(cur *task) error {
+		if err := stillAccepted(*cur, reviewed); err != nil {
+			return err
+		}
+		if other, err := mergingIn(t.space); err != nil {
+			return err
+		} else if other != "" {
+			return refuse("%s is merging in %s; one accept per space at a time", other, t.space)
+		}
+		cur.head.set("status", "merging")
+		cur.head.set("pr", nil)
+		return nil
+	}); err != nil {
+		return err
+	}
+	unclaim := func() {
+		_, _ = update(t.id, func(cur *task) error {
+			if cur.head.text("status") == "merging" && cur.head.text("pr") == "" {
+				cur.head.set("status", "ready")
+			}
+			return nil
+		})
+	}
 	if _, err := git("-C", worktree, "push", "origin", reviewed+":refs/heads/"+branch); err != nil {
+		unclaim()
 		return err
 	}
 	url := ""
@@ -243,25 +313,33 @@ func openPR(t task, spaceHead header) error {
 		out, errOut, err := runIn(worktree, "gh", "pr", "create", "--base", spaceHead.text("base"), "--head", branch,
 			"--title", t.id+" "+t.head.text("title"), "--body", body)
 		if err != nil {
+			unclaim()
 			return refuse("gh pr create: %s; %s stays ready", reason(errOut, out), t.id)
 		}
 		url = lastLine(out)
 	}
+	if strings.TrimSpace(url) == "" {
+		unclaim()
+		return refuse("gh pr create printed no pull request URL; %s stays ready", t.id)
+	}
 	t, err := update(t.id, func(cur *task) error {
-		if err := stillAccepted(*cur, reviewed); err != nil {
-			return err
+		if cur.head.text("status") != "merging" {
+			return refuse("%s changed while it was being accepted; accept it again", t.id)
 		}
-		cur.head.set("status", "merging")
+		if cur.head.text("reviewed_commit") != reviewed {
+			return refuse("%s was reviewed again while it was being accepted; accept it again", t.id)
+		}
 		cur.head.set("pr", url)
 		return nil
 	})
 	if err != nil {
+		unclaim()
 		return err
 	}
 	if err := openPRTab(t); err != nil {
 		fmt.Fprintf(os.Stderr, "shp: %v; %s has no PR tab\n", err, t.id)
 	}
-	if _, _, err := runIn(worktree, "gh", "pr", "merge", "--auto", "--squash", url); err != nil {
+	if _, _, err := runIn(worktree, "gh", "pr", "merge", "--auto", "--squash", "--match-head-commit", reviewed, url); err != nil {
 		fmt.Printf("%s: merging through %s; tick merges it once its checks pass\n", t.id, url)
 		return nil
 	}
@@ -296,13 +374,36 @@ func followMerge(t task) error {
 	}
 	repo := expand(spaceHead.text("folder"))
 	url := t.head.text("pr")
-	out, errOut, err := runIn(repo, "gh", "pr", "view", url, "--json", "state,mergeable,mergeStateStatus,mergeCommit")
+	if url == "" {
+		// An accept may be in progress (claimed merging but no PR yet).
+		// Only recover if no accept owns the task: take the operation lock
+		// non-blockingly and reload under it.
+		operation, err := lockTaskFile(t.id, "operation", false)
+		if err != nil {
+			// A busy lock means an accept is still in progress; leave it.
+			var b busy
+			if errors.As(err, &b) {
+				return nil
+			}
+			return err
+		}
+		defer operation()
+		current, err := loadTask(t.id)
+		if err != nil {
+			return err
+		}
+		if current.head.text("status") != "merging" || current.head.text("pr") != "" {
+			return nil
+		}
+		return backToReady(t.id, "its accept was interrupted before a pull request existed; accept it again")
+	}
+	out, errOut, err := runIn(repo, "gh", "pr", "view", url, "--json", "state,mergeable,mergeStateStatus,mergeCommit,headRefOid")
 	if err != nil {
 		return refuse("%s: gh pr view: %s", t.id, reason(errOut, out))
 	}
 	var pr struct {
-		State, Mergeable, MergeStateStatus string
-		MergeCommit                        struct{ Oid string }
+		State, Mergeable, MergeStateStatus, HeadRefOid string
+		MergeCommit                                    struct{ Oid string }
 	}
 	if err := json.Unmarshal([]byte(out), &pr); err != nil {
 		return refuse("%s: gh pr view printed no JSON", t.id)
@@ -317,11 +418,53 @@ func followMerge(t task) error {
 		return backToReady(t.id, "its pull request conflicts with "+base+
 			"; reopen, merge "+base+" into its branch, commit and review again")
 	case pr.MergeStateStatus == "CLEAN":
-		if _, errOut, err := runIn(repo, "gh", "pr", "merge", "--squash", url); err != nil {
-			return refuse("%s: gh pr merge: %s", t.id, reason(errOut, ""))
+		reviewed := t.head.text("reviewed_commit")
+		if pr.HeadRefOid != "" && reviewed != "" && pr.HeadRefOid != reviewed {
+			return backToReady(t.id, "its pull request has commits past its last review round; reopen it, review them, then accept again")
+		}
+		args := []string{"pr", "merge", "--squash", url}
+		if reviewed != "" {
+			args = []string{"pr", "merge", "--squash", "--match-head-commit", reviewed, url}
+		}
+		mergeOut, mergeErrOut, err := runIn(repo, "gh", args...)
+		if err != nil {
+			return refuse("%s: gh pr merge: %s", t.id, reason(mergeErrOut, mergeOut))
 		}
 	}
 	return nil
+}
+
+// syncBase best-effort fast-forwards the repo's local base from origin, so
+// new worktrees branch from what merged. It always refreshes
+// refs/remotes/origin/<base> first, then fast-forwards the local base only
+// when the checkout is clean and on base. It never fails its caller.
+func syncBase(repo, base string) {
+	if base == "" || repo == "" {
+		return
+	}
+	if out, err := git("-C", repo, "remote", "get-url", "origin"); err != nil || strings.TrimSpace(out) == "" {
+		return
+	}
+	// Always refresh the remote-tracking ref first so makeWorktree can
+	// fall back to origin/<base> when the local base cannot be updated.
+	if _, err := git("-C", repo, "fetch", "origin", base); err != nil {
+		fmt.Fprintf(os.Stderr, "shp: %v; origin/%s not refreshed\n", err, base)
+		return
+	}
+	current, _ := git("-C", repo, "rev-parse", "--abbrev-ref", "HEAD")
+	if strings.TrimSpace(current) == base {
+		if st, err := git("-C", repo, "status", "--porcelain"); err == nil && strings.TrimSpace(st) == "" {
+			if _, err := git("-C", repo, "merge", "--ff-only", "origin/"+base); err != nil {
+				fmt.Fprintf(os.Stderr, "shp: %v; local %s not fast-forwarded\n", err, base)
+			}
+			return
+		}
+		fmt.Fprintf(os.Stderr, "shp: local %s not fast-forwarded (checkout dirty)\n", base)
+		return
+	}
+	if _, err := git("-C", repo, "fetch", ".", "refs/remotes/origin/"+base+":refs/heads/"+base); err != nil {
+		fmt.Fprintf(os.Stderr, "shp: %v; local %s not updated\n", err, base)
+	}
 }
 
 // finishPR marks a task whose pull request merged as done and cleans up after it.
@@ -340,6 +483,9 @@ func finishPR(t task, repo, merged string) error {
 		return err
 	}
 	fmt.Printf("%s: merged as %.7s\n", t.id, merged)
+	if _, spaceHead, _, err := loadSpace(t.space); err == nil {
+		syncBase(repo, spaceHead.text("base"))
+	}
 	cleanUp(t, repo, stale)
 	return nil
 }
@@ -432,7 +578,28 @@ func reopenReady(t task) error {
 	if err := clean(expand(t.head.text("worktree")), true); err != nil {
 		return fmt.Errorf("%w; commit or drop them first", err)
 	}
-	t, err := update(t.id, func(cur *task) error {
+	live, err := currentTerminal(t.id)
+	if err != nil {
+		return err
+	}
+	if live == "" {
+		// No worker to send it back to: hold it as todo so shp start
+		// launches one, instead of stranding it in working.
+		t, err = update(t.id, func(cur *task) error {
+			if err := move(cur, "ready", "todo"); err != nil {
+				return err
+			}
+			cur.head.set("reviewed_commit", nil)
+			cur.head.set("step", "reopened with no live worker; shp start "+t.id+" launches one")
+			return nil
+		})
+		if err != nil {
+			return err
+		}
+		fmt.Println(taskLine(t.head))
+		return nil
+	}
+	t, err = update(t.id, func(cur *task) error {
 		if err := move(cur, "ready", "working"); err != nil {
 			return err
 		}
@@ -464,6 +631,7 @@ func reopenDone(t task) error {
 	repo := expand(spaceHead.text("folder"))
 	branch := t.head.text("branch")
 	worktree := t.head.text("worktree")
+	reattached := false
 	if !exists(expand(worktree)) {
 		// A worktree folder deleted by hand is still registered until pruned.
 		_, _, _ = run("git", "-C", repo, "worktree", "prune")
@@ -471,6 +639,7 @@ func reopenDone(t task) error {
 			if _, err := git("-C", repo, "worktree", "add", expand(worktree), branch); err != nil {
 				return err
 			}
+			reattached = true
 		} else {
 			branch, worktree = freshPlace(repo, t)
 		}
@@ -485,23 +654,32 @@ func reopenDone(t task) error {
 		return nil
 	})
 	if err != nil {
+		// The update failed after a reattached worktree was created:
+		// roll it back so it does not leak.
+		if reattached && exists(expand(worktree)) {
+			_, _, _ = run("git", "-C", repo, "worktree", "remove", expand(worktree))
+		}
 		return err
 	}
 	started, err := start(t.id, false)
 	if err != nil {
-		// A launch that fails leaves the task done, as it was. A fresh
-		// checkout it made stays the task's, so a retry reuses it rather
-		// than leaving it behind for another.
+		// A launch that fails leaves the task done, as it was. First
+		// roll back the task state; only remove the reattached worktree
+		// if that rollback succeeds. A fresh checkout it made stays the
+		// task's, so a retry reuses it rather than leaving it behind.
 		restore := []string{"branch", "worktree", "reviewed_commit"}
 		if worktree != t.head.text("worktree") && exists(expand(worktree)) {
 			restore = []string{"reviewed_commit"}
 		}
-		_, _ = update(t.id, func(cur *task) error {
+		_, rollbackErr := update(t.id, func(cur *task) error {
 			for _, key := range restore {
 				cur.head.set(key, t.head.val(key))
 			}
 			return move(cur, "todo", "done")
 		})
+		if rollbackErr == nil && reattached && exists(expand(worktree)) {
+			_, _, _ = run("git", "-C", repo, "worktree", "remove", expand(worktree))
+		}
 		return err
 	}
 	fmt.Println(taskLine(started.head))

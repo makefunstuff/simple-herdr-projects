@@ -218,6 +218,13 @@ func spaceAdd(raw []string) error {
 	if err != nil {
 		return err
 	}
+	for _, s := range found {
+		if raw := s.head.text("folder"); raw != "" {
+			if other, err := resolveDir(raw); err == nil && other == folder {
+				return refuse("%s already has space %s", tilde(folder), s.name)
+			}
+		}
+	}
 	used := map[string]bool{}
 	for _, s := range found {
 		if prefix := s.head.text("prefix"); prefix != "" {

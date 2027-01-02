@@ -782,6 +782,19 @@ func (f *fixture) makeSpace(name string, args ...string) {
 	f.ok(append([]string{"space", "add", name, "--folder", f.repo}, args...)...)
 }
 
+// makeSpaceLegacy writes a space file directly, bypassing the duplicate
+// folder guard, to simulate a pre-existing legacy space that shares a
+// folder with another space. It sets the same herdr_space as the first
+// space so resume treats them as sharing a workspace.
+func (f *fixture) makeSpaceLegacy(name, prefix string) {
+	f.t.Helper()
+	content := "---\nfolder: " + f.repo + "\nprefix: " + prefix + "\nbase: main\nmerge: local\nnext: 1\nherdr_space: sp-repo\n---\n"
+	path := filepath.Join(f.store, "spaces", name+".md")
+	if err := writeText(path, content); err != nil {
+		f.t.Fatal(err)
+	}
+}
+
 func (f *fixture) addTask(title string, args ...string) string {
 	f.t.Helper()
 	return strings.TrimSpace(f.ok(append([]string{"add", title, "--space", "work"}, args...)...))

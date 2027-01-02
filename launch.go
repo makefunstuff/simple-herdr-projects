@@ -201,10 +201,26 @@ func makeWorktree(spaceHead header, t task) error {
 	if branchExists(repo, branch) {
 		return refuse("branch %s already exists", branch)
 	}
+	startRef := spaceHead.text("base")
+	if spaceHead.text("merge") == "pr" {
+		syncBase(repo, startRef)
+		// Use the full remote ref only when it exists, differs from the
+		// local base, and the local base can fast-forward to it. This
+		// avoids --track on the new task branch.
+		remoteRef := "refs/remotes/origin/" + startRef
+		localHead, localErr := git("-C", repo, "rev-parse", "--verify", "--quiet", startRef+"^{commit}")
+		remoteHead, remoteErr := git("-C", repo, "rev-parse", "--verify", "--quiet", remoteRef+"^{commit}")
+		if localErr == nil && remoteErr == nil &&
+			strings.TrimSpace(localHead) != strings.TrimSpace(remoteHead) {
+			if _, err := git("-C", repo, "merge-base", "--is-ancestor", startRef, remoteRef); err == nil {
+				startRef = remoteRef
+			}
+		}
+	}
 	if err := os.MkdirAll(filepath.Dir(worktree), 0o755); err != nil {
 		return wrap(filepath.Dir(worktree), err)
 	}
-	_, err = git("-C", repo, "worktree", "add", "-b", branch, worktree, spaceHead.text("base"))
+	_, err = git("-C", repo, "worktree", "add", "--no-track", "-b", branch, worktree, startRef)
 	return err
 }
 
@@ -976,6 +992,10 @@ func tickCmd(raw []string) error {
 	var started []string
 	for _, t := range tasks {
 		if t.head.text("status") != "queued" || !gatesClear(t, byID) {
+			continue
+		}
+		if _, spaceHead, _, err := loadSpace(t.space); err == nil && spaceHead.text("base") == "" {
+			fmt.Fprintf(os.Stderr, "shp: %s is queued in folder space %s, which has no base; set it to todo or give the space a base\n", t.id, t.space)
 			continue
 		}
 		if _, err := start(t.id, true); err != nil {

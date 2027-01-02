@@ -1350,8 +1350,9 @@ func TestPullRequest(t *testing.T) {
 		f.fact("gh_view.json", map[string]any{"state": "OPEN", "mergeable": "MERGEABLE", "mergeStateStatus": "CLEAN"})
 		f.ok("tick")
 		calls := f.calls("gh.log")
-		if !hasCall(calls[len(calls)-1:], "pr", "merge", "--squash", "https://github.com/example/app/pull/7") {
-			t.Errorf("no merge: %v", calls)
+		reviewed := fmt.Sprint(f.header(id)["reviewed_commit"])
+		if !hasCall(calls[len(calls)-1:], "pr", "merge", "--squash", "--match-head-commit", reviewed, "https://github.com/example/app/pull/7") {
+			t.Errorf("no merge with head commit match: %v", calls)
 		}
 	})
 }
@@ -1381,10 +1382,23 @@ func TestDoneAndReopen(t *testing.T) {
 		wantIn(t, f.refused("done", id), "is merging")
 	})
 
-	t.Run("reopen sends a ready task back to work", func(t *testing.T) {
+	t.Run("reopen with no live worker holds the task as todo", func(t *testing.T) {
 		f := newFixture(t)
 		f.makeSpace("work")
 		id, _ := f.readyTask("Search box")
+		f.ok("reopen", id)
+		head := f.header(id)
+		wantField(t, head, "status", "todo")
+		wantField(t, head, "reviewed_commit", nil)
+		f.ok("start", id)
+		wantField(t, f.header(id), "status", "working")
+	})
+
+	t.Run("reopen with a live worker sends it back to work", func(t *testing.T) {
+		f := newFixture(t)
+		f.makeSpace("work")
+		id, _ := f.readyTask("Search box")
+		f.worker(id)
 		f.ok("reopen", id)
 		head := f.header(id)
 		wantField(t, head, "status", "working")
@@ -1470,5 +1484,123 @@ func TestDoneAndReopen(t *testing.T) {
 		f.ok("accept", id, "--yes")
 		f.ok("reopen", id)
 		wantField(t, f.header(id), "branch", branch+"-2")
+	})
+}
+
+func TestSHP12Fixes(t *testing.T) {
+	t.Run("tick fast-forwards local base after a PR merge", func(t *testing.T) {
+		f := newFixture(t)
+		origin := f.prSpace()
+		id, _ := f.readyTask("Search box")
+		f.ok("accept", id, "--yes")
+		// Advance origin/main only, from a separate clone.
+		f.gitAt(f.repo, "push", "-q", "origin", "main")
+		clone := filepath.Join(f.root, "elsewhere")
+		f.gitAt(f.root, "clone", "-q", origin, clone)
+		f.gitAt(clone, "checkout", "-q", "main")
+		f.commit(clone, "upstream.txt", "upstream\n")
+		f.gitAt(clone, "push", "-q", "origin", "main")
+		want := f.head(clone)
+		if f.head(f.repo) == want {
+			t.Fatal("local main already advanced")
+		}
+		f.fact("gh_view.json", map[string]any{"state": "MERGED", "mergeCommit": map[string]any{"oid": "abc1234"}})
+		f.ok("tick")
+		wantField(t, f.header(id), "status", "done")
+		if got := f.head(f.repo); got != want {
+			t.Errorf("local main %s, want origin %s", got, want)
+		}
+	})
+
+	t.Run("followMerge refuses a head past reviewed_commit", func(t *testing.T) {
+		f := newFixture(t)
+		f.prSpace()
+		id, _ := f.readyTask("Search box")
+		f.ok("accept", id, "--yes")
+		f.fact("gh_view.json", map[string]any{"state": "OPEN", "mergeable": "MERGEABLE", "mergeStateStatus": "CLEAN", "headRefOid": "deadbeef"})
+		f.ok("tick")
+		head := f.header(id)
+		wantField(t, head, "status", "ready")
+		wantIn(t, fmt.Sprint(head["step"]), "past its last review round")
+	})
+
+	t.Run("cleanUp removes a worktree whose checks left an untracked file", func(t *testing.T) {
+		f := newFixture(t)
+		f.makeSpace("work", "--checks", `[["sh", "-c", "touch stray.txt"]]`)
+		id, worktree := f.readyTask("Search box")
+		f.ok("accept", id, "--yes")
+		wantField(t, f.header(id), "status", "done")
+		if exists(worktree) {
+			t.Error("worktree kept despite untracked check artifact")
+		}
+	})
+
+	t.Run("check artifacts with the same basename in different subdirectories are both moved", func(t *testing.T) {
+		f := newFixture(t)
+		f.makeSpace("work", "--checks", `[["sh", "-c", "mkdir -p a b && echo A > a/out.txt && echo B > b/out.txt"]]`)
+		id, worktree := f.readyTask("Search box")
+		f.ok("accept", id, "--yes")
+		wantField(t, f.header(id), "status", "done")
+		if exists(worktree) {
+			t.Error("worktree kept despite check artifacts")
+		}
+		// Find the artifact directory (sibling of the worktree).
+		parent := filepath.Dir(worktree)
+		matches, err := filepath.Glob(filepath.Join(parent, ".shp-artifacts-*"))
+		if err != nil || len(matches) == 0 {
+			t.Fatalf("no artifact directory found next to %s", worktree)
+		}
+		artifactDir := matches[0]
+		for _, tc := range []struct{ path, want string }{{"a/out.txt", "A\n"}, {"b/out.txt", "B\n"}} {
+			data, err := os.ReadFile(filepath.Join(artifactDir, tc.path))
+			if err != nil {
+				t.Errorf("artifact %s missing: %v", tc.path, err)
+				continue
+			}
+			if string(data) != tc.want {
+				t.Errorf("artifact %s = %q, want %q", tc.path, string(data), tc.want)
+			}
+		}
+	})
+
+	t.Run("a user file added while waiting on the PR survives cleanup", func(t *testing.T) {
+		f := newFixture(t)
+		f.prSpace()
+		id, worktree := f.readyTask("Search box")
+		f.ok("accept", id, "--yes")
+		// A user adds a file while the PR is open.
+		userFile := filepath.Join(worktree, "user-notes.txt")
+		if err := os.WriteFile(userFile, []byte("my notes"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		// The PR merges on GitHub.
+		f.fact("gh_view.json", map[string]any{"state": "MERGED", "mergeCommit": map[string]any{"oid": "abc1234"}})
+		f.ok("tick")
+		wantField(t, f.header(id), "status", "done")
+		// The worktree is kept because of the user's untracked file.
+		if !exists(worktree) {
+			t.Error("worktree removed despite user file")
+		}
+		if !exists(userFile) {
+			t.Error("user file was deleted")
+		}
+	})
+
+	t.Run("bad merge value in a space file is refused", func(t *testing.T) {
+		f := newFixture(t)
+		f.makeSpace("work")
+		path := filepath.Join(f.store, "spaces", "work.md")
+		data, _ := os.ReadFile(path)
+		if err := os.WriteFile(path, []byte(strings.Replace(string(data), "merge: local", "merge: PR", 1)), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		wantIn(t, f.refused("add", "Nope"), "merge")
+	})
+
+	t.Run("queued on a folder space is refused", func(t *testing.T) {
+		f := newFixture(t)
+		f.shepherdr(map[string]any{"home": f.homeProject()}, roleSettings)
+		f.ok("import")
+		wantIn(t, f.refused("add", "queued folder task", "--space", "home", "--status", "queued"), "folder")
 	})
 }
